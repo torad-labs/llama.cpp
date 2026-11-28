@@ -423,6 +423,11 @@ class OptionTest(unittest.TestCase):
                 "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
                 "GGML_CUDA_F32_FEW": "0", "LLAMA_INKLING2_KV_MIXED": "0",
             }}))
+            # saved tuning stands when no explicit CLI override is given
+            kept = plan("--tuned", str(tuned))[1]
+            self.assertEqual(kept["GGML_CUDA_F32_FEW"], "0")
+            self.assertEqual(kept["LLAMA_INKLING2_KV_MIXED"], "0")
+            # explicit CLI flags override saved tuning
             cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows",
                            "--f32-few", "--kv-mixed")[1]
             self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", cleared)

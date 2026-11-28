@@ -105,7 +105,7 @@ def arguments(argv=None):
     parser.add_argument("--draft-device", type=draft_devices, default=",".join(DEVICES),
                         help="Devices for the draft model: all, a comma list of CUDA0..CUDA3, or one card, which "
                              "shrinks the pool to leave it headroom (default: CUDA0,CUDA1,CUDA2,CUDA3)")
-    parser.add_argument("--dspark-trim-block", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--dspark-trim-block", action=argparse.BooleanOptionalAction,
                         help="Trim DSpark draft blocks to n_max + 1 rows when drafting (default: enabled)")
     parser.add_argument("--mmproj", type=Path, help="A local vision projector in place of the packs' F16 one")
     parser.add_argument("--text-only", action="store_true", help="Load no vision projector")
@@ -233,16 +233,20 @@ def arguments(argv=None):
                         help="Settings a search kept, by profile; an option given here wins (default: tuned.json beside this file)")
     parser.add_argument("--dry-run", action="store_true")
     argv = sys.argv[1:] if argv is None else list(argv)
-    args = parser.parse_args(argv)
-    text = args.tuned.read_text() if args.tuned.exists() else ""
-    tuned = json.loads(text).get(args.profile, {}) if text.strip() else {}
+    cli_args = parser.parse_args(argv)
+    explicit = {k for k, v in vars(cli_args).items() if v is not None and k != "reference_sinks"}
+    if cli_args.reference_sinks:
+        explicit.add("reference_sinks")
+    text = cli_args.tuned.read_text() if cli_args.tuned.exists() else ""
+    tuned = json.loads(text).get(cli_args.profile, {}) if text.strip() else {}
     # The search's options go first, so the same option on the command line replaces them
     args = parser.parse_args([word for name, value in tuned.items() if name.startswith("--")
                               for word in option_words(name, value)] + argv)
+    args.explicit = explicit
     args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--")}
     profile = PROFILES[args.profile]
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("mean_mask_decode", True), ("reduction_route", "host"),
-                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3),
+                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
                           ("keep_graphs", 0), ("keep_prompt_graphs", False), ("prompt_shapes", None),
                           ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
@@ -415,39 +419,38 @@ def make_plan(args):
         env["LLAMA_STATE_SAVE_ASYNC"] = "1"
     if args.cache_ram != 0 and args.restore_async:
         env["LLAMA_STATE_RESTORE_ASYNC"] = "1"
-    def set_default_on(key, enabled):
+    def set_default_on(key, enabled, flag):
         if enabled:
-            env.pop(key, None)
+            if flag in args.explicit:
+                env.pop(key, None)
         else:
             env[key] = "0"
 
-    set_default_on("LLAMA_INKLING2_BUCKET_PREFILL_KV", args.bucket_prefill_kv)
+    set_default_on("LLAMA_INKLING2_BUCKET_PREFILL_KV", args.bucket_prefill_kv, "bucket_prefill_kv")
     if args.stable_prefill:
         env["GGML_CUDA_FATTN_REL_PREFILL_F32"] = "1"
-    else:
+    elif "stable_prefill" in args.explicit:
         env.pop("GGML_CUDA_FATTN_REL_PREFILL_F32", None)
-    set_default_on("GGML_CUDA_MMVQ_EXPERT_SORT_23", args.sort_expert_rows)
-    set_default_on("LLAMA_INKLING2_MEAN_MASK_DECODE", args.mean_mask_decode)
-    set_default_on("GGML_CUDA_FATTN_REL_QUERY_FIRST", args.query_first_decode)
-    set_default_on("LLAMA_INKLING2_COMPACT_GREEDY", args.compact_greedy)
+    set_default_on("GGML_CUDA_MMVQ_EXPERT_SORT_23", args.sort_expert_rows, "sort_expert_rows")
+    set_default_on("LLAMA_INKLING2_MEAN_MASK_DECODE", args.mean_mask_decode, "mean_mask_decode")
+    set_default_on("GGML_CUDA_FATTN_REL_QUERY_FIRST", args.query_first_decode, "query_first_decode")
+    set_default_on("LLAMA_INKLING2_COMPACT_GREEDY", args.compact_greedy, "compact_greedy")
     if args.reference_sinks:
         env["LLAMA_INKLING2_SHIFT_SINKS"] = "1"
-    else:
-        env.pop("LLAMA_INKLING2_SHIFT_SINKS", None)
-    set_default_on("LLAMA_INKLING2_KV_RUNS", args.kv_runs)
-    set_default_on("GGML_CUDA_FATTN_REL_RUNS_SHARED", args.kv_runs)
-    set_default_on("GGML_CUDA_FATTN_REL_PACKED_PREFILL", args.packed_prefill)
-    set_default_on("GGML_CUDA_F32_FEW", args.f32_few)
-    set_default_on("GGML_CUDA_MOE_FUSE", args.moe_fuse and args.f32_few)
-    set_default_on("GGML_CUDA_MMQ_TMA", args.mmq_tma)
-    set_default_on("GGML_CUDA_INKLING2_L2_PERSIST", args.l2_persist)
-    set_default_on("GGML_CUDA_L2_EXPERT_WARM", args.l2_expert_warm)
-    set_default_on("LLAMA_INKLING2_ROUTER_BAKE", args.router_bake)
-    set_default_on("GGML_CUDA_MOE_ROUTE_GATE", args.moe_route_gate)
+    set_default_on("LLAMA_INKLING2_KV_RUNS", args.kv_runs, "kv_runs")
+    set_default_on("GGML_CUDA_FATTN_REL_RUNS_SHARED", args.kv_runs, "kv_runs")
+    set_default_on("GGML_CUDA_FATTN_REL_PACKED_PREFILL", args.packed_prefill, "packed_prefill")
+    set_default_on("GGML_CUDA_F32_FEW", args.f32_few, "f32_few")
+    set_default_on("GGML_CUDA_MOE_FUSE", args.moe_fuse and args.f32_few, "moe_fuse")
+    set_default_on("GGML_CUDA_MMQ_TMA", args.mmq_tma, "mmq_tma")
+    set_default_on("GGML_CUDA_INKLING2_L2_PERSIST", args.l2_persist, "l2_persist")
+    set_default_on("GGML_CUDA_L2_EXPERT_WARM", args.l2_expert_warm, "l2_expert_warm")
+    set_default_on("LLAMA_INKLING2_ROUTER_BAKE", args.router_bake, "router_bake")
+    set_default_on("GGML_CUDA_MOE_ROUTE_GATE", args.moe_route_gate, "moe_route_gate")
     if draft is not None:
-        set_default_on("LLAMA_DSPARK_TRIM_BLOCK", args.dspark_trim_block)
+        set_default_on("LLAMA_DSPARK_TRIM_BLOCK", args.dspark_trim_block, "dspark_trim_block")
     if kv in ("q8_0", "f8_e4m3", "q4_0"):
-        set_default_on("LLAMA_INKLING2_KV_MIXED", args.kv_mixed)
+        set_default_on("LLAMA_INKLING2_KV_MIXED", args.kv_mixed, "kv_mixed")
         if args.kv_mixed and args.kv_mixed_hot is not None:
             env["LLAMA_INKLING2_KV_MIXED_HOT"] = str(args.kv_mixed_hot)
     else:
@@ -484,7 +487,7 @@ def make_plan(args):
     if args.reduction_route in ("host", "host-sliced"):
         env.update({"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0", "GGML_CUDA_AR_P2P_MAX_BYTES": "0",
                     "GGML_CUDA_AR_COPY_THRESHOLD": "1", "GGML_CUDA_AR_COPY_PEER": "0"})
-    set_default_on("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", args.ar_copy_capture)
+    set_default_on("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", args.ar_copy_capture, "ar_copy_capture")
     if args.host_owner_rows:
         if args.reduction_route == "engine" or args.reduction_wire != "bf16":
             raise ValueError("host-owner-rows requires a BF16 host or host-sliced route")
