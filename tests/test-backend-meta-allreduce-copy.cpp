@@ -88,6 +88,7 @@ static unsigned long long last_chunked_host = 0;
 static bool               last_split_seen = false; // and its reductions that went to owners and were gathered from them
 static unsigned long long last_split      = 0;
 static uint64_t n_host_slice_gathers = 0;
+static uint64_t n_copy_gathers = 0;
 static uint64_t n_nccl_slice_gathers = 0;
 static std::atomic<int> n_captures{0};
 static std::atomic<int> n_nccl_fallbacks{0};
@@ -118,6 +119,10 @@ static void log_cb(ggml_log_level level, const char * text, void * /*user_data*/
     unsigned long long host_gathers;
     if (strstr(text, " host-sliced gathers scheduled") && sscanf(text, "ggml_cuda_ar_pipeline_free: %llu", &host_gathers) == 1) {
         n_host_slice_gathers += host_gathers;
+    }
+    unsigned long long copy_gathers;
+    if (strstr(text, " copy-engine gathers scheduled") && sscanf(text, "ggml_cuda_ar_pipeline_free: %llu", &copy_gathers) == 1) {
+        n_copy_gathers += copy_gathers;
     }
     if (const char * chunked = strstr(text, "on the chunked kernel ")) {
         last_chunked_seen = sscanf(chunked, "on the chunked kernel %llu card to card, %llu through host memory",
@@ -746,16 +751,111 @@ static int test_direct(const std::vector<ggml_backend_dev_t> & devices, bool req
                     ok = false;
                 }
             }
-            if (!bf16 && (strcmp(route.name, "peer copy") == 0 || strcmp(route.name, "host chunked") == 0 || strcmp(route.name, "owner-slice") == 0)) {
+            if (!bf16 && (strcmp(route.name, "peer copy") == 0 || strcmp(route.name, "host chunked") == 0 ||
+                    strcmp(route.name, "host copy") == 0 || strcmp(route.name, "owner-slice") == 0)) {
                 set_env("GGML_CUDA_GRAPH_MAX", "0");
+                const uint64_t copy_before = n_copy_gathers;
                 ok = test_gather_graph(devices, 512) && ok;
                 ok = test_gather_graph(devices, 513) && ok;
+                if (strcmp(route.name, "host copy") == 0) {
+                    // Periodic axis-0 gathers (aligned and unaligned, plus rotating empty ranks): live runs use copy engines,
+                    // captured runs fall back cleanly when ce_cap is off.
+                    ok = test_gather_graph(devices, 23, 4608, true) && ok;
+                    ok = test_gather_graph(devices, 23, 4093, true) && ok;
+                    ok = test_gather_graph(devices, 513, 4608, true) && ok;
+                    // Direct PAD gather covering inactive rank (zero_first), extra dim0/dim1 padding (logits_t shape),
+                    // and multi-chunk (> 32 MB single-rank slice) copy-engine gather.
+                    {
+                        void * ce_comm = init(backends.data(), backends.size());
+                        GGML_ASSERT(ce_comm);
+                        auto check_pad_gather = [&](int64_t d0, int64_t d1, int pad_d0_after, int pad_d1_after, bool meta_flag, bool one_heavy) {
+                            const int64_t ne0 = d0 + pad_d0_after;
+                            const int64_t ne1 = d1 + pad_d1_after;
+                            const int64_t ne_tot = ne0 * ne1;
+                            std::vector<ggml_context *> tctx(n);
+                            std::vector<ggml_tensor *> ts(n);
+                            std::vector<ggml_backend_buffer_t> bufs(n);
+                            std::vector<int64_t> obeg(n), olen(n);
+                            int64_t pos = 0;
+                            for (int r = 0; r < n; ++r) {
+                                olen[r] = one_heavy ? (r == 0 ? d0 : 0) : (r == n - 1 ? d0 - pos : d0 / n);
+                                obeg[r] = pos;
+                                pos += olen[r];
+                                tctx[r] = ggml_init({ggml_tensor_overhead(), nullptr, true});
+                                ts[r] = ggml_new_tensor_2d(tctx[r], GGML_TYPE_F32, ne0, ne1);
+                                ts[r]->op = GGML_OP_PAD;
+                                memset(ts[r]->op_params, 0, sizeof(ts[r]->op_params));
+                                ts[r]->op_params[0] = (int32_t) obeg[r];
+                                ts[r]->op_params[1] = (int32_t) (ne0 - obeg[r] - olen[r]);
+                                ts[r]->op_params[2] = 0;
+                                ts[r]->op_params[3] = pad_d1_after;
+                                bufs[r] = ggml_backend_alloc_ctx_tensors(tctx[r], backends[r]);
+                                GGML_ASSERT(bufs[r]);
+                            }
+                            std::vector<uint32_t> host_in(ne_tot), host_want(ne_tot), host_got(ne_tot);
+                            bool pad_ok = true;
+                            for (int iter = 0; iter < 3; ++iter) {
+                                std::fill(host_want.begin(), host_want.end(), 0u);
+                                for (int r = 0; r < n; ++r) {
+                                    const bool active = !(iter == 1 && r == (one_heavy ? 0 : 1));
+                                    ts[r]->flags = (active ? GGML_TENSOR_FLAG_COMPUTE : 0) | (meta_flag ? GGML_TENSOR_FLAG_META : 0);
+                                    std::fill(host_in.begin(), host_in.end(), active ? 0u : 0xdeadbeefu);
+                                    for (int64_t row = 0; row < d1; ++row) {
+                                        for (int64_t c = obeg[r]; c < obeg[r] + olen[r]; ++c) {
+                                            const uint32_t val = 0x3f800000u ^ (uint32_t) (row * 131 + c * 17 + r * 7 + iter);
+                                            if (active) {
+                                                host_in[row * ne0 + c] = val;
+                                                host_want[row * ne0 + c] = val;
+                                            }
+                                        }
+                                    }
+                                    ggml_backend_tensor_set(ts[r], host_in.data(), 0, host_in.size() * sizeof(uint32_t));
+                                }
+                                pad_ok = pad_ok && gather(ce_comm, ts.data());
+                                for (auto b : backends) { ggml_backend_synchronize(b); }
+                                for (int r = 0; r < n && pad_ok; ++r) {
+                                    ggml_backend_tensor_get(ts[r], host_got.data(), 0, host_got.size() * sizeof(uint32_t));
+                                    if (host_got != host_want) {
+                                        fprintf(stderr, "FAIL: CE PAD gather d0=%lld d1=%lld pad=(%d,%d) iter=%d rank=%d mismatch\n",
+                                                (long long) d0, (long long) d1, pad_d0_after, pad_d1_after, iter, r);
+                                        pad_ok = false;
+                                    }
+                                }
+                            }
+                            for (int r = 0; r < n; ++r) {
+                                ggml_backend_buffer_free(bufs[r]);
+                                ggml_free(tctx[r]);
+                            }
+                            return pad_ok;
+                        };
+                        // Padded non-META logits shape (dim0 + dim1 pad) with inactive rank
+                        ok = check_pad_gather(20003, 5, 29, 1, false, false) && ok;
+                        // Multi-chunk 1D (> 32 MB slice on rank 0)
+                        ok = check_pad_gather(9 * 1024 * 1024, 1, 0, 0, true, true) && ok;
+                        // Multi-chunk 2D periodic (> 32 MB across rows on rank 0)
+                        ok = check_pad_gather(200000, 44, 0, 0, true, true) && ok;
+                        free(ce_comm);
+                    }
+                    const bool ce_ran = n_copy_gathers > copy_before;
+                    printf("%s: %d-rank host copy scheduled %llu copy-engine gathers\n",
+                           ce_ran ? "ok" : "FAIL", n, (unsigned long long) (n_copy_gathers - copy_before));
+                    ok = ce_ran && ok;
+                    set_env("GGML_CUDA_AR_GATHER_COPY_LEGACY", "1");
+                    const uint64_t legacy_before = n_copy_gathers;
+                    ok = test_gather_graph(devices, 23, 4608, true) && ok;
+                    ok = (n_copy_gathers == legacy_before) && ok;
+                    set_env("GGML_CUDA_AR_GATHER_COPY_LEGACY", nullptr);
+                }
                 if (n > 2 && strcmp(route.name, "host chunked") == 0) {
-                    set_env("GGML_CUDA_AR_GATHER_HOST_SLICES", "1");
+                    // Default-on host_slices must schedule host-sliced gathers without setting the env var.
                     const uint64_t before = n_host_slice_gathers;
                     ok = test_gather_graph(devices, 23, 4608, true) && ok;
                     ok = test_gather_graph(devices, 513, 4608, true) && ok;
                     ok = n_host_slice_gathers > before && ok;
+                    set_env("GGML_CUDA_AR_GATHER_HOST_SLICES", "0");
+                    const uint64_t off_before = n_host_slice_gathers;
+                    ok = test_gather_graph(devices, 23, 4608, true) && ok;
+                    ok = (n_host_slice_gathers == off_before) && ok;
                     set_env("GGML_CUDA_AR_GATHER_HOST_SLICES", nullptr);
                 }
                 if (owner_requested) {
@@ -880,12 +980,15 @@ static int benchmark_collectives(const std::vector<ggml_backend_dev_t> & devices
                     fprintf(stderr, "FAIL: owner-slice-peer protocol was not selected\n");
                     return 1;
                 }
+                const bool striped_gather = getenv("GGML_TEST_COLLECTIVE_STRIPED") != nullptr && atoi(getenv("GGML_TEST_COLLECTIVE_STRIPED")) != 0;
+                const char * width_env = getenv("GGML_TEST_COLLECTIVE_WIDTH");
+                const int64_t width = width_env ? std::max<int64_t>(4, atoll(width_env)) : 4096;
                 for (int rows : {1, 4, 8, 23, 40, 65, 69, 108, 128, 512, 513}) {
                     const char * only_rows = getenv("GGML_TEST_COLLECTIVE_ROWS");
                     if (only_rows != nullptr && rows != atoi(only_rows)) { continue; }
                     for (int operation : {0, 1, 2}) { // reset only, reduce, gather
-                        if ((bf16 && operation != 1) || (operation == 2 && rows < (int) devices.size())) { continue; } // gather preserves F32 bits
-                        const int64_t ne = int64_t(rows)*4096;
+                        if ((bf16 && operation != 1) || (operation == 2 && !striped_gather && rows < (int) devices.size())) { continue; } // gather preserves F32 bits
+                        const int64_t ne = int64_t(rows)*width;
                         std::vector<ggml_context *> contexts;
                         std::vector<ggml_backend_buffer_t> buffers;
                         std::vector<ggml_cgraph *> graphs;
@@ -895,10 +998,13 @@ static int benchmark_collectives(const std::vector<ggml_backend_dev_t> & devices
                             auto * ctx = ggml_init({(size_t(delay_steps) + 16)*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
                             contexts.push_back(ctx);
                             auto * graph = ggml_new_graph(ctx);
-                            const int64_t owner_begin = operation == 2 ? rows*rank/devices.size() : 0;
-                            const int64_t owner_end = operation == 2 ? rows*(rank + 1)/devices.size() : rows;
-                            auto * input = operation == 2 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4096, owner_end - owner_begin) :
-                                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne);
+                            const int64_t split_dim = striped_gather ? width : rows;
+                            const int64_t owner_begin = operation == 2 ? split_dim*rank/devices.size() : 0;
+                            const int64_t owner_end = operation == 2 ? split_dim*(rank + 1)/devices.size() : split_dim;
+                            auto * input = operation == 2
+                                ? (striped_gather ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, owner_end - owner_begin, rows)
+                                                  : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, owner_end - owner_begin))
+                                : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne);
                             ggml_set_input(input);
                             ggml_set_output(input); // replay always starts from the original contribution
                             ggml_tensor * delay = nullptr;
@@ -910,9 +1016,11 @@ static int benchmark_collectives(const std::vector<ggml_backend_dev_t> & devices
                                 for (int step = 0; step < delay_steps; ++step) { current = ggml_scale(ctx, current, 1.0f); }
                                 ggml_build_forward_expand(graph, current);
                             }
-                            auto * out = operation == 2 ? ggml_pad_ext(ctx, input,
-                                0, 0, (int) owner_begin, (int) (rows - owner_end), 0, 0, 0, 0) :
-                                ggml_scale(ctx, input, 1.0f);
+                            auto * out = operation == 2
+                                ? (striped_gather
+                                    ? ggml_pad_ext(ctx, input, (int) owner_begin, (int) (width - owner_end), 0, 0, 0, 0, 0, 0)
+                                    : ggml_pad_ext(ctx, input, 0, 0, (int) owner_begin, (int) (rows - owner_end), 0, 0, 0, 0))
+                                : ggml_scale(ctx, input, 1.0f);
                             if (operation == 2) { out->flags |= GGML_TENSOR_FLAG_META; }
                             ggml_set_output(out);
                             ggml_build_forward_expand(graph, out);
@@ -1006,9 +1114,10 @@ static int benchmark_collectives(const std::vector<ggml_backend_dev_t> & devices
                             for (size_t rank = 0; rank < devices.size(); ++rank) {
                                 ggml_backend_tensor_get(outputs[rank], actual.data(), 0, ggml_nbytes(outputs[rank]));
                                 for (int64_t i = 0; i < ne; ++i) {
-                                    const int64_t row = i/4096;
+                                    const int64_t coord = striped_gather ? i % width : i / width;
+                                    const int64_t split_dim = striped_gather ? width : rows;
                                     size_t owner = 0;
-                                    while (owner + 1 < devices.size() && row >= int64_t(rows*(owner + 1))/int64_t(devices.size())) {
+                                    while (owner + 1 < devices.size() && coord >= int64_t(split_dim*(owner + 1))/int64_t(devices.size())) {
                                         ++owner;
                                     }
                                     const float expected = operation == 1 ? sum_expected :

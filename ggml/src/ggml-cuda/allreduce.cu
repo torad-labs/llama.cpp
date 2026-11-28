@@ -525,7 +525,8 @@ struct ggml_cuda_ar_owner_layout {
     int64_t begin[GGML_CUDA_MAX_DEVICES] = {};
     int64_t len[GGML_CUDA_MAX_DEVICES] = {};
     bool valid = false;
-    uint32_t host_period = 0; // words until the owner ranges repeat
+    uint32_t host_period = 0; // words until the owner ranges repeat (16-byte aligned for SM host_slices)
+    int64_t ce_period = 0;    // words until the owner ranges repeat (4-byte aligned for copy-engine gather)
     int64_t period = 0;       // the reduction to owners: elements until the ranges repeat, 0 when they do not
 };
 
@@ -1233,6 +1234,8 @@ struct ggml_cuda_ar_pipeline {
     bool     gather_peer;    // large captured gathers push into a separate parity ring on each peer
     bool     host_slices;    // stage only owned gather words in host memory
     uint64_t n_host_slice_gathers;
+    bool     gather_copy;    // stage owned gather slices via copy engines on the host route
+    uint64_t n_copy_gathers;
     bool     owner_slices;   // captured gathers write only each rank's own slice to every peer
     bool     host_owner_rows;
     bool     host_owner_stream_ordered;
@@ -2240,8 +2243,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             GGML_LOG_WARN("%s: gather inbox allocation failed; large gathers stage through host memory\n", __func__);
         }
     }
-    p->host_slices = ggml_env_switch("GGML_CUDA_AR_GATHER_HOST_SLICES") && !p->gather_peer;
+    p->host_slices = !ggml_env_switch("GGML_CUDA_AR_GATHER_HOST_SLICES_LEGACY") &&
+                     ggml_env_switch("GGML_CUDA_AR_GATHER_HOST_SLICES") && !p->gather_peer;
     p->owner_slices = ggml_env_switch("GGML_CUDA_AR_GATHER_OWNER_SLICES") && p->gather_peer;
+    bool recv_streams_ok = true;
+    for (size_t i = 0; i < n_devices; ++i) {
+        recv_streams_ok = recv_streams_ok && p->recv_streams[i] != nullptr;
+    }
+    p->gather_copy = !ggml_env_switch("GGML_CUDA_AR_GATHER_COPY_LEGACY") &&
+                     !p->copy_peer && !p->gather_peer && p->copy_threshold > 0 && recv_streams_ok;
 
     GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
                   "%zu KB chunked kernel staging + %zu KB LL staging (up to %zu KB on the wire) + %zu MB copy-engine %s per GPU, "
@@ -2257,6 +2267,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
             GGML_LOG_INFO("%s: copy-engine receives on a stream a peer, each as its sender stages it, from %zu bytes on the wire; "
                           "in rank order on one stream under that\n", __func__, p->recv_streams_min_bytes);
         }
+    }
+    if (p->gather_copy) {
+        GGML_LOG_INFO("%s: copy-engine host gather enabled\n", __func__);
     }
     if (p->host_slices) {
         GGML_LOG_INFO("%s: host-staged owner-slice gather enabled\n", __func__);
@@ -2285,6 +2298,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
 
     if (p->host_slices) {
         GGML_LOG_DEBUG("%s: %llu host-sliced gathers scheduled\n", __func__, (unsigned long long) p->n_host_slice_gathers);
+    }
+    if (p->gather_copy) {
+        GGML_LOG_DEBUG("%s: %llu copy-engine gathers scheduled\n", __func__, (unsigned long long) p->n_copy_gathers);
     }
 
     // Drain all in-flight kernels and copies before tearing down resources.
@@ -3602,55 +3618,327 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+static void ggml_cuda_ar_gather_d2h(
+        const ggml_cuda_ar_pipeline * p, int rank, const void * src_base,
+        size_t begin_bytes, size_t len_bytes, size_t pitch_bytes,
+        size_t row_start, size_t n_rows, size_t width_off, size_t width_bytes,
+        cudaStream_t stream) {
+    if (width_bytes == 0 || n_rows == 0) {
+        return;
+    }
+    const char * src = static_cast<const char *>(src_base) + row_start * pitch_bytes + begin_bytes + width_off;
+    if (n_rows == 1 || (width_off == 0 && width_bytes == pitch_bytes && len_bytes == pitch_bytes)) {
+        CUDA_CHECK(cudaMemcpyAsync(p->host_large[rank].host, src, width_bytes * n_rows,
+                                   cudaMemcpyDeviceToHost, stream));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(p->host_large[rank].host, len_bytes, src, pitch_bytes,
+                                     len_bytes, n_rows, cudaMemcpyDeviceToHost, stream));
+    }
+}
+
+static void ggml_cuda_ar_gather_h2d(
+        const ggml_cuda_ar_pipeline * p, int peer, void * dst_base,
+        size_t begin_bytes, size_t len_bytes, size_t pitch_bytes,
+        size_t row_start, size_t n_rows, size_t width_off, size_t width_bytes,
+        cudaStream_t stream) {
+    if (width_bytes == 0 || n_rows == 0) {
+        return;
+    }
+    char * dst = static_cast<char *>(dst_base) + row_start * pitch_bytes + begin_bytes + width_off;
+    if (n_rows == 1 || (width_off == 0 && width_bytes == pitch_bytes && len_bytes == pitch_bytes)) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, p->host_large[peer].host, width_bytes * n_rows,
+                                   cudaMemcpyHostToDevice, stream));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(dst, pitch_bytes, p->host_large[peer].host, len_bytes,
+                                     len_bytes, n_rows, cudaMemcpyHostToDevice, stream));
+    }
+}
+
+// One live copy-engine gather round: each rank D2Hs only its owned slice to host_large[i] and H2Ds peer slices into data[i].
+static void ggml_cuda_ar_allgather_copy_round_live(
+        ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, void * const * data,
+        const size_t * begin_bytes, const size_t * len_bytes, size_t pitch_bytes,
+        size_t row_start, size_t n_rows, size_t width_off, const size_t * width_bytes) {
+    const int n = p->n_devices;
+    uint32_t pace_target = 0;
+    const int slot = ggml_cuda_ar_acquire_slot(p, false, false, &pace_target);
+
+    size_t chunk_total_bytes = 0;
+    for (int i = 0; i < n; ++i) {
+        chunk_total_bytes += width_bytes[i] * n_rows;
+    }
+    const bool rank_order = p->recv_rank_order || chunk_total_bytes < p->recv_streams_min_bytes;
+    ggml_backend_cuda_context * contexts[GGML_CUDA_MAX_DEVICES] = {};
+
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        contexts[i] = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(contexts[i]->device == p->devices[i]);
+        ggml_cuda_ar_wait_for_compute(p, contexts[i], i, slot);
+        if (pace_target > 0) {
+            ggml_cuda_ar_pace_wait(p, pace_target, p->streams[i]);
+        }
+        if (p->ce_tok) {
+            ggml_cuda_ar_ce_wait_send(p, i, p->streams[i]);
+        } else {
+            for (int peer = 0; peer < n; ++peer) {
+                if (peer == i) { continue; }
+                if (p->host_large_read_done_valid) {
+                    CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->host_large_read_done[peer]));
+                } else if (p->recv_peer_done_valid) {
+                    CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->recv_peer_done[peer][i < peer ? i : i - 1]));
+                }
+            }
+        }
+        ggml_cuda_ar_gather_d2h(p, i, data[i], begin_bytes[i], len_bytes[i], pitch_bytes,
+                                row_start, n_rows, width_off, width_bytes[i], p->streams[i]);
+        if (p->ce_tok) {
+            ggml_cuda_ar_ce_publish_send(p, i, p->streams[i]);
+        }
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[0], p->streams[i]));
+    }
+
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        const cudaStream_t stream = contexts[i]->stream();
+        if (rank_order) {
+            const cudaStream_t recv = p->recv_streams[i];
+            // Wait for compute (PAD / zero_first) before H2D writes peer slices into data[i].
+            CUDA_CHECK(cudaStreamWaitEvent(recv, p->ev_pool[i][slot].app));
+            for (int peer = 0; peer < n; ++peer) {
+                if (peer == i) { continue; }
+                CUDA_CHECK(cudaStreamWaitEvent(recv, p->ev_pool[peer][slot].cpy[0]));
+                ggml_cuda_ar_gather_h2d(p, peer, data[i], begin_bytes[peer], len_bytes[peer], pitch_bytes,
+                                        row_start, n_rows, width_off, width_bytes[peer], recv);
+            }
+            if (p->ce_tok) {
+                ggml_cuda_ar_ce_release_recv_all(p, i, recv);
+            }
+            CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], recv));
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, recv));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[i][slot].h2d));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[i][slot].cpy[0]));
+        } else {
+            for (int peer = 0; peer < n; ++peer) {
+                if (peer == i) { continue; }
+                const int index = peer < i ? peer : peer - 1;
+                const cudaStream_t recv = p->recv_peer_streams[i][index];
+                CUDA_CHECK(cudaStreamWaitEvent(recv, p->ev_pool[i][slot].app));
+                CUDA_CHECK(cudaStreamWaitEvent(recv, p->ev_pool[peer][slot].cpy[0]));
+                ggml_cuda_ar_gather_h2d(p, peer, data[i], begin_bytes[peer], len_bytes[peer], pitch_bytes,
+                                        row_start, n_rows, width_off, width_bytes[peer], recv);
+                if (p->ce_tok) {
+                    ggml_cuda_ar_ce_release_recv_peer(p, i, peer, recv);
+                }
+                CUDA_CHECK(cudaEventRecord(p->recv_peer_done[i][index], recv));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, p->recv_peer_done[i][index]));
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[i][slot].cpy[0]));
+        }
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+        if (!p->counter_sync_legacy && !p->slot_no_sync && p->pace_ptr != nullptr) {
+            ggml_cuda_ar_pace_signal(p, i, stream);
+        }
+    }
+    p->host_large_read_done_valid = rank_order;
+    p->recv_peer_done_valid       = !rank_order;
+}
+
+// One captured copy-engine gather round: cross-card handshakes use mapped rendezvous flags (stream memops when supported).
+static void ggml_cuda_ar_allgather_copy_round_captured(
+        ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, void * const * data,
+        const size_t * begin_bytes, const size_t * len_bytes, size_t pitch_bytes,
+        size_t row_start, size_t n_rows, size_t width_off, const size_t * width_bytes) {
+    const int n = p->n_devices;
+    p->ce_refusal_possible = true;
+    const int slot = ggml_cuda_ar_acquire_slot(p, false, /*graph_captured=*/true);
+
+    size_t chunk_total_bytes = 0;
+    for (int i = 0; i < n; ++i) {
+        chunk_total_bytes += width_bytes[i] * n_rows;
+    }
+    const bool use_peer_streams = !p->recv_rank_order && chunk_total_bytes >= p->recv_streams_min_bytes;
+
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        GGML_ASSERT(cuda_ctx->device == p->devices[i]);
+        ggml_cuda_ar_wait_for_compute(p, cuda_ctx, i, slot);
+        const cudaStream_t send = p->streams[i];
+        ggml_cuda_ar_ce_wait_send(p, i, send);
+        ggml_cuda_ar_gather_d2h(p, i, data[i], begin_bytes[i], len_bytes[i], pitch_bytes,
+                                row_start, n_rows, width_off, width_bytes[i], send);
+        ggml_cuda_ar_ce_publish_send(p, i, send);
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].cpy[0], send));
+    }
+
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        const cudaStream_t stream = cuda_ctx->stream();
+        if (use_peer_streams) {
+            for (int peer = 0; peer < n; ++peer) {
+                if (peer == i) { continue; }
+                const int index = peer < i ? peer : peer - 1;
+                const cudaStream_t recv = p->recv_peer_streams[i][index];
+                // Gate behind own send so send publishes before recv waits and compute finished before H2D writes data[i].
+                CUDA_CHECK(cudaStreamWaitEvent(recv, p->ev_pool[i][slot].cpy[0]));
+                ggml_cuda_ar_ce_wait_recv_peer(p, i, peer, recv);
+                ggml_cuda_ar_gather_h2d(p, peer, data[i], begin_bytes[peer], len_bytes[peer], pitch_bytes,
+                                        row_start, n_rows, width_off, width_bytes[peer], recv);
+                ggml_cuda_ar_ce_release_recv_peer(p, i, peer, recv);
+                CUDA_CHECK(cudaEventRecord(p->recv_peer_done[i][index], recv));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, p->recv_peer_done[i][index]));
+            }
+        } else {
+            const cudaStream_t recv = p->recv_streams[i];
+            CUDA_CHECK(cudaStreamWaitEvent(recv, p->ev_pool[i][slot].cpy[0]));
+            for (int peer = 0; peer < n; ++peer) {
+                if (peer == i) { continue; }
+                ggml_cuda_ar_ce_wait_recv_peer(p, i, peer, recv);
+                ggml_cuda_ar_gather_h2d(p, peer, data[i], begin_bytes[peer], len_bytes[peer], pitch_bytes,
+                                        row_start, n_rows, width_off, width_bytes[peer], recv);
+            }
+            ggml_cuda_ar_ce_release_recv_all(p, i, recv);
+            CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], recv));
+            CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, recv));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[i][slot].h2d));
+        }
+    }
+}
+
+static bool ggml_cuda_ar_allgather_copy(
+        ggml_cuda_ar_pipeline * p, ggml_backend_t * backends, void * const * data,
+        const bool * zero_first, int64_t words, const ggml_cuda_ar_owner_layout & owner) {
+    const int n = p->n_devices;
+    const bool capturing = ggml_cuda_ar_capturing(backends[0]);
+    if (capturing && (!p->ce_cap || p->ce_tok == nullptr)) {
+        return false;
+    }
+    GGML_ASSERT(owner.ce_period > 0 && words % owner.ce_period == 0);
+    const size_t pitch_bytes = (size_t) owner.ce_period * sizeof(uint32_t);
+    const size_t n_rows      = (size_t) (words / owner.ce_period);
+    const size_t nbytes      = (size_t) words * sizeof(uint32_t);
+
+    size_t begin_bytes[GGML_CUDA_MAX_DEVICES] = {};
+    size_t len_bytes[GGML_CUDA_MAX_DEVICES]   = {};
+    size_t max_len_bytes = 0;
+    for (int i = 0; i < n; ++i) {
+        begin_bytes[i] = (size_t) owner.begin[i] * sizeof(uint32_t);
+        len_bytes[i]   = (size_t) owner.len[i] * sizeof(uint32_t);
+        max_len_bytes  = std::max(max_len_bytes, len_bytes[i]);
+    }
+    if (n_rows > 1 && max_len_bytes > p->copy_bytes) {
+        return false;
+    }
+
+    for (int i = 0; i < n; ++i) {
+        if (zero_first[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+            CUDA_CHECK(cudaMemsetAsync(data[i], 0, nbytes, cuda_ctx->stream()));
+        }
+    }
+    if (max_len_bytes == 0) {
+        return true;
+    }
+
+    p->n_copy_gathers++;
+    auto run_round = [&](size_t row_start, size_t this_rows, size_t width_off, const size_t * this_width) {
+        if (capturing) {
+            ggml_cuda_ar_allgather_copy_round_captured(
+                p, backends, data, begin_bytes, len_bytes, pitch_bytes, row_start, this_rows, width_off, this_width);
+        } else {
+            ggml_cuda_ar_allgather_copy_round_live(
+                p, backends, data, begin_bytes, len_bytes, pitch_bytes, row_start, this_rows, width_off, this_width);
+        }
+    };
+
+    if (n_rows == 1) {
+        for (size_t width_off = 0; width_off < max_len_bytes; width_off += p->copy_bytes) {
+            size_t this_width[GGML_CUDA_MAX_DEVICES] = {};
+            for (int i = 0; i < n; ++i) {
+                this_width[i] = width_off < len_bytes[i] ? std::min(p->copy_bytes, len_bytes[i] - width_off) : 0;
+            }
+            run_round(0, 1, width_off, this_width);
+        }
+    } else {
+        const size_t rows_per_chunk = p->copy_bytes / max_len_bytes;
+        GGML_ASSERT(rows_per_chunk > 0);
+        for (size_t row_start = 0; row_start < n_rows; row_start += rows_per_chunk) {
+            const size_t this_rows = std::min(rows_per_chunk, n_rows - row_start);
+            run_round(row_start, this_rows, 0, len_bytes);
+        }
+    }
+    return true;
+}
+
 static ggml_cuda_ar_owner_layout ggml_cuda_ar_owner_layout_of(ggml_tensor ** tensors, int n_ranks, bool host_slices) {
     ggml_cuda_ar_owner_layout owner;
+    const int64_t words = ggml_nbytes(tensors[0]) / sizeof(uint32_t);
     for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
         ggml_cuda_ar_owner_layout candidate;
-        candidate.valid = true;
-        int64_t total = 0;
+        bool axis_ok = tensors[0]->nb[axis] % sizeof(uint32_t) == 0;
         const int64_t words_per_count = tensors[0]->nb[axis] / sizeof(uint32_t);
-        for (int rank = 0; rank < n_ranks; ++rank) {
+        int64_t pad_before = 0;
+        int64_t total = 0;
+        bool exact_meta = true;
+        for (int rank = 0; axis_ok && rank < n_ranks; ++rank) {
             const ggml_tensor * tensor = tensors[rank];
-            if (tensor->op != GGML_OP_PAD || (tensor->flags & GGML_TENSOR_FLAG_META) == 0 ||
-                    !ggml_is_contiguous(tensor) || tensor->nb[axis] % sizeof(uint32_t) != 0) {
-                candidate.valid = false;
+            if (tensor->op != GGML_OP_PAD || !ggml_is_contiguous(tensor) ||
+                    !ggml_are_same_shape(tensor, tensors[0]) || !ggml_are_same_stride(tensor, tensors[0])) {
+                axis_ok = false;
                 break;
             }
             const int64_t before = ggml_get_op_params_i32(tensor, 2*axis + 0);
-            const int64_t after = ggml_get_op_params_i32(tensor, 2*axis + 1);
-            const int64_t count = tensor->ne[axis] - before - after;
-            if (before < 0 || after < 0 || count < 0 || before != total) {
-                candidate.valid = false;
+            const int64_t after  = ggml_get_op_params_i32(tensor, 2*axis + 1);
+            const int64_t count  = tensor->ne[axis] - before - after;
+            if (rank == 0) {
+                pad_before = before;
+            }
+            if (before < 0 || after < 0 || count < 0 || before != pad_before + total) {
+                axis_ok = false;
                 break;
             }
-            candidate.begin[rank] = total*words_per_count;
-            candidate.len[rank] = count*words_per_count;
+            exact_meta = exact_meta && (tensor->flags & GGML_TENSOR_FLAG_META) != 0;
+            for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+                if (d == axis) { continue; }
+                const int32_t p0 = ggml_get_op_params_i32(tensor, 2*d + 0);
+                const int32_t p1 = ggml_get_op_params_i32(tensor, 2*d + 1);
+                if (p0 != ggml_get_op_params_i32(tensors[0], 2*d + 0) ||
+                        p1 != ggml_get_op_params_i32(tensors[0], 2*d + 1)) {
+                    axis_ok = false;
+                    break;
+                }
+                if (p0 != 0 || p1 != 0) {
+                    exact_meta = false;
+                }
+            }
+            candidate.begin[rank] = before * words_per_count;
+            candidate.len[rank]   = count * words_per_count;
             total += count;
         }
-        const int64_t period = total*words_per_count;
-        const int64_t words = ggml_nbytes(tensors[0])/sizeof(uint32_t);
-        if (host_slices && candidate.valid && period > 0 && period <= INT_MAX && words%period == 0) {
+        const int64_t period = tensors[0]->ne[axis] * words_per_count;
+        exact_meta = exact_meta && pad_before == 0 && total == tensors[0]->ne[axis];
+        if (!axis_ok || total <= 0 || pad_before + total > tensors[0]->ne[axis] || period <= 0 || words % period != 0) {
+            continue;
+        }
+        candidate.ce_period = period;
+        candidate.valid = exact_meta && period == words;
+        if (host_slices && exact_meta && period <= INT_MAX) {
             bool aligned = true;
             for (int rank = 0; rank < n_ranks; ++rank) {
-                aligned &= (candidate.begin[rank]%4 == 0 && candidate.len[rank]%4 == 0 &&
-                            uintptr_t(tensors[rank]->data)%sizeof(uint4) == 0 && ggml_are_same_shape(tensors[rank], tensors[0]) &&
-                            ggml_are_same_stride(tensors[rank], tensors[0]));
-                for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-                    if (d != axis && (ggml_get_op_params_i32(tensors[rank], 2*d) || ggml_get_op_params_i32(tensors[rank], 2*d + 1))) {
-                        aligned = false;
-                    }
-                }
+                aligned = aligned && candidate.begin[rank] % 4 == 0 && candidate.len[rank] % 4 == 0 &&
+                          uintptr_t(tensors[rank]->data) % sizeof(uint4) == 0;
             }
             if (aligned) {
                 candidate.host_period = (uint32_t) period;
             }
         }
-        if (candidate.valid && total == tensors[0]->ne[axis] && (period == words || candidate.host_period != 0)) {
-            if (owner.valid) {
-                return {}; // ambiguous axes must retain the generic bitwise gather
-            }
-            owner = candidate;
+        if (owner.ce_period > 0) {
+            return {}; // ambiguous axes must retain the generic bitwise gather
         }
+        owner = candidate;
     }
     return owner;
 }
@@ -3673,12 +3961,19 @@ size_t ggml_cuda_ar_equal_gather_count(ggml_tensor ** tensors, size_t n_ranks) {
     return count;
 }
 
+static constexpr size_t GGML_CUDA_AR_GATHER_COPY_MIN_BYTES = 256 * 1024; // below 256 KB, host_slices SM kernel has lower latency
+
 bool ggml_cuda_ar_allgather(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
         ggml_tensor           ** tensors) {
     GGML_ASSERT(p != nullptr);
     GGML_ASSERT(p->n_devices >= 2 && p->n_devices <= GGML_CUDA_MAX_DEVICES);
+
+    if (p->ce_tok && p->ce_refusal_possible && !ggml_cuda_ar_capturing(backends[0])) {
+        ggml_cuda_ar_ce_reset_after_refusal(p, backends);
+        p->ce_refusal_possible = false;
+    }
 
     const size_t nbytes = ggml_nbytes(tensors[0]);
     GGML_ASSERT(nbytes % sizeof(uint32_t) == 0);
@@ -3721,6 +4016,7 @@ bool ggml_cuda_ar_allgather(
             if (q8_ok) {
                 ggml_cuda_ar_owner_layout q8_owner;
                 q8_owner.valid = true;
+                q8_owner.ce_period = q8_words;
                 bool aligned = p->host_slices && q8_words <= INT_MAX;
                 for (int i = 0; i < p->n_devices; ++i) {
                     q8_owner.begin[i] = (owner.begin[i] / QK8_1) * q8_words_per_block;
@@ -3736,7 +4032,12 @@ bool ggml_cuda_ar_allgather(
                 const bool use_ll = q8_wire_bytes <= p->p2p_max_bytes || q8_wire_bytes <= p->ll_max_bytes;
                 const bool gather_peer = p->gather_peer && !use_ll;
                 const size_t max_chunk_elems = (gather_peer ? GGML_CUDA_AR_PEER_MAX_BYTES : p->buf_bytes) / sizeof(uint32_t);
-                const bool owner_copy = (gather_peer && p->owner_slices) ||
+                const size_t q8_ce_min = (q8_owner.host_period != 0 && p->n_devices > 2)
+                    ? std::max(p->copy_threshold, GGML_CUDA_AR_GATHER_COPY_MIN_BYTES) : p->copy_threshold;
+                const bool q8_use_ce = p->gather_copy && p->copy_threshold > 0 && !use_ll &&
+                                       q8_wire_bytes >= q8_ce_min &&
+                                       (!ggml_cuda_ar_capturing(backends[0]) || (p->ce_cap && p->ce_tok != nullptr));
+                const bool owner_copy = q8_use_ce || (gather_peer && p->owner_slices) ||
                     (q8_owner.host_period != 0 && !use_ll && !gather_peer && p->n_devices > 2 && max_chunk_elems % 4 == 0);
 
                 for (int i = 0; i < p->n_devices; ++i) {
@@ -3770,7 +4071,9 @@ bool ggml_cuda_ar_allgather(
                 }
 
                 const bool no_zero[GGML_CUDA_MAX_DEVICES] = {};
-                ggml_cuda_ar_launch_kernels<uint32_t, uint32_t>(p, backends, q8_data, no_zero, q8_words, &q8_owner);
+                if (!q8_use_ce || !ggml_cuda_ar_allgather_copy(p, backends, q8_data, no_zero, q8_words, q8_owner)) {
+                    ggml_cuda_ar_launch_kernels<uint32_t, uint32_t>(p, backends, q8_data, no_zero, q8_words, &q8_owner);
+                }
 
                 for (int i = 0; i < p->n_devices; ++i) {
                     ggml_cuda_set_device(p->devices[i]);
@@ -3780,6 +4083,14 @@ bool ggml_cuda_ar_allgather(
                 return true;
             }
         }
+    }
+
+    const bool use_ll = nbytes <= p->p2p_max_bytes || nbytes <= p->ll_max_bytes;
+    const size_t ce_min_bytes = (owner.host_period != 0 && p->n_devices > 2)
+        ? std::max(p->copy_threshold, GGML_CUDA_AR_GATHER_COPY_MIN_BYTES) : p->copy_threshold;
+    if (p->gather_copy && p->copy_threshold > 0 && !use_ll && owner.ce_period > 0 && nbytes >= ce_min_bytes &&
+            ggml_cuda_ar_allgather_copy(p, backends, data, zero_first, words, owner)) {
+        return true;
     }
 
     ggml_cuda_ar_launch_kernels<uint32_t, uint32_t>(p, backends, data, zero_first, words, &owner);
