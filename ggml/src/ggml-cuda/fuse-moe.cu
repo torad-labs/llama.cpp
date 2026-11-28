@@ -13,7 +13,7 @@
 
 // Plan 17 section C, group 3: Inkling 2's routed-expert chain at decode rows.
 //  - moe_router_chain: the F32 router product, the sigmoid/bias top-k selection, the routes sorted by the card's local
-//    experts and the q8_1 copy of the expert input, one launch a layer.
+//    experts and the q8_1 copy of the expert input. Wide TMA splits the product and selection.
 //  - moe_gate_up_situ: the merged gate/up product with the SITU activation in its epilogue.
 //  - moe_experts_weighted_sum: the down product with the weighted sum of the selected experts in its epilogue.
 // Each keeps the arithmetic and its order of the launches it replaces: the router product f32_cols' summation order
@@ -28,6 +28,11 @@
 #define MOE_CHAIN_ROWS       3
 #define MOE_CHAIN_MAX_TOKENS 32
 
+constexpr int MOE_CHAIN_EMBD = 4608;
+constexpr int MOE_CHAIN_WIDE_ROWS = 6;
+constexpr int MOE_CHAIN_WIDE_CPL = 4;
+constexpr int MOE_CHAIN_SELECT_WARPS = 2;
+
 struct moe_chain_args {
     float   clamp_val;
     float   scale_val;
@@ -41,18 +46,18 @@ __device__ __forceinline__ int32_t moe_chain_local(int32_t expert, int32_t first
     return expert >= first && expert < first + count ? expert - first : -1;
 }
 
-template <int n_expert, int cpl, bool has_bias, bool tma_mode, bool wide = false>
-__global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain(
+template <int n_expert, int cpl, bool has_bias, bool tma_mode, bool wide = false, bool select_only = false>
+__global__ __launch_bounds__((select_only ? MOE_CHAIN_SELECT_WARPS : MOE_CHAIN_WARPS)*WARP_SIZE,
+    wide && !select_only ? 2 : 1) void moe_router_chain(
         const float * cur, const float * expert_cur, const float * router, const float * bias, float * logits,
         int32_t * ids, float * weights, int32_t * routes, block_q8_1 * q8, unsigned int * flag,
         int32_t * local_ids_out, const int n_embd, const int n_tokens, const int n_used,
-        const int ids_stride, const moe_chain_args args) {
+        const int ids_stride, const moe_chain_args args, float * route_logits) {
     static_assert(!wide || tma_mode);
     constexpr int ncol = 4*cpl;
-    constexpr int wide_routes = wide ? MMQ_TMA_MAX_TOKENS*8 : 1;
-    [[maybe_unused]] __shared__ int32_t wide_ids[wide_routes];
-    [[maybe_unused]] __shared__ float   wide_weights[wide_routes];
-    __shared__ float                     partial[MOE_CHAIN_WARPS][MOE_CHAIN_ROWS][ncol];
+    constexpr int rows = wide ? MOE_CHAIN_WIDE_ROWS : MOE_CHAIN_ROWS;
+    static_assert(!wide || n_expert % rows == 0);
+    __shared__ float partial[MOE_CHAIN_WARPS][rows*ncol];
     [[maybe_unused]] __shared__ uint32_t keys[tma_mode ? 1 : 256];
     __shared__ bool                      is_last;
 
@@ -64,113 +69,129 @@ __global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain
     const int cg   = lane/MOE_CHAIN_KLANES;
     const int tid  = threadIdx.x;
 
-    // the expert input as q8_1, a warp a block, as quantize_q8_1 writes it (n_embd a multiple of QK8_1, so a block never
-    // crosses a row)
-    if constexpr (!tma_mode) {
-        const int per_row = n_embd/QK8_1;
-        const int n_blk   = n_tokens*per_row;
-        const int stride  = gridDim.x*MOE_CHAIN_WARPS;
-        for (int b = blockIdx.x*MOE_CHAIN_WARPS + warp; b < n_blk; b += stride) {
-            const int   row = b/per_row;
-            const int   col = (b%per_row)*QK8_1;
-            const float xi  = expert_cur[(int64_t) row*n_embd + col + lane];
+    if constexpr (!select_only) {
+        // the expert input as q8_1, a warp a block, as quantize_q8_1 writes it (n_embd a multiple of QK8_1, so a block never
+        // crosses a row)
+        if constexpr (!tma_mode) {
+            const int per_row = n_embd/QK8_1;
+            const int n_blk   = n_tokens*per_row;
+            const int stride  = gridDim.x*MOE_CHAIN_WARPS;
+            for (int b = blockIdx.x*MOE_CHAIN_WARPS + warp; b < n_blk; b += stride) {
+                const int   row = b/per_row;
+                const int   col = (b%per_row)*QK8_1;
+                const float xi  = expert_cur[(int64_t) row*n_embd + col + lane];
 
-            float amax = warp_reduce_max<QK8_1>(fabsf(xi));
-            const float  d = amax/127.0f;
-            const int8_t q = amax == 0.0f ? 0 : roundf(xi/d);
-            const int  sum = warp_reduce_sum<QK8_1>((int) q);
+                float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+                const float  d = amax/127.0f;
+                const int8_t q = amax == 0.0f ? 0 : roundf(xi/d);
+                const int  sum = warp_reduce_sum<QK8_1>((int) q);
 
-            q8[b].qs[lane] = q;
-            if (lane == 0) {
-                q8[b].ds = make_half2(d, d*sum);
+                q8[b].qs[lane] = q;
+                if (lane == 0) {
+                    q8[b].ds = make_half2(d, d*sum);
+                }
             }
+        } else {
+            GGML_UNUSED(q8);
         }
-    } else {
-        GGML_UNUSED(q8);
-    }
 
-    // the router product, f32_cols' loop over this block's rows and the tokens as its columns
-    const int64_t row0 = int64_t(blockIdx.x)*MOE_CHAIN_ROWS;
-    const float * ar[MOE_CHAIN_ROWS];
+        // the router product, f32_cols' loop over this block's rows and the tokens as its columns
+        const int kdim = wide ? MOE_CHAIN_EMBD : n_embd;
+        const int64_t row0 = int64_t(wide ? blockIdx.y : blockIdx.x)*rows;
+        const float * ar[rows];
 #pragma unroll
-    for (int r = 0; r < MOE_CHAIN_ROWS; ++r) {
-        ar[r] = router + min(row0 + r, int64_t(n_expert - 1))*n_embd;
-    }
-    const int col0 = wide ? blockIdx.y*ncol : 0;
-    const float * xc[cpl];
-#pragma unroll
-    for (int j = 0; j < cpl; ++j) {
-        xc[j] = cur + min(int64_t(col0 + cg*cpl + j), int64_t(n_tokens - 1))*n_embd;
-    }
-
-    float acc[MOE_CHAIN_ROWS][cpl] = {};
-    const uint64_t policy = ggml_cuda_l2_policy_evict_first();
-    constexpr int64_t kstep = MOE_CHAIN_WARPS*MOE_CHAIN_KLANES*4;
-#pragma unroll 4
-    for (int64_t k0 = (warp*MOE_CHAIN_KLANES + kl)*4; k0 < n_embd; k0 += kstep) {
-        float4 av[MOE_CHAIN_ROWS];
-#pragma unroll
-        for (int r = 0; r < MOE_CHAIN_ROWS; ++r) {
-            const int4 raw = ggml_cuda_ldg_128_evict_first((const int4 *) (ar[r] + k0), policy);
-            memcpy(&av[r], &raw, sizeof(float4));
+        for (int r = 0; r < rows; ++r) {
+            ar[r] = router + (wide ? row0 + r : min(row0 + r, int64_t(n_expert - 1)))*kdim;
         }
+        const int col0 = wide ? blockIdx.x*ncol : 0;
+        const float * xc[cpl];
 #pragma unroll
         for (int j = 0; j < cpl; ++j) {
-            const float4 xv = __ldg((const float4 *) (xc[j] + k0));
+            xc[j] = cur + min(int64_t(col0 + cg*cpl + j), int64_t(n_tokens - 1))*kdim;
+        }
+
+        float acc[rows][cpl] = {};
+        [[maybe_unused]] const uint64_t policy = wide ? 0 : ggml_cuda_l2_policy_evict_first();
+        constexpr int kstep = MOE_CHAIN_WARPS*MOE_CHAIN_KLANES*4;
+#pragma unroll (wide ? 1 : 4)
+        for (std::conditional_t<wide, int, int64_t> k0 = (warp*MOE_CHAIN_KLANES + kl)*4; k0 < kdim; k0 += kstep) {
+            float4 av[rows];
 #pragma unroll
-            for (int r = 0; r < MOE_CHAIN_ROWS; ++r) {
-                acc[r][j] = fmaf(av[r].x, xv.x, acc[r][j]);
-                acc[r][j] = fmaf(av[r].y, xv.y, acc[r][j]);
-                acc[r][j] = fmaf(av[r].z, xv.z, acc[r][j]);
-                acc[r][j] = fmaf(av[r].w, xv.w, acc[r][j]);
+            for (int r = 0; r < rows; ++r) {
+                if constexpr (wide) {
+                    av[r] = *(const float4 *) (ar[r] + k0);
+                } else {
+                    const int4 raw = ggml_cuda_ldg_128_evict_first((const int4 *) (ar[r] + k0), policy);
+                    memcpy(&av[r], &raw, sizeof(float4));
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < cpl; ++j) {
+                const float4 xv = __ldg((const float4 *) (xc[j] + k0));
+#pragma unroll
+                for (int r = 0; r < rows; ++r) {
+                    acc[r][j] = fmaf(av[r].x, xv.x, acc[r][j]);
+                    acc[r][j] = fmaf(av[r].y, xv.y, acc[r][j]);
+                    acc[r][j] = fmaf(av[r].z, xv.z, acc[r][j]);
+                    acc[r][j] = fmaf(av[r].w, xv.w, acc[r][j]);
+                }
             }
         }
-    }
 
 #pragma unroll
-    for (int r = 0; r < MOE_CHAIN_ROWS; ++r) {
+        for (int r = 0; r < rows; ++r) {
 #pragma unroll
-        for (int j = 0; j < cpl; ++j) {
+            for (int j = 0; j < cpl; ++j) {
 #pragma unroll
-            for (int offset = MOE_CHAIN_KLANES/2; offset > 0; offset >>= 1) {
-                acc[r][j] += ggml_cuda_shfl_xor(acc[r][j], offset, WARP_SIZE);
-            }
-            if (kl == 0) {
-                partial[warp][r][cg*cpl + j] = acc[r][j];
+                for (int offset = MOE_CHAIN_KLANES/2; offset > 0; offset >>= 1) {
+                    acc[r][j] += ggml_cuda_shfl_xor(acc[r][j], offset, WARP_SIZE);
+                }
+                if (kl == 0) {
+                    partial[warp][wide ? (cg*cpl + j)*rows + r : r*ncol + cg*cpl + j] = acc[r][j];
+                }
             }
         }
-    }
-    __syncthreads();
+        __syncthreads();
 
-    for (int o = tid; o < MOE_CHAIN_ROWS*ncol; o += MOE_CHAIN_WARPS*WARP_SIZE) {
-        const int r = o%MOE_CHAIN_ROWS;
-        const int c = o/MOE_CHAIN_ROWS;
-        if (row0 + r < n_expert && col0 + c < n_tokens) {
-            float sum = 0.0f;
+        for (int o = tid; o < rows*ncol; o += MOE_CHAIN_WARPS*WARP_SIZE) {
+            const int r = o%rows;
+            const int c = o/rows;
+            if (row0 + r < n_expert && col0 + c < n_tokens) {
+                float sum = 0.0f;
 #pragma unroll
-            for (int w = 0; w < MOE_CHAIN_WARPS; ++w) {
-                sum += partial[w][r][c];
+                for (int w = 0; w < MOE_CHAIN_WARPS; ++w) {
+                    sum += partial[w][wide ? o : r*ncol + c];
+                }
+                const int64_t idx = (col0 + c)*n_expert + row0 + r;
+                logits[idx] = sum;
+                if constexpr (wide) {
+                    if (route_logits != logits) {
+                        route_logits[idx] = sum;
+                    }
+                }
             }
-            logits[(col0 + c)*n_expert + row0 + r] = sum;
         }
-    }
 
-    // every block's logits are whole before the last one selects; it also leaves the flag zero for the next launch
-    __syncthreads();
-    __threadfence();
-    if (tid == 0) {
-        is_last = atomicAdd(flag, 1u) == gridDim.x*(wide ? gridDim.y : 1) - 1;
-    }
-    __syncthreads();
-    if (!is_last) {
-        return;
+        if constexpr (wide) {
+            return;
+        }
+
+        // every block's logits are whole before the last one selects; it also leaves the flag zero for the next launch
+        __syncthreads();
+        __threadfence();
+        if (tid == 0) {
+            is_last = atomicAdd(flag, 1u) == gridDim.x - 1;
+        }
+        __syncthreads();
+        if (!is_last) {
+            return;
+        }
     }
 
     constexpr int ept    = (n_expert + WARP_SIZE - 1)/WARP_SIZE;
     constexpr int rounds = wide ? 1 : (MOE_CHAIN_MAX_TOKENS + MOE_CHAIN_WARPS - 1)/MOE_CHAIN_WARPS;
 
-    // IDs and weights can alias logits. The wide selector holds its results in shared memory until all logits are read.
-    for (int row_base = 0; row_base < (wide ? n_tokens : 1); row_base += MOE_CHAIN_WARPS) {
+    {
         float wt[rounds][ept];
         [[maybe_unused]] float sel[has_bias ? rounds : 1][has_bias ? ept : 1];
 #pragma unroll
@@ -182,7 +203,7 @@ __global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain
         }
 #pragma unroll
         for (int t = 0; t < rounds; ++t) {
-            const int row = wide ? row_base + warp : warp + t*MOE_CHAIN_WARPS;
+            const int row = wide ? blockIdx.x*MOE_CHAIN_SELECT_WARPS + warp : warp + t*MOE_CHAIN_WARPS;
             if (row >= n_tokens) {
                 continue;
             }
@@ -199,7 +220,7 @@ __global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain
 
 #pragma unroll
         for (int t = 0; t < rounds; ++t) {
-            const int row = wide ? row_base + warp : warp + t*MOE_CHAIN_WARPS;
+            const int row = wide ? blockIdx.x*MOE_CHAIN_SELECT_WARPS + warp : warp + t*MOE_CHAIN_WARPS;
             if (row >= n_tokens) {
                 continue;
             }
@@ -295,11 +316,7 @@ __global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain
                     output_weights[k/WARP_SIZE] = max_val;
                 }
                 if ((max_expert & (WARP_SIZE - 1)) == lane) {
-                    if constexpr (wide) {
-                        wide_ids[row*n_used + k] = max_expert;
-                    } else {
-                        ids[row*ids_stride + k] = max_expert;
-                    }
+                    ids[row*ids_stride + k] = max_expert;
                     if (local_ids_out != nullptr) {
                         local_ids_out[row*n_used + k] = moe_chain_local(max_expert, args.first, args.count);
                     }
@@ -319,20 +336,9 @@ __global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain
             for (int i = 0; i < ept; ++i) {
                 const int idx = i*WARP_SIZE + lane;
                 if (idx < n_used) {
-                    if constexpr (wide) {
-                        wide_weights[row*n_used + idx] = output_weights[i]*args.scale_val;
-                    } else {
-                        weights[row*n_used + idx] = output_weights[i]*args.scale_val;
-                    }
+                    weights[row*n_used + idx] = output_weights[i]*args.scale_val;
                 }
             }
-        }
-    }
-    if constexpr (wide) {
-        __syncthreads();
-        for (int i = tid; i < n_tokens*n_used; i += blockDim.x) {
-            ids[(i/n_used)*ids_stride + i%n_used] = wide_ids[i];
-            weights[i] = wide_weights[i];
         }
     }
 
@@ -376,9 +382,11 @@ __global__ __launch_bounds__(MOE_CHAIN_WARPS*WARP_SIZE, 1) void moe_router_chain
         GGML_UNUSED(routes);
     }
 
-    __syncthreads();
-    if (tid == 0) {
-        *flag = 0;
+    if constexpr (!wide) {
+        __syncthreads();
+        if (tid == 0) {
+            *flag = 0;
+        }
     }
 }
 
@@ -548,7 +556,7 @@ void ggml_cuda_op_moe_router_chain(ggml_backend_cuda_context & ctx, const ggml_t
         int32_t * routes, block_q8_1 * q8, unsigned int * flag, int32_t first, int32_t count,
         float clamp_val, float scale_val, bool norm_eps, int32_t * local_ids_out, bool tma_mode) {
     constexpr int n_expert = 384;
-    GGML_ASSERT(router->ne[0] == 4608 && router->ne[1] == n_expert && cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(router->ne[0] == MOE_CHAIN_EMBD && router->ne[1] == n_expert && cur->type == GGML_TYPE_F32);
     GGML_ASSERT(tma_mode || (routes != nullptr && q8 != nullptr));
 
     const int n_embd   = (int) router->ne[0];
@@ -564,17 +572,47 @@ void ggml_cuda_op_moe_router_chain(ggml_backend_cuda_context & ctx, const ggml_t
     const int ids_stride = (int) (ids->nb[1]/ggml_type_size(ids->type));
     GGML_ASSERT(ids->nb[0] == sizeof(int32_t) && ids_stride >= n_used);
 
-    const dim3 grid((n_expert + MOE_CHAIN_ROWS - 1)/MOE_CHAIN_ROWS, wide ? (n_tokens + 31)/32 : 1, 1);
+    constexpr int wide_cols = 4*MOE_CHAIN_WIDE_CPL;
+    // Visit the token tiles for each group of router weights together.
+    const dim3 grid = wide ? dim3((n_tokens + wide_cols - 1)/wide_cols, n_expert/MOE_CHAIN_WIDE_ROWS) :
+        dim3(n_expert/MOE_CHAIN_ROWS);
     const dim3 block(MOE_CHAIN_WARPS*WARP_SIZE, 1, 1);
     const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
 
     const auto launch_impl = [&](auto cpl_tag, auto bias_tag, auto tma_tag, auto wide_tag) {
+        float * const lg = (float *) logits->data;
+        float * route_logits = lg;
+        ggml_cuda_pool_alloc<float> copy;
+        if constexpr (decltype(wide_tag)::value) {
+            const size_t n_logits = size_t(n_tokens)*n_expert;
+            const auto overlaps = [&](const void * p, size_t bytes) {
+                const uintptr_t a = (uintptr_t) lg;
+                const uintptr_t b = (uintptr_t) p;
+                return a <= b ? b - a < n_logits*sizeof(float) : a - b < bytes;
+            };
+            // Aliased route outputs can overwrite logits that another CTA still needs.
+            if (overlaps(ids->data, (size_t(n_tokens - 1)*ids_stride + n_used)*sizeof(int32_t)) ||
+                overlaps(weights->data, size_t(n_tokens)*n_used*sizeof(float))) {
+                route_logits = copy.alloc(ctx.pool(), n_logits);
+            }
+        }
+
         ggml_cuda_kernel_launch(
             moe_router_chain<n_expert, decltype(cpl_tag)::value, decltype(bias_tag)::value, decltype(tma_tag)::value, decltype(wide_tag)::value>,
             params, (const float *) cur->data, (const float *) expert_cur->data, (const float *) router->data,
             decltype(bias_tag)::value ? (const float *) bias->data : (const float *) nullptr,
             (float *) logits->data, (int32_t *) ids->data, (float *) weights->data,
-            routes, q8, flag, local_ids_out, n_embd, n_tokens, n_used, ids_stride, args);
+            routes, q8, flag, local_ids_out, n_embd, n_tokens, n_used, ids_stride, args, route_logits);
+        if constexpr (decltype(wide_tag)::value) {
+            const dim3 select_grid((n_tokens + MOE_CHAIN_SELECT_WARPS - 1)/MOE_CHAIN_SELECT_WARPS);
+            const ggml_cuda_kernel_launch_params select_params(select_grid, MOE_CHAIN_SELECT_WARPS*WARP_SIZE, 0, ctx.stream());
+            ggml_cuda_kernel_launch(
+                moe_router_chain<n_expert, decltype(cpl_tag)::value, decltype(bias_tag)::value, true, true, true>,
+                select_params, (const float *) nullptr, (const float *) nullptr, (const float *) nullptr,
+                decltype(bias_tag)::value ? (const float *) bias->data : (const float *) nullptr,
+                route_logits, (int32_t *) ids->data, (float *) weights->data,
+                routes, q8, flag, local_ids_out, n_embd, n_tokens, n_used, ids_stride, args, route_logits);
+        }
     };
     const auto launch_cpl = [&](auto cpl_tag) {
         if (bias != nullptr) {
@@ -594,9 +632,9 @@ void ggml_cuda_op_moe_router_chain(ggml_backend_cuda_context & ctx, const ggml_t
 
     if (wide) {
         if (bias != nullptr) {
-            launch_impl(std::integral_constant<int, 8>{}, std::true_type{}, std::true_type{}, std::true_type{});
+            launch_impl(std::integral_constant<int, MOE_CHAIN_WIDE_CPL>{}, std::true_type{}, std::true_type{}, std::true_type{});
         } else {
-            launch_impl(std::integral_constant<int, 8>{}, std::false_type{}, std::true_type{}, std::true_type{});
+            launch_impl(std::integral_constant<int, MOE_CHAIN_WIDE_CPL>{}, std::false_type{}, std::true_type{}, std::true_type{});
         }
         return;
     }
