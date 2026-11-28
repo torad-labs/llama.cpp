@@ -977,7 +977,7 @@ void quantize_mmq_few_id_q8_1_cuda(
         GGML_ABORT("fatal error");
     }
     if (ne00 == 0 || n_tokens == 0 || n_expert_used == 0) {
-        CUDA_CHECK(cudaErrorInvalidConfiguration);
+        GGML_ABORT("invalid configuration");
     }
     const int words = n_tokens <= 32 ? 1 : 4;
     const size_t nbytes_shared = ((words + 1)*n_experts + 1)*sizeof(int);
