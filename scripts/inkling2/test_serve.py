@@ -20,7 +20,7 @@ ENV = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "LL
        "LLAMA_STATE_SAVE_ASYNC": "1", "LLAMA_STATE_RESTORE_ASYNC": "1",
        "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin"), **HOST_ROUTE}
 TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912", "LLAMA_SLOT_PREFIX_COPY": "1",
-               "GGML_CUDA_MMVQ_KQUANT_MMID_MAX": "23",
+               "GGML_CUDA_MMVQ_KQUANT_MMID_MAX": "23", "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated",
                "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
                "LLAMA_GRAPH_SLOTS": "32", "GGML_META_CAPTURE_GRAPHS": "46",
                "LLAMA_GRAPH_PROMPT_KEPT": "1", "LLAMA_PROMPT_SHAPES": "1",
@@ -179,7 +179,7 @@ class ProfilePlanTest(unittest.TestCase):
                                "GGML_CUDA_F32_FEW": "0", "GGML_CUDA_MOE_FUSE": "0", "GGML_CUDA_MMQ_TMA": "0",
                                "GGML_CUDA_INKLING2_L2_PERSIST": "0", "GGML_CUDA_L2_EXPERT_WARM": "0",
                                "LLAMA_INKLING2_ROUTER_BAKE": "0", "GGML_CUDA_MOE_ROUTE_GATE": "0",
-                               "LLAMA_INKLING2_EXPERT_LAYOUT": "auto", "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0"})
+                               "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0"})
 
     def test_every_pool_holds_a_full_session_and_fits_the_combined_session_limits(self):
         for name in serve.PROFILES:
@@ -374,9 +374,9 @@ class OptionTest(unittest.TestCase):
                 plan("--expert-row-limit", count)
 
     def test_expert_layout_and_ledger_options(self):
-        self.assertNotIn("LLAMA_INKLING2_EXPERT_LAYOUT", plan()[1])
+        self.assertEqual(plan()[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "rotated")
         self.assertEqual(plan("--expert-layout", "contiguous")[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "contiguous")
-        self.assertEqual(plan("--expert-layout", "auto")[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "auto")
+        self.assertNotIn("LLAMA_INKLING2_EXPERT_LAYOUT", plan("--expert-layout", "auto")[1])
         self.assertNotIn("GGML_LEDGER", plan()[1])
         self.assertEqual(plan("--ledger")[1]["GGML_LEDGER"], "1")
         self.assertNotIn("GGML_LEDGER_FILE", plan("--ledger")[1])
@@ -419,10 +419,16 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(plan("--reduction-route", "engine", "--no-ar-copy-capture")[1]["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"], "0")
         with tempfile.TemporaryDirectory() as root:
             tuned = Path(root) / "tuned.json"
-            tuned.write_text(json.dumps({"tensor-4": {"GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1"}}))
-            cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows")[1]
+            tuned.write_text(json.dumps({"tensor-4": {
+                "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
+                "GGML_CUDA_F32_FEW": "0", "LLAMA_INKLING2_KV_MIXED": "0",
+            }}))
+            cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows",
+                           "--f32-few", "--kv-mixed")[1]
             self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", cleared)
             self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", cleared)
+            self.assertNotIn("GGML_CUDA_F32_FEW", cleared)
+            self.assertNotIn("LLAMA_INKLING2_KV_MIXED", cleared)
             self.assertEqual(cleared["GGML_CUDA_AR_HOST_OWNER_ROWS"], "1")
         for incompatible in (("--nccl-sliced-gather",), ("--host-owner-rows", "--reduction-route", "engine"),
                              ("--host-owner-rows", "--reduction-wire", "q8"), ("--host-owner-rows",)):

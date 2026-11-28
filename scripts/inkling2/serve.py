@@ -415,45 +415,44 @@ def make_plan(args):
         env["LLAMA_STATE_SAVE_ASYNC"] = "1"
     if args.cache_ram != 0 and args.restore_async:
         env["LLAMA_STATE_RESTORE_ASYNC"] = "1"
-    if not args.bucket_prefill_kv:
-        env["LLAMA_INKLING2_BUCKET_PREFILL_KV"] = "0"
+    def set_default_on(key, enabled):
+        if enabled:
+            env.pop(key, None)
+        else:
+            env[key] = "0"
+
+    set_default_on("LLAMA_INKLING2_BUCKET_PREFILL_KV", args.bucket_prefill_kv)
     if args.stable_prefill:
         env["GGML_CUDA_FATTN_REL_PREFILL_F32"] = "1"
-    if not args.sort_expert_rows:
-        env["GGML_CUDA_MMVQ_EXPERT_SORT_23"] = "0"
-    if not args.mean_mask_decode:
-        env["LLAMA_INKLING2_MEAN_MASK_DECODE"] = "0"
-    if not args.query_first_decode:
-        env["GGML_CUDA_FATTN_REL_QUERY_FIRST"] = "0"
-    if not args.compact_greedy:
-        env["LLAMA_INKLING2_COMPACT_GREEDY"] = "0"
+    else:
+        env.pop("GGML_CUDA_FATTN_REL_PREFILL_F32", None)
+    set_default_on("GGML_CUDA_MMVQ_EXPERT_SORT_23", args.sort_expert_rows)
+    set_default_on("LLAMA_INKLING2_MEAN_MASK_DECODE", args.mean_mask_decode)
+    set_default_on("GGML_CUDA_FATTN_REL_QUERY_FIRST", args.query_first_decode)
+    set_default_on("LLAMA_INKLING2_COMPACT_GREEDY", args.compact_greedy)
     if args.reference_sinks:
         env["LLAMA_INKLING2_SHIFT_SINKS"] = "1"
-    if not args.kv_runs:
-        env["LLAMA_INKLING2_KV_RUNS"] = "0"
-        env["GGML_CUDA_FATTN_REL_RUNS_SHARED"] = "0"
-    if not args.packed_prefill:
-        env["GGML_CUDA_FATTN_REL_PACKED_PREFILL"] = "0"
-    if not args.f32_few:
-        env["GGML_CUDA_F32_FEW"] = "0"
-    if not args.moe_fuse or not args.f32_few:
-        env["GGML_CUDA_MOE_FUSE"] = "0"
-    if not args.mmq_tma:
-        env["GGML_CUDA_MMQ_TMA"] = "0"
-    if not args.l2_persist:
-        env["GGML_CUDA_INKLING2_L2_PERSIST"] = "0"
-    if not args.l2_expert_warm:
-        env["GGML_CUDA_L2_EXPERT_WARM"] = "0"
-    if not args.router_bake:
-        env["LLAMA_INKLING2_ROUTER_BAKE"] = "0"
-    if not args.moe_route_gate:
-        env["GGML_CUDA_MOE_ROUTE_GATE"] = "0"
-    if draft is not None and not args.dspark_trim_block:
-        env["LLAMA_DSPARK_TRIM_BLOCK"] = "0"
-    if not args.kv_mixed and kv in ("q8_0", "f8_e4m3", "q4_0"):
-        env["LLAMA_INKLING2_KV_MIXED"] = "0"
-    elif args.kv_mixed and args.kv_mixed_hot is not None:
-        env["LLAMA_INKLING2_KV_MIXED_HOT"] = str(args.kv_mixed_hot)
+    else:
+        env.pop("LLAMA_INKLING2_SHIFT_SINKS", None)
+    set_default_on("LLAMA_INKLING2_KV_RUNS", args.kv_runs)
+    set_default_on("GGML_CUDA_FATTN_REL_RUNS_SHARED", args.kv_runs)
+    set_default_on("GGML_CUDA_FATTN_REL_PACKED_PREFILL", args.packed_prefill)
+    set_default_on("GGML_CUDA_F32_FEW", args.f32_few)
+    set_default_on("GGML_CUDA_MOE_FUSE", args.moe_fuse and args.f32_few)
+    set_default_on("GGML_CUDA_MMQ_TMA", args.mmq_tma)
+    set_default_on("GGML_CUDA_INKLING2_L2_PERSIST", args.l2_persist)
+    set_default_on("GGML_CUDA_L2_EXPERT_WARM", args.l2_expert_warm)
+    set_default_on("LLAMA_INKLING2_ROUTER_BAKE", args.router_bake)
+    set_default_on("GGML_CUDA_MOE_ROUTE_GATE", args.moe_route_gate)
+    if draft is not None:
+        set_default_on("LLAMA_DSPARK_TRIM_BLOCK", args.dspark_trim_block)
+    if kv in ("q8_0", "f8_e4m3", "q4_0"):
+        set_default_on("LLAMA_INKLING2_KV_MIXED", args.kv_mixed)
+        if args.kv_mixed and args.kv_mixed_hot is not None:
+            env["LLAMA_INKLING2_KV_MIXED_HOT"] = str(args.kv_mixed_hot)
+    else:
+        env.pop("LLAMA_INKLING2_KV_MIXED", None)
+        env.pop("LLAMA_INKLING2_KV_MIXED_HOT", None)
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
         env.update({"LLAMA_GRAPH_SLOTS": str(args.keep_graphs),
@@ -474,7 +473,7 @@ def make_plan(args):
             env["LLAMA_PROMPT_SHAPE_ROWS"] = str(args.prompt_shape_rows)
     if args.expert_row_limit is not None:
         env["GGML_CUDA_MMVQ_KQUANT_MMID_MAX"] = str(args.expert_row_limit)
-    if args.expert_layout != "rotated":
+    if args.expert_layout != "auto":
         env["LLAMA_INKLING2_EXPERT_LAYOUT"] = args.expert_layout
     else:
         env.pop("LLAMA_INKLING2_EXPERT_LAYOUT", None)
@@ -485,8 +484,7 @@ def make_plan(args):
     if args.reduction_route in ("host", "host-sliced"):
         env.update({"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0", "GGML_CUDA_AR_P2P_MAX_BYTES": "0",
                     "GGML_CUDA_AR_COPY_THRESHOLD": "1", "GGML_CUDA_AR_COPY_PEER": "0"})
-    if not args.ar_copy_capture:
-        env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "0"
+    set_default_on("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", args.ar_copy_capture)
     if args.host_owner_rows:
         if args.reduction_route == "engine" or args.reduction_wire != "bf16":
             raise ValueError("host-owner-rows requires a BF16 host or host-sliced route")
