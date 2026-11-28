@@ -180,12 +180,13 @@ bool ggml_cuda_mul_mat_f32_few(ggml_backend_cuda_context & ctx, const ggml_tenso
     cudaStream_t stream = ctx.stream();
 
     // the table: [K, rows] weights shared by the columns and batches of src1, which are packed, dst packed alike
+    const int64_t ncols = ne11*ne12;
     if (ne00 <= 4*F32_SHORT_MAX_K4 && nb11 == ne00*sizeof(float) && nb12 == ne11*nb11 &&
-            nb1 == ne0*sizeof(float) && nb2 == ne1*nb1) {
+            nb1 == ne0*sizeof(float) && nb2 == ne1*nb1 &&
+            (ncols + F32_SHORT_TILE - 1)/F32_SHORT_TILE <= 65535) {
         const float * w = (const float *) src0->data;
         const float * x = (const float *) src1->data;
         float * d = (float *) dst->data;
-        const int64_t ncols = ne11*ne12;
         const int64_t ldc = ne0;
         switch (ne00/4) {
             case 1: launch_f32_short_k<1>(stream, w, x, d, ne01, ncols, s01, s11, ldc); break;

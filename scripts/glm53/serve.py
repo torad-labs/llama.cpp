@@ -316,10 +316,9 @@ def make_plan(args):
     if route == "host":
         env.update({"GGML_CUDA_AR_LL_MAX_BYTES": "0", "GGML_CUDA_AR_P2P_MAX_BYTES": "0", "GGML_CUDA_AR_COPY_THRESHOLD": "1",
                     "GGML_CUDA_AR_COPY_PEER": "0", "GGML_CUDA_AR_GATHER_OWNER_SLICES": "0"})
-        if args.ar_copy_capture or (devices == 4 and not args.no_ar_copy_capture):
-            env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "1"
-    elif args.ar_copy_capture:
-        env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "1"
+        env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "0" if (args.no_ar_copy_capture or (devices != 4 and not args.ar_copy_capture)) else "1"
+    else:
+        env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "1" if args.ar_copy_capture else "0"
     if args.reduction_wire != "bf16":
         env["GGML_CUDA_AR_WIRE_Q8"] = "1"
     kept = args.kept_graphs if args.kept_graphs is not None else 32 if slot_context is not None else 128
@@ -379,8 +378,7 @@ def make_plan(args):
     if sample_threads is not None:
         # unset is the engine's 64 threads; 1 is its serial path, so 0 writes 1
         env["LLAMA_SAMPLE_THREADS"] = str(max(sample_threads, 1))
-    if args.f32_few or (devices == 4 and not args.no_f32_few):
-        env["GGML_CUDA_F32_FEW"] = "1"
+    env["GGML_CUDA_F32_FEW"] = "1" if (args.f32_few or (devices == 4 and not args.no_f32_few)) else "0"
     if args.gdn_state_persist or (devices == 4 and not args.no_gdn_state_persist):
         env["GGML_CUDA_GDN_STATE_PERSIST"] = "1"
     if args.trace_decode:

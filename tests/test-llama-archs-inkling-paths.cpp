@@ -155,11 +155,11 @@ std::function<void(llama_context_params &, bool)> kv_mixed_on(const char * hot_c
         if (use_runs) {
             setenv("LLAMA_INKLING2_KV_RUNS", "1", 1);
         } else {
-            unsetenv("LLAMA_INKLING2_KV_RUNS");
+            setenv("LLAMA_INKLING2_KV_RUNS", "0", 1);
         }
         if (legacy) {
             params.type_k = params.type_v = GGML_TYPE_F16;
-            unsetenv("LLAMA_INKLING2_KV_MIXED");
+            setenv("LLAMA_INKLING2_KV_MIXED", "0", 1);
             unsetenv("LLAMA_INKLING2_KV_MIXED_HOT");
         } else {
             params.type_k = params.type_v = cold;
@@ -185,7 +185,7 @@ void swa_ring_on(llama_context_params & params, bool legacy) {
 void kv_runs_on(llama_context_params & params, bool legacy) {
     params.attn_mask_bits = true;
     if (legacy) {
-        unsetenv("LLAMA_INKLING2_KV_RUNS");
+        setenv("LLAMA_INKLING2_KV_RUNS", "0", 1);
     } else {
         setenv("LLAMA_INKLING2_KV_RUNS", "1", 1);
     }

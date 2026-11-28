@@ -2,7 +2,7 @@
 
 ## Serve the qualified configuration
 
-For the original abliterated release `e4853745`, place the Q3_K_M GGUF and `mmproj-F16.gguf` together in the pack directory. The `tensor-4` profile defaults to a 3,014,656-token shared F16 pool, 23 slots and 256 GiB of host session cache.
+For the original abliterated release `e4853745`, place the Q3_K_M GGUF, `mmproj-F16.gguf`, and the tuned DSpark draft (`Inkling-2-Small-abliterated-e4853745-Q3_K_M-DSpark-BF16-tuned.gguf`) together in the pack directory (pass `--no-draft` to run undrafted). The `tensor-4` profile defaults to a 3,014,656-token shared `f8_e4m3` + F16 hot-ring (`--kv-mixed`) global pool, `q8_0` sliding-window KV, 23 slots, and 256 GiB of host session cache.
 
 ```sh
 python3 scripts/inkling2/serve.py --profile tensor-4 \
@@ -10,7 +10,7 @@ python3 scripts/inkling2/serve.py --profile tensor-4 \
     --server "$PWD/build/bin/llama-server"
 ```
 
-The per-session window is 294,912 tokens. A 262,144-token input leaves 32,768 tokens for reasoning and output. The server has no additional reply cap. Automatic slot selection allows active text sessions to share a common prefix and retain distinct continuations. The server takes a rollback checkpoint every 32,768 prompt tokens and uses sliced host transfers with BF16 reductions. See the [physical results](../../docs/torad/research/inkling-2-small/12-four-card-serving.md) for independent versus shared prompts, cold-reader latency, and numerical behavior after eviction.
+The per-session window is 294,912 tokens. A 262,144-token input leaves 32,768 tokens for reasoning and output. The server has no additional reply cap. Automatic slot selection allows active text sessions to share a common prefix and retain distinct continuations. The server takes a rollback checkpoint every 32,768 prompt tokens and uses host-staged copy-engine AllReduce with Q8 wire reductions (`--reduction-wire bf16` reverts to BF16). See the [physical results](../../docs/torad/research/inkling-2-small/12-four-card-serving.md) for independent versus shared prompts, cold-reader latency, and numerical behavior after eviction.
 
 ### The routed experts over four cards
 
@@ -43,10 +43,10 @@ python3 convert_hf_to_gguf.py /path/to/pinned-inkling-config-and-mtp --dspark --
 python3 scripts/glm53/dflash_own_head.py \
     --draft draft-bf16.gguf \
     --target "$PACKS/Inkling-2-Small-abliterated-e4853745-Q3_K_M-imatrix.gguf" \
-    --out "$PACKS/Inkling-2-Small-abliterated-e4853745-DSpark-BF16-own-head.gguf"
+    --out "$PACKS/Inkling-2-Small-abliterated-e4853745-Q3_K_M-DSpark-BF16-tuned.gguf"
 ```
 
-Pass `--draft` to load the paired DSpark draft. The flag also applies the draft layout: Q8_0 global KV, Q8_0 sliding KV and a 256-token physical microbatch. By default the draft is split across `CUDA0,CUDA1,CUDA2,CUDA3` and the target keeps the full 3,014,656-token pool. `--draft-device` takes `all`, a comma list of distinct cards, or one card; a draft parked on one card shrinks the pool to 2,097,152 tokens with Q8_0 KV or 1,310,720 with F16 KV, because the draft's own KV grows with the pool and the full pool beside the whole draft filled CUDA3 (97,258 of 97,887 MiB) and evicted CUDA graphs. `--context` overrides either. The draft uses Q8_0 KV and proposes up to three tokens; the server verifies each proposal with the target's sampling settings. `--draft-layout` applies the same layout and pool without a draft, as the matched control. `tensor-4` without the flag is the qualified serving configuration.
+`tensor-4` loads the paired DSpark draft by default (greedy sampling, depth 3, split across `CUDA0,CUDA1,CUDA2,CUDA3`), uses `f8_e4m3` global KV with an F16 hot ring (`--kv-mixed`), `q8_0` sliding KV, `--reduction-wire q8`, and a 256-token physical microbatch while keeping the full 3,014,656-token pool. `--draft-device` takes `all`, a comma list of distinct cards, or one card; a draft parked on one card shrinks the pool to 2,097,152 tokens with Q8_0/F8_E4M3 KV or 1,310,720 with F16 KV, because the draft's own KV grows with the pool and the full pool beside the whole draft filled CUDA3 (97,258 of 97,887 MiB) and evicted CUDA graphs. `--context` overrides either. `--draft-layout --no-draft` applies the same layout and pool without a draft, as the matched control. `--no-draft` runs undrafted.
 
 `--draft-depth` and `--draft-device` select other configurations. Use `--draft-model` when supplying a different target path. `--no-draft` is the plain serving control.
 

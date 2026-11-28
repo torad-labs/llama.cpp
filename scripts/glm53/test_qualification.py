@@ -384,7 +384,9 @@ class ServingRecipeTest(unittest.TestCase):
             "GGML_CUDA_GRAPH_MAX": "0", "GGML_CUDA_ALLREDUCE": "internal",
             "LLAMA_INDEXER_Q8_QUERY": "1", "LLAMA_MTP_DEVICE_H": "1", "LLAMA_TOK_EMBD_GPU": "1",
             "GGML_CUDA_MMQ_MOE_NCOLS": "0", "GGML_CUDA_MMQ_L2_PF": "1", "GGML_SCHED_DEBUG": "0",
-            "GGML_CUDA_AR_WIRE_Q8": "1", "LLAMA_GRAPH_ANY_SEQS": "1", "LLAMA_GRAPH_SLOTS": "32",
+            "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0", "GGML_CUDA_AR_WIRE_Q8": "1",
+            "GGML_CUDA_F32_FEW": "0",
+            "LLAMA_GRAPH_ANY_SEQS": "1", "LLAMA_GRAPH_SLOTS": "32",
             "GGML_META_CAPTURE_GRAPHS": "36", "GGML_CUDA_GRAPH_NODES": "262144",
             "GGML_CUDA_GRAPH_IDLE_MS": "600000", "LLAMA_GRAPH_DEVICE_RESERVE_MIB": "1024",
             "LLAMA_SPEC_COUPLED": "1", "LLAMA_KV_SEQ_CELLS": "307200",
@@ -488,7 +490,7 @@ class ServingRecipeTest(unittest.TestCase):
         argv0, env0 = self.serve.make_plan(self.serve.arguments(base))
         step_ms = argv0.index("--prompt-step-ms")
         for options, drop, change, argv_expected in (
-                (["--no-ar-copy-capture"], {"GGML_CUDA_AR_COPY_ENGINE_CAPTURE"}, {}, argv0),
+                (["--no-ar-copy-capture"], set(), {"GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0"}, argv0),
                 (["--slot-context", "131072"], set(), {"LLAMA_KV_SEQ_CELLS": "131072"}, argv0),
                 (["--kept-graphs", "16"], set(), {"LLAMA_GRAPH_SLOTS": "16", "GGML_META_CAPTURE_GRAPHS": "22"}, argv0),
                 (["--session-step", "0"], {"LLAMA_KV_PAD_SHARED"}, {}, argv0),
@@ -501,7 +503,7 @@ class ServingRecipeTest(unittest.TestCase):
                 (["--no-prefix-copy"], {"LLAMA_SLOT_PREFIX_COPY"}, {}, argv0),
                 (["--sample-threads", "0"], set(), {"LLAMA_SAMPLE_THREADS": "1"}, argv0),
                 (["--sample-threads", "8"], set(), {"LLAMA_SAMPLE_THREADS": "8"}, argv0),
-                (["--no-f32-few"], {"GGML_CUDA_F32_FEW"}, {}, argv0),
+                (["--no-f32-few"], set(), {"GGML_CUDA_F32_FEW": "0"}, argv0),
                 (["--no-gdn-state-persist"], {"GGML_CUDA_GDN_STATE_PERSIST"}, {}, argv0)):
             with self.subTest(options=options):
                 argv, env = self.serve.make_plan(self.serve.arguments(base + options))
@@ -585,7 +587,7 @@ class ServingRecipeTest(unittest.TestCase):
             ["--model", "/models/target.gguf", "--profile", "tensor-4", "--reduction-route", "engine"]))[1]
         self.assertFalse(route & set(env))
         # copy-engine capture is a default of the host route only; the engine's routes take it when asked
-        self.assertNotIn("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", env)
+        self.assertEqual(env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"], "0")
         env = self.serve.make_plan(self.serve.arguments(
             ["--model", "/models/target.gguf", "--profile", "tensor-4", "--reduction-route", "engine", "--ar-copy-capture"]))[1]
         self.assertEqual(env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"], "1")

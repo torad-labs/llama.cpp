@@ -58,7 +58,7 @@ SPACE = {
     "--mean-mask-decode": ["on", "off"],
     "--sort-expert-rows": ["on", "off"],
     "--expert-row-limit": ["8", "16", "23", "32"],
-    "--host-owner-rows": ["on", "off"],
+    "--reduction-wire": ["q8", "bf16"],
 }
 SUBJECTS = ("merges overlapping time intervals", "parses an ISO 8601 duration", "finds the longest common prefix of a list",
             "rotates a square matrix in place", "counts the islands in a grid", "evaluates a postfix expression",

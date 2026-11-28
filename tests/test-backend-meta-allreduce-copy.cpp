@@ -449,6 +449,7 @@ static int test_direct(const std::vector<ggml_backend_dev_t> & devices, bool req
             const bool q8 = wire == WIRE_Q8 && route.copy[0] == '1';
             if (wire == WIRE_Q8 && !q8 && strcmp(route.name, "host chunked") != 0) { continue; }
             const char * wire_name = q8 ? "Q8" : wire == WIRE_Q8 ? "BF16 under the Q8 switch" : bf16 ? "BF16" : "F32";
+            set_env("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", "0");
             set_env("GGML_CUDA_AR_WIRE_Q8", wire == WIRE_Q8 ? "1" : nullptr);
             set_env("GGML_CUDA_AR_BF16_THRESHOLD", bf16 ? "1" : "0");
             set_env("GGML_CUDA_AR_LL_MAX_BYTES", route.ll);
@@ -1200,6 +1201,7 @@ int main(int argc, char ** argv) {
     std::vector<std::vector<float>> beside(n_evals); // the last pass beside the sends, its outputs
     ggml_backend_dev_t meta = ggml_backend_meta_device(gpus.data(), 2, split_by_name, nullptr);
     for (const pass & ps : passes) {
+        set_env("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", "0");
         set_env("GGML_CUDA_AR_BF16_THRESHOLD", ps.bf16_threshold);
         set_env("GGML_CUDA_AR_COPY_ONE_STREAM", ps.one_stream ? "1" : nullptr);
         set_env("GGML_CUDA_AR_COPY_PEER", ps.card_to_card ? nullptr : "0");

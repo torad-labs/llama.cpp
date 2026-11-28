@@ -24,7 +24,7 @@ execution_environment = glm53.execution_environment
 SOURCE = "Inkling-2-Small-abliterated-e4853745"
 PACKS = ROOT / "models" / SOURCE
 MMPROJ = f"mmproj-{SOURCE}-F16.gguf"
-DRAFT = f"{SOURCE}-DSpark-BF16-own-head.gguf"
+DRAFT = f"{SOURCE}-Q3_K_M-DSpark-BF16-tuned.gguf"
 
 SLOTS = 23
 SLOT_CONTEXT = 262144
@@ -53,6 +53,7 @@ SINGLE_DEVICE_DRAFT_CONTEXT = {"q8_0": 2097152, "f16": 1310720}
 #     tensor-4-quality  {SOURCE}-Q4_K_M-imatrix.gguf, f16 KV, context 2*SLOT_CONTEXT - a two-session quality box.
 PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
+                 "draft": True, "draft_sampling": "greedy", "draft_depth": 3,
                  "context": 3014656, "slot_context": CODING_SLOT_CONTEXT, "kv": "f8_e4m3", "kv_mixed": True, "swa_kv": "q8_0",
                  "cache_ram": 262144, "keep_graphs": 32, "keep_prompt_graphs": True, "prompt_shapes": 32,
                  # Prompt tokens beside decode match the 256-row retained prompt shape: in the v4 4-card run the
@@ -62,7 +63,8 @@ PROFILES = {
                  "checkpoint_every": 32768, "checkpoint_rows": 2, "checkpoint_ram": 16384,
                  "expert_row_limit": 23, "expert_layout": "rotated", "bucket_prefill_kv": True,
                  "stable_prefill": False, "sort_expert_rows": True,
-                 "prefix_copy": True, "mean_mask_decode": True, "reduction_route": "host", "host_owner_rows": False,
+                 "prefix_copy": True, "mean_mask_decode": True,
+                 "reduction_route": "host", "reduction_wire": "q8", "host_owner_rows": False,
                  "query_first_decode": True, "compact_greedy": True,
                  "kv_runs": True, "packed_prefill": True, "f32_few": True, "moe_fuse": True,
                  "mmq_tma": True, "l2_persist": True, "l2_expert_warm": True,
@@ -90,17 +92,16 @@ def arguments(argv=None):
                         help="Folder holding the converted packs under their recipe names (default: models/" + SOURCE + ")")
     parser.add_argument("--model", type=Path, help="A local GGUF in place of the profile's pack")
     parser.add_argument("--draft", action=argparse.BooleanOptionalAction,
-                        help="Use the paired native DSpark draft (default off; the flag also applies the draft "
-                             "layout: ubatch 256, q8_0 target KV, the full pool when the draft is split across cards "
-                             "and a smaller one when it sits on one card)")
+                        help="Use the paired native DSpark draft (tensor-4 default: on when serving the profile pack; "
+                             "also applies the draft layout: ubatch 256, full pool across all cards)")
     parser.add_argument("--draft-layout", action=argparse.BooleanOptionalAction,
                         help="Apply the draft layout without a draft: the matched control of a draft A/B")
     parser.add_argument("--draft-model", type=Path, help="An explicit Inkling DSpark GGUF with its own vocabulary tensors")
-    parser.add_argument("--draft-depth", type=int, choices=range(1, 8), default=3,
+    parser.add_argument("--draft-depth", type=int, choices=range(1, 8),
                         help="Maximum DSpark proposals per verification (default: 3)")
-    parser.add_argument("--draft-sampling", choices=["probabilistic", "greedy"], default="probabilistic",
+    parser.add_argument("--draft-sampling", choices=["probabilistic", "greedy"],
                         help="probabilistic samples the draft at the request's temperature and verifies by rejection; "
-                             "greedy proposes the draft's first choice and verifies by matching (default: probabilistic)")
+                             "greedy proposes the draft's first choice and verifies by matching (tensor-4 default: greedy)")
     parser.add_argument("--draft-device", type=draft_devices, default=",".join(DEVICES),
                         help="Devices for the draft model: all, a comma list of CUDA0..CUDA3, or one card, which "
                              "shrinks the pool to leave it headroom (default: CUDA0,CUDA1,CUDA2,CUDA3)")
@@ -223,9 +224,8 @@ def arguments(argv=None):
                         help="Gather contiguous channel shards with native NCCL on the engine route")
     parser.add_argument("--host-owner-rows", action=argparse.BooleanOptionalAction,
                         help="On a BF16 host route, receive only the local convolution channels for 23-row TP4 decode")
-    parser.add_argument("--reduction-wire", choices=["bf16", "q8"], default="bf16",
-                        help="What a card's share of a reduction crosses as (default: bf16 until its quality leg: "
-                             "reductions feed convolutions that write persistent sequence state)")
+    parser.add_argument("--reduction-wire", choices=["bf16", "q8"],
+                        help="What a card's share of a reduction crosses as (tensor-4 default: q8)")
     parser.add_argument("--reduction-route", choices=["host", "host-sliced", "engine"],
                         help="host sends reductions on the copy engines through host memory, the route GLM Tensor 4 "
                              "read fastest on rented hosts. host-sliced stages only owned gather values. engine uses the routes it probes (tensor-4: host, otherwise host)")
@@ -241,18 +241,21 @@ def arguments(argv=None):
                               for word in option_words(name, value)] + argv)
     args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--")}
     profile = PROFILES[args.profile]
-    for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("mean_mask_decode", False), ("reduction_route", "host"),
+    for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("mean_mask_decode", True), ("reduction_route", "host"),
+                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
                           ("keep_graphs", 0), ("keep_prompt_graphs", False), ("prompt_shapes", None),
-                          ("expert_row_limit", None), ("expert_layout", "auto"), ("bucket_prefill_kv", False),
-                          ("stable_prefill", False), ("sort_expert_rows", False), ("query_first_decode", False),
-                          ("compact_greedy", False), ("kv_runs", False), ("packed_prefill", False),
-                          ("f32_few", False), ("moe_fuse", False), ("mmq_tma", False),
-                          ("l2_persist", False), ("l2_expert_warm", False),
-                          ("router_bake", False), ("moe_route_gate", False),
-                          ("ar_copy_capture", False), ("prompt_step", 1024)):
+                          ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
+                          ("stable_prefill", False), ("sort_expert_rows", True), ("query_first_decode", True),
+                          ("compact_greedy", True), ("kv_runs", True), ("packed_prefill", True),
+                          ("f32_few", True), ("moe_fuse", True), ("mmq_tma", True),
+                          ("l2_persist", True), ("l2_expert_warm", True),
+                          ("router_bake", True), ("moe_route_gate", True),
+                          ("ar_copy_capture", True), ("prompt_step", 256)):
         if getattr(args, key) is None:
             setattr(args, key, profile.get(key, fallback))
+    if args.draft is None and args.model is None:
+        args.draft = profile.get("draft", False)
     args.kv_mixed_explicit = args.kv_mixed is not None
     if args.kv_mixed is None:
         args.kv_mixed = profile.get("kv_mixed", False) and (args.kv_cache is None or args.kv_cache in ("q8_0", "f8_e4m3", "q4_0"))
@@ -412,51 +415,44 @@ def make_plan(args):
         env["LLAMA_STATE_SAVE_ASYNC"] = "1"
     if args.cache_ram != 0 and args.restore_async:
         env["LLAMA_STATE_RESTORE_ASYNC"] = "1"
-    if args.bucket_prefill_kv:
-        env["LLAMA_INKLING2_BUCKET_PREFILL_KV"] = "1"
+    def set_default_on(key, enabled):
+        if enabled:
+            env.pop(key, None)
+        else:
+            env[key] = "0"
+
+    set_default_on("LLAMA_INKLING2_BUCKET_PREFILL_KV", args.bucket_prefill_kv)
     if args.stable_prefill:
         env["GGML_CUDA_FATTN_REL_PREFILL_F32"] = "1"
-    if args.sort_expert_rows:
-        env["GGML_CUDA_MMVQ_EXPERT_SORT_23"] = "1"
-    if args.mean_mask_decode:
-        env["LLAMA_INKLING2_MEAN_MASK_DECODE"] = "1"
-    if args.query_first_decode:
-        env["GGML_CUDA_FATTN_REL_QUERY_FIRST"] = "1"
-    if args.compact_greedy:
-        env["LLAMA_INKLING2_COMPACT_GREEDY"] = "1"
+    else:
+        env.pop("GGML_CUDA_FATTN_REL_PREFILL_F32", None)
+    set_default_on("GGML_CUDA_MMVQ_EXPERT_SORT_23", args.sort_expert_rows)
+    set_default_on("LLAMA_INKLING2_MEAN_MASK_DECODE", args.mean_mask_decode)
+    set_default_on("GGML_CUDA_FATTN_REL_QUERY_FIRST", args.query_first_decode)
+    set_default_on("LLAMA_INKLING2_COMPACT_GREEDY", args.compact_greedy)
     if args.reference_sinks:
         env["LLAMA_INKLING2_SHIFT_SINKS"] = "1"
-    if args.kv_runs:
-        env["LLAMA_INKLING2_KV_RUNS"] = "1"
-        env["GGML_CUDA_FATTN_REL_RUNS_SHARED"] = "1"
-    if args.packed_prefill:
-        env["GGML_CUDA_FATTN_REL_PACKED_PREFILL"] = "1"
-    if args.f32_few:
-        env["GGML_CUDA_F32_FEW"] = "1"
-    if args.moe_fuse and args.f32_few:
-        env["GGML_CUDA_MOE_FUSE"] = "1"
-    if args.mmq_tma:
-        env["GGML_CUDA_MMQ_TMA"] = "1"
-    if args.l2_persist:
-        env["GGML_CUDA_INKLING2_L2_PERSIST"] = "1"
-    if args.l2_expert_warm:
-        env["GGML_CUDA_L2_EXPERT_WARM"] = "1"
-    if args.router_bake:
-        env["LLAMA_INKLING2_ROUTER_BAKE"] = "1"
-    if args.moe_route_gate:
-        env["GGML_CUDA_MOE_ROUTE_GATE"] = "1"
-    if draft is not None and args.dspark_trim_block:
-        env["LLAMA_DSPARK_TRIM_BLOCK"] = "1"
-    elif not args.dspark_trim_block:
-        env.pop("LLAMA_DSPARK_TRIM_BLOCK", None)
-    if kv in ("q8_0", "f8_e4m3") or swa_kv == "q8_0":
-        env["GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE"] = "1"
-    if args.kv_mixed:
-        env["LLAMA_INKLING2_KV_MIXED"] = "1"
-        if args.kv_mixed_hot is not None:
+    else:
+        env.pop("LLAMA_INKLING2_SHIFT_SINKS", None)
+    set_default_on("LLAMA_INKLING2_KV_RUNS", args.kv_runs)
+    set_default_on("GGML_CUDA_FATTN_REL_RUNS_SHARED", args.kv_runs)
+    set_default_on("GGML_CUDA_FATTN_REL_PACKED_PREFILL", args.packed_prefill)
+    set_default_on("GGML_CUDA_F32_FEW", args.f32_few)
+    set_default_on("GGML_CUDA_MOE_FUSE", args.moe_fuse and args.f32_few)
+    set_default_on("GGML_CUDA_MMQ_TMA", args.mmq_tma)
+    set_default_on("GGML_CUDA_INKLING2_L2_PERSIST", args.l2_persist)
+    set_default_on("GGML_CUDA_L2_EXPERT_WARM", args.l2_expert_warm)
+    set_default_on("LLAMA_INKLING2_ROUTER_BAKE", args.router_bake)
+    set_default_on("GGML_CUDA_MOE_ROUTE_GATE", args.moe_route_gate)
+    if draft is not None:
+        set_default_on("LLAMA_DSPARK_TRIM_BLOCK", args.dspark_trim_block)
+    if kv in ("q8_0", "f8_e4m3", "q4_0"):
+        set_default_on("LLAMA_INKLING2_KV_MIXED", args.kv_mixed)
+        if args.kv_mixed and args.kv_mixed_hot is not None:
             env["LLAMA_INKLING2_KV_MIXED_HOT"] = str(args.kv_mixed_hot)
-    if kv == "q4_0" or swa_kv == "q4_0":
-        env["GGML_CUDA_FATTN_REL_DECODE_Q4"] = "1"
+    else:
+        env.pop("LLAMA_INKLING2_KV_MIXED", None)
+        env.pop("LLAMA_INKLING2_KV_MIXED_HOT", None)
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
         env.update({"LLAMA_GRAPH_SLOTS": str(args.keep_graphs),
@@ -488,8 +484,7 @@ def make_plan(args):
     if args.reduction_route in ("host", "host-sliced"):
         env.update({"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0", "GGML_CUDA_AR_P2P_MAX_BYTES": "0",
                     "GGML_CUDA_AR_COPY_THRESHOLD": "1", "GGML_CUDA_AR_COPY_PEER": "0"})
-        if args.ar_copy_capture:
-            env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "1"
+    set_default_on("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", args.ar_copy_capture)
     if args.host_owner_rows:
         if args.reduction_route == "engine" or args.reduction_wire != "bf16":
             raise ValueError("host-owner-rows requires a BF16 host or host-sliced route")
@@ -504,6 +499,9 @@ def make_plan(args):
     if args.reduction_wire == "q8":
         env["GGML_CUDA_AR_WIRE_Q8"] = "1"
         env["GGML_CUDA_AR_GATHER_Q8"] = "1"
+    else:
+        env.pop("GGML_CUDA_AR_WIRE_Q8", None)
+        env.pop("GGML_CUDA_AR_GATHER_Q8", None)
     return argv, env
 
 
