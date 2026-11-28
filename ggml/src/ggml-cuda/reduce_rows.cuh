@@ -1,5 +1,7 @@
 #include "common.cuh"
 
+#include <climits>
+
 static __device__ __forceinline__ float reduce_row_scalar_f32(const float * x, const int ncols) {
     const int num_unroll = 8;
     float temp[num_unroll];
@@ -53,7 +55,7 @@ static __global__ void reduce_rows_f32(const float * x, float * dst, const int n
     } else {
         x += row*ncols;
     }
-    const int begin = split ? blockIdx.y * cols_per_part : 0;
+    const int64_t begin = split ? (int64_t) blockIdx.y * cols_per_part : 0;
     const int len = split && blockIdx.y + 1 < gridDim.y ? cols_per_part : ncols - begin;
     x += begin;
 
@@ -74,7 +76,7 @@ static __global__ void reduce_rows_f32(const float * x, float * dst, const int n
 
 template <bool norm>
 static __global__ void reduce_rows_f32_finish(const float * partials, float * dst, const int nparts, const int ncols) {
-    const int row = blockIdx.x;
+    const int64_t row = blockIdx.x;
     float sum = 0.0f;
     ggml_cuda_pdl_sync();
     for (int i = threadIdx.x; i < nparts; i += blockDim.x) {
@@ -115,22 +117,33 @@ static void reduce_rows_f32_cuda(const float * x, float * dst, const int ncols, 
 
 template <bool norm>
 static bool reduce_rows_f32_cuda_split(ggml_backend_cuda_context & ctx, const ggml_tensor * src, float * dst) {
+#if defined(GGML_USE_VMM)
     const auto & dev = ggml_cuda_info().devices[ctx.device];
     const int64_t nrows = ggml_nrows(src);
-    const int ncols = src->ne[0];
-    if (dev.cc < GGML_CUDA_CC_BLACKWELL || dev.cc >= GGML_CUDA_CC_RUBIN || ncols < REDUCE_ROWS_WIDE_COLS || nrows >= dev.nsm) {
+    const int64_t ncols = src->ne[0];
+    // Outer graphs can keep scratch addresses after legacy pool eviction.
+    if (ncols < REDUCE_ROWS_WIDE_COLS || ncols > INT_MAX || nrows < 1 || nrows >= dev.nsm ||
+            dev.cc < GGML_CUDA_CC_BLACKWELL || dev.cc >= GGML_CUDA_CC_RUBIN ||
+            !dev.vmm || ggml_cuda_pool_debug_enabled()) {
         return false;
     }
 
     const int threads = nrows == 1 ? 128 : 256;
-    const int target_blocks = 1024 / threads * dev.nsm;
-    const int nparts = std::min(128, std::min(ncols / 1024, (int) ((target_blocks + nrows - 1) / nrows)));
+    const int64_t target_blocks = (int64_t) (1024 / threads) * dev.nsm;
+    const int nparts = std::min<int64_t>({128, ncols / 1024, (target_blocks + nrows - 1) / nrows});
+
+    // Round to whole float4s. At least 1024 floats per part leaves room for rounding and the tail.
     const int cols_per_part = 4 * ((ncols / 4 + nparts - 1) / nparts);
+    const int ncols_kernel = (int) ncols;
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool_alloc<float> partials(ctx.pool(), nrows*nparts);
     const ggml_cuda_kernel_launch_params tiles(dim3(nrows, nparts), dim3(threads), 0, stream);
-    launch_reduce_rows_f32<norm, true, true>((const float *) src->data, partials.ptr, ncols, src, cols_per_part, tiles);
+    launch_reduce_rows_f32<norm, true, true>((const float *) src->data, partials.ptr, ncols_kernel, src, cols_per_part, tiles);
     const ggml_cuda_kernel_launch_params finish(dim3(nrows), dim3(WARP_SIZE), 0, stream);
-    ggml_cuda_kernel_launch(reduce_rows_f32_finish<norm>, finish, partials.ptr, dst, nparts, ncols);
+    ggml_cuda_kernel_launch(reduce_rows_f32_finish<norm>, finish, partials.ptr, dst, nparts, ncols_kernel);
     return true;
+#else
+    GGML_UNUSED_VARS(ctx, src, dst);
+    return false;
+#endif
 }
