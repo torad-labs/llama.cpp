@@ -387,6 +387,84 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+struct cpy_strided_layout {
+    uint3 divisor[GGML_MAX_DIMS - 1] = {};
+    size_t gap[GGML_MAX_DIMS - 1] = {};
+
+    template <typename T>
+    __device__ size_t offset(uint32_t i) const {
+        size_t off = size_t(i)*sizeof(T);
+#pragma unroll
+        for (int d = 0; d < GGML_MAX_DIMS - 1; ++d) {
+            if (gap[d] != 0) {
+                off += size_t(fastdiv(i, divisor[d]))*gap[d];
+            }
+        }
+        return off;
+    }
+};
+
+template <typename T>
+static bool cpy_strided_layout_init(const ggml_tensor * t, size_t elem_size, cpy_strided_layout & layout) {
+    if (reinterpret_cast<uintptr_t>(t->data) % sizeof(T) != 0) {
+        return false;
+    }
+
+    size_t span = elem_size;
+    size_t pitch = elem_size;
+    int n_gaps = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] == 1) {
+            continue;
+        }
+        const size_t stride = t->nb[d];
+        if (stride != pitch) {
+            if (span == elem_size || span % sizeof(T) != 0 || stride % sizeof(T) != 0) {
+                return false;
+            }
+            // Each wrap adds the difference between the actual stride and a straight run.
+            layout.divisor[n_gaps] = init_fastdiv_values(span / sizeof(T));
+            layout.gap[n_gaps++] = stride - pitch;
+        }
+        span *= t->ne[d];
+        pitch = stride*t->ne[d];
+    }
+    return true;
+}
+
+template <typename T>
+static __global__ void cpy_strided(const char * src, char * dst, uint32_t n, cpy_strided_layout src_layout, cpy_strided_layout dst_layout) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const size_t src_off = src_layout.offset<T>(i);
+    const size_t dst_off = dst_layout.offset<T>(i);
+
+    ggml_cuda_pdl_sync();
+    *reinterpret_cast<T *>(dst + dst_off) = *reinterpret_cast<const T *>(src + src_off);
+}
+
+template <typename T>
+static bool ggml_cuda_cpy_strided(const ggml_tensor * src, const ggml_tensor * dst, int64_t ne, cudaStream_t stream) {
+    const size_t elem_size = ggml_element_size(src);
+    const int64_t elems_per_copy = sizeof(T) / elem_size;
+    const int64_t n = ne / elems_per_copy;
+    // fastdiv adds a high product to its input in 32 bits.
+    if (ne % elems_per_copy != 0 || n > INT_MAX) {
+        return false;
+    }
+    cpy_strided_layout src_layout, dst_layout;
+    if (!cpy_strided_layout_init<T>(src, elem_size, src_layout) || !cpy_strided_layout_init<T>(dst, elem_size, dst_layout)) {
+        return false;
+    }
+    constexpr int block_size = 256;
+    const ggml_cuda_kernel_launch_params launch_params((n + block_size - 1) / block_size, block_size, 0, stream);
+    ggml_cuda_kernel_launch(cpy_strided<T>, launch_params, (const char *) src->data, (char *) dst->data, (uint32_t) n, src_layout, dst_layout);
+    return true;
+}
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -430,10 +508,12 @@ static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tens
 
 void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, ggml_tensor * src1) {
     ggml_cuda_q8_prepare_write(src1);
-    if (ggml_cuda_q8_copy_tensor(ctx, src0, src1)) { return; }
-    GGML_ASSERT(!ggml_cuda_q8_layout_of(src0).base && !ggml_cuda_q8_layout_of(src1).base);
     const int64_t ne = ggml_nelements(src0);
     GGML_ASSERT(ne == ggml_nelements(src1));
+    if (ne == 0 || ggml_cuda_q8_copy_tensor(ctx, src0, src1)) {
+        return;
+    }
+    GGML_ASSERT(!ggml_cuda_q8_layout_of(src0).base && !ggml_cuda_q8_layout_of(src1).base);
 
     const int64_t ne00 = src0->ne[0];
     const int64_t ne01 = src0->ne[1];
@@ -479,6 +559,11 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         {
             CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
         }
+    } else if (src0->type == src1->type &&
+            (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 ||
+             src0->type == GGML_TYPE_F8_E4M3 || src0->type == GGML_TYPE_I32 || src0->type == GGML_TYPE_I16) &&
+            ggml_cuda_cpy_strided<uint4>(src0, src1, ne, main_stream)) {
+        return;
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
                                      mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
@@ -518,6 +603,10 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
     } else if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32) {
+        // Three-tap convolution snapshots have 12-byte runs, too short for uint4.
+        if ((ne00 == 3 || ne10 == 3) && ggml_cuda_cpy_strided<uint32_t>(src0, src1, ne, main_stream)) {
+            return;
+        }
         if (can_be_transposed) {
             ggml_cpy_scalar_cuda<float, float, true>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
