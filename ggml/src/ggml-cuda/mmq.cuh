@@ -1746,168 +1746,14 @@ static __global__ void mul_mat_q(
          tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, l2_pf, q8_layout);
 }
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
-static constexpr __device__ int mul_mat_q_stream_k_fixup_nthreads() {
-#ifdef GCN
-    // With NVIDIA warp32, the half-sized fixup launch has nthreads/64 warps.
-    // GCN wave64 needs the full MMQ thread count to keep the same nthreads/64 wavefronts.
-    return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1);
-#else
-    return ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / 2;
-#endif // GCN
-}
-
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, int column_splits = 0>
-__launch_bounds__((mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>()), 1)
-static __global__ void mul_mat_q_stream_k_fixup(
-        const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, float * __restrict__ dst,
-        float * __restrict__ tmp_last_tile, const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst,
-        const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y,
-        const int stride_sample_dst, const uint3 ntj, const int stream_k_blocks) {
-    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
-    constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;
-    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
-    constexpr int qk              = ggml_cuda_type_traits<type>::qk;
-    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
-    constexpr int blocks_per_iter = ITER_K / qk;
-
-    constexpr int col_groups = column_splits > 0 ? column_splits : 1;
-    constexpr int col_step   = nwarps*col_groups;
-    const int col_offset = column_splits > 0 ? int(blockIdx.z)*nwarps : 0;
-
-    float sum[(J + col_step - 1) / col_step] = {0.0f};
-    const int i = blockIdx.y*warp_size + threadIdx.x;
-
-    const int nti = (nrows_x + I - 1) / I;
-    const int ntiles = nsamples_y.z*nchannels_y.z*ntj.z*nti;
-
-    // A compact block names a tile. Recover the compute block that finished it.
-    const int bidx0 = column_splits > 0 ?
-        (int64_t(blockIdx.x + 1)*stream_k_blocks + ntiles - 1) / ntiles - 1 : blockIdx.x;
-
-    // kbc == k block continuous, current index in continuous ijk space.
-    int kbc0      = int64_t(bidx0)    *(ntiles*blocks_per_ne00.z) / stream_k_blocks;
-    int kbc0_stop = int64_t(bidx0 + 1)*(ntiles*blocks_per_ne00.z) / stream_k_blocks;
-
-    kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
-    kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
-
-    const bool did_not_have_any_data   = kbc0 == kbc0_stop;
-    const bool wrote_beginning_of_tile = fastmodulo(kbc0, blocks_per_ne00) == 0;
-    const bool did_not_write_last      = fastdiv(kbc0, blocks_per_ne00) == fastdiv(kbc0_stop, blocks_per_ne00) && fastmodulo(kbc0_stop, blocks_per_ne00) != 0;
-    if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
-        return;
-    }
-
-    bool any_fixup = false;
-
-    // Iterate over previous blocks and sum up partial sums written to fixup buffer.
-    // All CUDA blocks that get here must have a previous block that needs a fixup.
-    int bidx = bidx0 - 1;
-    int kbc_stop = kbc0;
-    while(true) {
-        int kbc = int64_t(bidx)*(ntiles*blocks_per_ne00.z) / stream_k_blocks;
-        kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
-
-        if (kbc == kbc_stop) { // Did not have any data.
-            bidx--;
-            kbc_stop = kbc;
-            continue;
-        }
-
-        any_fixup = true;
-
-
-#pragma unroll
-        for (int j0 = 0; j0 < J; j0 += col_step) {
-            const int j = j0 + col_offset + threadIdx.y;
-
-            if (j < J) {
-                sum[j0/col_step] += tmp_last_tile[bidx*(J*I) + j*I + i];
-            }
-        }
-
-        // If this block started in a previous tile we are done and don't need to combine additional partial results.
-        if (fastmodulo(kbc, blocks_per_ne00) == 0 || fastdiv(kbc, blocks_per_ne00) < fastdiv(kbc0, blocks_per_ne00)) {
-            break;
-        }
-        bidx--;
-        kbc_stop = kbc;
-    }
-
-    if (!any_fixup) {
-        return;
-    }
-
-    int tmp = fastdiv(kbc0, blocks_per_ne00);
-    uint2 tmp2 = fast_div_modulo(tmp, ntj);
-    const int jt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nchannels_y);
-    int zt = tmp2.y;
-    tmp = tmp2.x;
-    tmp2 = fast_div_modulo(tmp, nsamples_y);
-    const int wt = tmp2.y;
-    const int it = tmp2.x;
-
-    if (!ids_dst) {
-        const int64_t offset_dst = (int64_t) wt*stride_sample_dst + (int64_t) zt*stride_channel_dst + (int64_t) jt*J*stride_col_dst + it*I;
-        dst += offset_dst;
-
-        const int i_max = nrows_x   - it*I - 1;
-        const int j_sup = ncols_dst - jt*J;
-        if (fallback && i > i_max) {
-            return;
-        }
-
-#pragma unroll
-        for (int j0 = 0; j0 < J; j0 += col_step) {
-            const int j = j0 + col_offset + threadIdx.y;
-
-            if (j >= J || j >= j_sup) {
-                return;
-            }
-
-            dst[j*stride_col_dst + i] += sum[j0/col_step];
-        }
-        return;
-    }
-
-    __shared__ int ids_dst_shared[J];
-    const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
-    zt                 = tsj.expert;
-    const int col_low  = tsj.col_low;
-    const int col_high = tsj.col_high;
-    const int j_sup    = col_high - col_low;
-
-    if (j_sup <= 0) {
-        return;
-    }
-
-    for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
-        ids_dst_shared[j] = ids_dst[col_low + j];
-    }
-    __syncthreads();
-
-    const int offset_dst = it*I;
-    dst += offset_dst;
-
-    const int i_max = nrows_x  - it*I - 1;
-    if (fallback && i > i_max) {
-        return;
-    }
-
-#pragma unroll
-    for (int j0 = 0; j0 < J; j0 += col_step) {
-        const int j = j0 + col_offset + threadIdx.y;
-
-        if (j >= J || j >= j_sup) {
-            return;
-        }
-
-        dst[ids_dst_shared[j]*stride_col_dst + i] += sum[j0/col_step];
-    }
-}
+// Launches the type-agnostic stream-k fixup kernel defined in mmq.cu.
+void ggml_cuda_mmq_launch_stream_k_fixup(
+        const int32_t * ids_dst, const ggml_cuda_mm_id_tile_spec * tile_spec, float * dst,
+        const float * tmp_last_tile, uint3 blocks_per_ne00, int blocks_per_iter,
+        int I, int J, int nrows_x, int ncols_dst, int stride_col_dst,
+        uint3 nchannels_y, int stride_channel_dst, uint3 nsamples_y, int stride_sample_dst,
+        uint3 ntj, int ntiles, int stream_k_blocks, int nsm, int warp_size, int cc,
+        int nwarps_compute, cudaStream_t stream);
 
 struct mmq_args {
     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst;
@@ -2027,22 +1873,15 @@ static void launch_mul_mat_q_one(
     }
     const dim3 block_nums_stream_k(nblocks_stream_k, 1, 1);
 
-    const bool compact_q8 = type == GGML_TYPE_Q8_0 && !args.ids_dst &&
-        GGML_CUDA_CC_IS_NVIDIA(cc) && !ggml_cuda_mmq_fixup_compact_legacy();
+    const bool fixup_legacy = ggml_cuda_mmq_fixup_compact_legacy();
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0 &&
-        !(compact_q8 && args.ncols_x <= config.K_vram);
+        !(!fixup_legacy && args.ncols_x <= config.K_vram);
 
     ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
     if (fixup_needed) {
         tmp_fixup.alloc(block_nums_stream_k.x * config.J*config.I);
     }
-
-    dim3 block_nums_fixup(block_nums_stream_k.x, config.I/warp_size, 1);
-
-    // GCN wave64 already halves the warp count relative to NVIDIA warp32, so halving nwarps again would halve fixup parallelism.
-    const int nwarps_fixup = GGML_CUDA_CC_IS_GCN(cc) ? nwarps : nwarps/2;
-    const dim3 block_dims_fixup(block_dims.x, nwarps_fixup, block_dims.z);
 
     mul_mat_q<type, J, fallback, prec_src1, has_fusion, false, staged_kquant><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
         (x, (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, dst, tmp_fixup.ptr,
@@ -2057,28 +1896,11 @@ static void launch_mul_mat_q_one(
     }
 
     CUDA_CHECK(cudaGetLastError());
-    auto fixup = mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1>;
-    if constexpr (type == GGML_TYPE_Q8_0) {
-        if (compact_q8 && ntiles_dst < int(block_nums_stream_k.x)) {
-            int splits = 1;
-            const int row_blocks = ntiles_dst*block_nums_fixup.y;
-            while (splits < 8 && row_blocks*(2*splits) <= nsm && (2*splits)*int(block_dims_fixup.y) <= J) {
-                splits *= 2;
-            }
-            block_nums_fixup.x = ntiles_dst;
-            block_nums_fixup.z = splits;
-            switch (splits) {
-                case 1: fixup = mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, 1>; break;
-                case 2: fixup = mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, 2>; break;
-                case 4: fixup = mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, 4>; break;
-                case 8: fixup = mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1, 8>; break;
-            }
-        }
-    }
-    fixup<<<block_nums_fixup, block_dims_fixup, 0, stream>>>
-        (args.ids_dst, args.tile_spec, dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,
-         args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
-         ntj_fd, block_nums_stream_k.x);
+    ggml_cuda_mmq_launch_stream_k_fixup(
+        args.ids_dst, args.tile_spec, dst, tmp_fixup.ptr, blocks_per_ne00_fd,
+        config.K_vram / ggml_cuda_type_traits<type>::qk, config.I, J, args.nrows_x, args.ncols_dst,
+        args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,
+        ntj_fd, ntiles_dst, block_nums_stream_k.x, nsm, warp_size, cc, nwarps, stream);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion>

@@ -546,6 +546,358 @@ bool ggml_cuda_mmq_fixup_compact_legacy() {
     return legacy;
 }
 
+template <int COLS_PER_WARP, bool COMPACT>
+static __global__ void mul_mat_q_stream_k_fixup(
+        const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        float * __restrict__ dst, const float * __restrict__ tmp_last_tile,
+        const uint3 blocks_per_ne00, const int blocks_per_iter_mask,
+        const int I, const int J, const int nrows_x, const int ncols_dst,
+        const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst,
+        const uint3 nsamples_y, const int stride_sample_dst, const uint3 ntj,
+        const uint3 ntiles_fd, const uint3 stream_k_blocks_fd,
+        const int step_q, const int step_r, const bool no_empty_blocks) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int nwarps = int(blockDim.y);
+    const int i = int(blockIdx.y) * warp_size + int(threadIdx.x);
+    const int stream_k_blocks = int(stream_k_blocks_fd.z);
+
+    // Compact mode addresses each output tile directly and recovers its finishing compute block.
+    const int bidx0 = COMPACT ?
+        int(fastdiv(uint32_t(blockIdx.x + 1) * uint32_t(stream_k_blocks) + ntiles_fd.z - 1, ntiles_fd)) - 1 :
+        int(blockIdx.x);
+
+    const uint2 qr0 = fast_div_modulo(uint32_t(bidx0) * uint32_t(step_r), stream_k_blocks_fd);
+    const int raw0 = bidx0 * step_q + int(qr0.x);
+    const int rem0 = int(qr0.y);
+    const int raw0_stop = raw0 + step_q + (rem0 + step_r >= stream_k_blocks ? 1 : 0);
+
+    const int kbc0      = blocks_per_iter_mask ? raw0      - (int(fastmodulo(raw0,      blocks_per_ne00)) & blocks_per_iter_mask) : raw0;
+    const int kbc0_stop = blocks_per_iter_mask ? raw0_stop - (int(fastmodulo(raw0_stop, blocks_per_ne00)) & blocks_per_iter_mask) : raw0_stop;
+
+    const uint2 dm0     = fast_div_modulo(kbc0,      blocks_per_ne00);
+    const uint2 dm_stop = fast_div_modulo(kbc0_stop, blocks_per_ne00);
+    const int tile_id = int(dm0.x);
+
+    const bool did_not_have_any_data   = kbc0 == kbc0_stop;
+    const bool wrote_beginning_of_tile = dm0.y == 0;
+    const bool did_not_write_last      = int(dm_stop.x) == tile_id && dm_stop.y != 0;
+    if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
+        return;
+    }
+
+    int tmp = tile_id;
+    uint2 tmp2 = fast_div_modulo(tmp, ntj);
+    const int jt = int(tmp2.y);
+    tmp = int(tmp2.x);
+    tmp2 = fast_div_modulo(tmp, nchannels_y);
+    const int zt = int(tmp2.y);
+    tmp = int(tmp2.x);
+    tmp2 = fast_div_modulo(tmp, nsamples_y);
+    const int wt = int(tmp2.y);
+    const int it = int(tmp2.x);
+
+    if (i > nrows_x - it * I - 1) {
+        return;
+    }
+
+    int col_low = 0;
+    int j_sup   = 0;
+    if (!ids_dst) {
+        j_sup = min(J, ncols_dst - jt * J);
+    } else {
+        const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
+        col_low = tsj.col_low;
+        j_sup   = min(J, tsj.col_high - col_low);
+    }
+
+    const int col_base = int(blockIdx.z) * (nwarps * COLS_PER_WARP) + int(threadIdx.y);
+    if (col_base >= j_sup) {
+        return;
+    }
+
+    const int tile_kbc_start = tile_id * int(blocks_per_ne00.z);
+    const int stride_tile = J * I;
+    const int col_stride  = nwarps * I;
+
+    float sum[COLS_PER_WARP];
+#pragma unroll
+    for (int c = 0; c < COLS_PER_WARP; ++c) {
+        sum[c] = 0.0f;
+    }
+
+    bool any_fixup = false;
+    if (no_empty_blocks) {
+        int bidx_first = bidx0;
+        int raw = raw0;
+        int rem = rem0;
+        while (true) {
+            bidx_first--;
+            raw -= step_q;
+            rem -= step_r;
+            if (rem < 0) {
+                rem += stream_k_blocks;
+                raw -= 1;
+            }
+            const int kbc = blocks_per_iter_mask ? raw - (int(fastmodulo(raw, blocks_per_ne00)) & blocks_per_iter_mask) : raw;
+            if (kbc <= tile_kbc_start) {
+                break;
+            }
+        }
+        any_fixup = true;
+        const int n_bidx = bidx0 - bidx_first;
+        const float * p = tmp_last_tile + size_t(bidx0 - 1) * stride_tile + col_base * I + i;
+        if constexpr (COLS_PER_WARP == 1) {
+            float s = 0.0f;
+#pragma unroll 4
+            for (int k = 0; k < n_bidx; ++k) {
+                s += *p;
+                p -= stride_tile;
+            }
+            sum[0] = s;
+        } else {
+            for (int k = 0; k < n_bidx; ++k) {
+#pragma unroll
+                for (int c = 0; c < COLS_PER_WARP; ++c) {
+                    if (col_base + c * nwarps < j_sup) {
+                        sum[c] += p[c * col_stride];
+                    }
+                }
+                p -= stride_tile;
+            }
+        }
+    } else {
+        int bidx = bidx0 - 1;
+        int raw = raw0;
+        int rem = rem0;
+        int kbc_stop = kbc0;
+        while (true) {
+            raw -= step_q;
+            rem -= step_r;
+            if (rem < 0) {
+                rem += stream_k_blocks;
+                raw -= 1;
+            }
+            const int kbc = blocks_per_iter_mask ? raw - (int(fastmodulo(raw, blocks_per_ne00)) & blocks_per_iter_mask) : raw;
+            if (kbc == kbc_stop) {
+                bidx--;
+                kbc_stop = kbc;
+                continue;
+            }
+            any_fixup = true;
+            const float * p = tmp_last_tile + size_t(bidx) * stride_tile + col_base * I + i;
+#pragma unroll
+            for (int c = 0; c < COLS_PER_WARP; ++c) {
+                if (col_base + c * nwarps < j_sup) {
+                    sum[c] += p[c * col_stride];
+                }
+            }
+            if (kbc <= tile_kbc_start) {
+                break;
+            }
+            bidx--;
+            kbc_stop = kbc;
+        }
+    }
+
+    if (!any_fixup) {
+        return;
+    }
+
+    if (!ids_dst) {
+        const int64_t offset_dst = (int64_t) wt * stride_sample_dst + (int64_t) zt * stride_channel_dst +
+                                   (int64_t) jt * J * stride_col_dst + it * I;
+        dst += offset_dst;
+#pragma unroll
+        for (int c = 0; c < COLS_PER_WARP; ++c) {
+            const int j = col_base + c * nwarps;
+            if (j < j_sup) {
+                dst[(int64_t) j * stride_col_dst + i] += sum[c];
+            }
+        }
+        return;
+    }
+
+    dst += it * I;
+#pragma unroll
+    for (int c = 0; c < COLS_PER_WARP; ++c) {
+        const int j = col_base + c * nwarps;
+        if (j < j_sup) {
+            dst[(int64_t) ids_dst[col_low + j] * stride_col_dst + i] += sum[c];
+        }
+    }
+}
+
+static __global__ void mul_mat_q_stream_k_fixup_legacy(
+        const int32_t * __restrict__ ids_dst, const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
+        float * __restrict__ dst, const float * __restrict__ tmp_last_tile,
+        const uint3 blocks_per_ne00, const int blocks_per_iter,
+        const int I, const int J, const int nrows_x, const int ncols_dst,
+        const int stride_col_dst, const uint3 nchannels_y, const int stride_channel_dst,
+        const uint3 nsamples_y, const int stride_sample_dst, const uint3 ntj,
+        const int ntiles, const int stream_k_blocks) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    const int nwarps = int(blockDim.y);
+    const int i = int(blockIdx.y) * warp_size + int(threadIdx.x);
+    const int bidx0 = int(blockIdx.x);
+
+    int kbc0      = int64_t(bidx0)     * (ntiles * blocks_per_ne00.z) / stream_k_blocks;
+    int kbc0_stop = int64_t(bidx0 + 1) * (ntiles * blocks_per_ne00.z) / stream_k_blocks;
+    kbc0      -= fastmodulo(kbc0,      blocks_per_ne00) % blocks_per_iter;
+    kbc0_stop -= fastmodulo(kbc0_stop, blocks_per_ne00) % blocks_per_iter;
+
+    const bool did_not_have_any_data   = kbc0 == kbc0_stop;
+    const bool wrote_beginning_of_tile = fastmodulo(kbc0, blocks_per_ne00) == 0;
+    const bool did_not_write_last      = fastdiv(kbc0, blocks_per_ne00) == fastdiv(kbc0_stop, blocks_per_ne00) &&
+                                         fastmodulo(kbc0_stop, blocks_per_ne00) != 0;
+    if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
+        return;
+    }
+
+    int tmp = fastdiv(kbc0, blocks_per_ne00);
+    uint2 tmp2 = fast_div_modulo(tmp, ntj);
+    const int jt = int(tmp2.y);
+    tmp = int(tmp2.x);
+    tmp2 = fast_div_modulo(tmp, nchannels_y);
+    const int zt = int(tmp2.y);
+    tmp = int(tmp2.x);
+    tmp2 = fast_div_modulo(tmp, nsamples_y);
+    const int wt = int(tmp2.y);
+    const int it = int(tmp2.x);
+
+    if (i > nrows_x - it * I - 1) {
+        return;
+    }
+
+    int col_low = 0;
+    int j_sup   = 0;
+    if (!ids_dst) {
+        j_sup = min(J, ncols_dst - jt * J);
+        dst += (int64_t) wt * stride_sample_dst + (int64_t) zt * stride_channel_dst +
+               (int64_t) jt * J * stride_col_dst + it * I;
+    } else {
+        const ggml_cuda_mm_id_tile_spec tsj = tile_spec[jt];
+        col_low = tsj.col_low;
+        j_sup   = min(J, tsj.col_high - col_low);
+        dst += it * I;
+    }
+
+    for (int j_base = 0; j_base < j_sup; j_base += nwarps * 32) {
+        float sum[32] = {0.0f};
+        bool any_fixup = false;
+        int bidx = bidx0 - 1;
+        int kbc_stop = kbc0;
+        while (true) {
+            int kbc = int64_t(bidx) * (ntiles * blocks_per_ne00.z) / stream_k_blocks;
+            kbc -= fastmodulo(kbc, blocks_per_ne00) % blocks_per_iter;
+            if (kbc == kbc_stop) {
+                bidx--;
+                kbc_stop = kbc;
+                continue;
+            }
+            any_fixup = true;
+            const float * p = tmp_last_tile + size_t(bidx) * (J * I) + i;
+            for (int c = 0; c < 32; ++c) {
+                const int j = j_base + c * nwarps + int(threadIdx.y);
+                if (j >= j_sup) {
+                    break;
+                }
+                sum[c] += p[j * I];
+            }
+            if (fastmodulo(kbc, blocks_per_ne00) == 0 || fastdiv(kbc, blocks_per_ne00) < fastdiv(kbc0, blocks_per_ne00)) {
+                break;
+            }
+            bidx--;
+            kbc_stop = kbc;
+        }
+        if (any_fixup) {
+            for (int c = 0; c < 32; ++c) {
+                const int j = j_base + c * nwarps + int(threadIdx.y);
+                if (j >= j_sup) {
+                    break;
+                }
+                const int64_t dst_col = ids_dst ? int64_t(ids_dst[col_low + j]) : int64_t(j);
+                dst[dst_col * stride_col_dst + i] += sum[c];
+            }
+        }
+    }
+}
+
+void ggml_cuda_mmq_launch_stream_k_fixup(
+        const int32_t * ids_dst, const ggml_cuda_mm_id_tile_spec * tile_spec, float * dst,
+        const float * tmp_last_tile, const uint3 blocks_per_ne00, const int blocks_per_iter,
+        const int I, const int J, const int nrows_x, const int ncols_dst, const int stride_col_dst,
+        const uint3 nchannels_y, const int stride_channel_dst, const uint3 nsamples_y, const int stride_sample_dst,
+        const uint3 ntj, const int ntiles, const int stream_k_blocks, const int nsm, const int warp_size, const int cc,
+        const int nwarps_compute, cudaStream_t stream) {
+    if (ggml_cuda_mmq_fixup_compact_legacy() || stream_k_blocks >= 46340) {
+        const int nwarps_fixup = std::max(1, GGML_CUDA_CC_IS_GCN(cc) ? nwarps_compute : nwarps_compute / 2);
+        const dim3 block_nums_fixup(stream_k_blocks, I / warp_size, 1);
+        const dim3 block_dims_fixup(warp_size, nwarps_fixup, 1);
+        mul_mat_q_stream_k_fixup_legacy<<<block_nums_fixup, block_dims_fixup, 0, stream>>>(
+            ids_dst, tile_spec, dst, tmp_last_tile, blocks_per_ne00, blocks_per_iter,
+            I, J, nrows_x, ncols_dst, stride_col_dst, nchannels_y, stride_channel_dst,
+            nsamples_y, stride_sample_dst, ntj, ntiles, stream_k_blocks);
+        return;
+    }
+
+    GGML_ASSERT(blocks_per_iter > 0 && (blocks_per_iter & (blocks_per_iter - 1)) == 0);
+
+    const bool compact = ntiles < stream_k_blocks;
+    const int nti = (nrows_x + I - 1) / I;
+    const int grid_x = compact ? ntiles : stream_k_blocks;
+    const int grid_y = nti == 1 ? (nrows_x + warp_size - 1) / warp_size : I / warp_size;
+    const int nwarps_fixup = 4;
+    const int eff_J = std::max(1, (!ids_dst && ntj.z == 1) ? std::min(J, ncols_dst) : J);
+
+    const int row_blocks = grid_x * grid_y;
+    const int target_blocks = 4 * nsm;
+    int cpw = 1;
+    while (cpw < 8) {
+        const int next_cpw = cpw * 2;
+        const int next_gz = (eff_J + nwarps_fixup * next_cpw - 1) / (nwarps_fixup * next_cpw);
+        if (row_blocks * next_gz < target_blocks) {
+            break;
+        }
+        cpw = next_cpw;
+    }
+    const int grid_z = (eff_J + nwarps_fixup * cpw - 1) / (nwarps_fixup * cpw);
+
+    const int total_blocks = ntiles * int(blocks_per_ne00.z);
+    const int step_q = total_blocks / stream_k_blocks;
+    const int step_r = total_blocks - step_q * stream_k_blocks;
+    const bool no_empty_blocks = int64_t(total_blocks) >= int64_t(stream_k_blocks) * blocks_per_iter;
+
+    const uint3 ntiles_fd = init_fastdiv_values(ntiles);
+    const uint3 stream_k_blocks_fd = init_fastdiv_values(stream_k_blocks);
+
+    const dim3 block_nums_fixup(grid_x, grid_y, grid_z);
+    const dim3 block_dims_fixup(warp_size, nwarps_fixup, 1);
+
+    auto launch = [&](auto kernel) {
+        kernel<<<block_nums_fixup, block_dims_fixup, 0, stream>>>(
+            ids_dst, tile_spec, dst, tmp_last_tile, blocks_per_ne00, blocks_per_iter - 1,
+            I, J, nrows_x, ncols_dst, stride_col_dst, nchannels_y, stride_channel_dst,
+            nsamples_y, stride_sample_dst, ntj, ntiles_fd, stream_k_blocks_fd,
+            step_q, step_r, no_empty_blocks);
+    };
+
+    if (compact) {
+        switch (cpw) {
+            case 1: launch(mul_mat_q_stream_k_fixup<1, true>); break;
+            case 2: launch(mul_mat_q_stream_k_fixup<2, true>); break;
+            case 4: launch(mul_mat_q_stream_k_fixup<4, true>); break;
+            default: launch(mul_mat_q_stream_k_fixup<8, true>); break;
+        }
+    } else {
+        switch (cpw) {
+            case 1: launch(mul_mat_q_stream_k_fixup<1, false>); break;
+            case 2: launch(mul_mat_q_stream_k_fixup<2, false>); break;
+            case 4: launch(mul_mat_q_stream_k_fixup<4, false>); break;
+            default: launch(mul_mat_q_stream_k_fixup<8, false>); break;
+        }
+    }
+}
+
 bool ggml_cuda_mmq_kquant_staged_legacy() {
     static const bool legacy = ggml_env_switch("GGML_CUDA_MMQ_KQUANT_STAGED_LEGACY");
     return legacy;
