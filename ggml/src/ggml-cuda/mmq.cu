@@ -645,24 +645,23 @@ static __global__ void mul_mat_q_stream_k_fixup(
         }
         any_fixup = true;
         const int n_bidx = bidx0 - bidx_first;
-        const float * p = tmp_last_tile + size_t(bidx0 - 1) * stride_tile + col_base * I + i;
+        const float * base = tmp_last_tile + size_t(col_base) * I + i;
         if constexpr (COLS_PER_WARP == 1) {
             float s = 0.0f;
 #pragma unroll 4
             for (int k = 0; k < n_bidx; ++k) {
-                s += *p;
-                p -= stride_tile;
+                s += base[size_t(bidx0 - 1 - k) * stride_tile];
             }
             sum[0] = s;
         } else {
             for (int k = 0; k < n_bidx; ++k) {
+                const float * p = base + size_t(bidx0 - 1 - k) * stride_tile;
 #pragma unroll
                 for (int c = 0; c < COLS_PER_WARP; ++c) {
                     if (col_base + c * nwarps < j_sup) {
                         sum[c] += p[c * col_stride];
                     }
                 }
-                p -= stride_tile;
             }
         }
     } else {
