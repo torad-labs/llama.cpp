@@ -929,7 +929,7 @@ if (GGML_CUDA)
         -p "^hs=(128,nh=2,gqa=6,kv=(256,nb=33|2048,nb=35)|64,nh=2,gqa=6,kv=512,nb=64|128,nh=4,gqa=3,kv=1040,nb=31),n_stream=1,n_dist=1025,type_KV=f16,sinks=1,mask_bits=1,query_sinks=1,n_kv_max=0")
     add_test(NAME test-inkling-rel-prefill-gqa-packed-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
         -p "^hs=(128,nh=2,gqa=6,kv=(256,nb=33|2048,nb=35)|64,nh=2,gqa=6,kv=512,nb=64|128,nh=4,gqa=3,kv=1040,nb=31),n_stream=1,n_dist=1025,type_KV=f16,sinks=1,mask_bits=1,query_sinks=1,n_kv_max=0")
-    set_tests_properties(test-inkling-rel-prefill-gqa-unpacked-cuda0 PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_PREFILL_F32=1")
+    set_tests_properties(test-inkling-rel-prefill-gqa-unpacked-cuda0 PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_PREFILL_F32=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=0")
     set_tests_properties(test-inkling-rel-prefill-gqa-packed-cuda0 PROPERTIES ENVIRONMENT
         "GGML_CUDA_FATTN_REL_PREFILL_F32=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=1")
     set_tests_properties(test-inkling-f32-topk-alias-legacy-cuda0 PROPERTIES ENVIRONMENT "GGML_CUDA_TOPK_MOE_WIDE_LEGACY=1")
@@ -945,9 +945,9 @@ if (GGML_CUDA)
     add_test(NAME inkling-fuse-chain-exact COMMAND ${CMAKE_COMMAND} -E compare_files
         ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-ref.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-fused.bin)
     set_tests_properties(inkling-fuse-chain-ref-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MOE_FUSE=0;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
+        ENVIRONMENT "GGML_CUDA_MOE_FUSE=0;GGML_CUDA_MMQ_TMA=0;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
     set_tests_properties(inkling-fuse-chain-fused-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MOE_FUSE=1;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
+        ENVIRONMENT "GGML_CUDA_MOE_FUSE=1;GGML_CUDA_MMQ_TMA=0;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
     set_tests_properties(inkling-fuse-chain-exact PROPERTIES LABELS "main"
         DEPENDS "inkling-fuse-chain-ref-cuda0;inkling-fuse-chain-fused-cuda0")
     add_test(NAME inkling-router-bake-fuse-cuda0 COMMAND test-inkling-moe-fuse ${CMAKE_CURRENT_BINARY_DIR}/inkling-bake-fused.bin --router-bake)

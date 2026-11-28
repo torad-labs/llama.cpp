@@ -384,7 +384,9 @@ class ServingRecipeTest(unittest.TestCase):
             "GGML_CUDA_GRAPH_MAX": "0", "GGML_CUDA_ALLREDUCE": "internal",
             "LLAMA_INDEXER_Q8_QUERY": "1", "LLAMA_MTP_DEVICE_H": "1", "LLAMA_TOK_EMBD_GPU": "1",
             "GGML_CUDA_MMQ_MOE_NCOLS": "0", "GGML_CUDA_MMQ_L2_PF": "1", "GGML_SCHED_DEBUG": "0",
-            "GGML_CUDA_AR_WIRE_Q8": "1", "LLAMA_GRAPH_ANY_SEQS": "1", "LLAMA_GRAPH_SLOTS": "32",
+            "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0", "GGML_CUDA_AR_WIRE_Q8": "1",
+            "GGML_CUDA_F32_FEW": "0",
+            "LLAMA_GRAPH_ANY_SEQS": "1", "LLAMA_GRAPH_SLOTS": "32",
             "GGML_META_CAPTURE_GRAPHS": "36", "GGML_CUDA_GRAPH_NODES": "262144",
             "GGML_CUDA_GRAPH_IDLE_MS": "600000", "LLAMA_GRAPH_DEVICE_RESERVE_MIB": "1024",
             "LLAMA_SPEC_COUPLED": "1", "LLAMA_KV_SEQ_CELLS": "307200",
@@ -585,7 +587,7 @@ class ServingRecipeTest(unittest.TestCase):
             ["--model", "/models/target.gguf", "--profile", "tensor-4", "--reduction-route", "engine"]))[1]
         self.assertFalse(route & set(env))
         # copy-engine capture is a default of the host route only; the engine's routes take it when asked
-        self.assertNotIn("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", env)
+        self.assertEqual(env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"], "0")
         env = self.serve.make_plan(self.serve.arguments(
             ["--model", "/models/target.gguf", "--profile", "tensor-4", "--reduction-route", "engine", "--ar-copy-capture"]))[1]
         self.assertEqual(env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"], "1")

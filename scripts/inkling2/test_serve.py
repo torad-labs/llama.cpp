@@ -416,6 +416,14 @@ class OptionTest(unittest.TestCase):
         bf16_env = plan("--reduction-wire", "bf16")[1]
         self.assertEqual(plan("--reduction-wire", "bf16", "--host-owner-rows")[1],
                          {**bf16_env, "GGML_CUDA_AR_HOST_OWNER_ROWS": "1"})
+        self.assertEqual(plan("--reduction-route", "engine", "--no-ar-copy-capture")[1]["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"], "0")
+        with tempfile.TemporaryDirectory() as root:
+            tuned = Path(root) / "tuned.json"
+            tuned.write_text(json.dumps({"tensor-4": {"GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1"}}))
+            cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows")[1]
+            self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", cleared)
+            self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", cleared)
+            self.assertEqual(cleared["GGML_CUDA_AR_HOST_OWNER_ROWS"], "1")
         for incompatible in (("--nccl-sliced-gather",), ("--host-owner-rows", "--reduction-route", "engine"),
                              ("--host-owner-rows", "--reduction-wire", "q8"), ("--host-owner-rows",)):
             with self.assertRaises(ValueError):

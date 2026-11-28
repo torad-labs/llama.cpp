@@ -485,8 +485,8 @@ def make_plan(args):
     if args.reduction_route in ("host", "host-sliced"):
         env.update({"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0", "GGML_CUDA_AR_P2P_MAX_BYTES": "0",
                     "GGML_CUDA_AR_COPY_THRESHOLD": "1", "GGML_CUDA_AR_COPY_PEER": "0"})
-        if not args.ar_copy_capture:
-            env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "0"
+    if not args.ar_copy_capture:
+        env["GGML_CUDA_AR_COPY_ENGINE_CAPTURE"] = "0"
     if args.host_owner_rows:
         if args.reduction_route == "engine" or args.reduction_wire != "bf16":
             raise ValueError("host-owner-rows requires a BF16 host or host-sliced route")
@@ -501,6 +501,9 @@ def make_plan(args):
     if args.reduction_wire == "q8":
         env["GGML_CUDA_AR_WIRE_Q8"] = "1"
         env["GGML_CUDA_AR_GATHER_Q8"] = "1"
+    else:
+        env.pop("GGML_CUDA_AR_WIRE_Q8", None)
+        env.pop("GGML_CUDA_AR_GATHER_Q8", None)
     return argv, env
 
 

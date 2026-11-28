@@ -3302,7 +3302,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (gate_up_exps && (gate_up_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS)) {
         GGML_ASSERT(type_op == LLM_FFN_SITU && !weight_before_ffn && !gate_up_exps_b && !down_exps_b && !post_exp_norm);
         if (!loras->empty()) {
-            throw std::runtime_error("rotated Inkling expert banks do not support LoRA");
+            throw std::runtime_error("rotated Inkling expert banks do not support LoRA (set LLAMA_INKLING2_EXPERT_LAYOUT=auto)");
         }
         const auto bank = [&](bool bonus) {
             auto * gu = ggml_backend_meta_expert_bank(ctx0, gate_up_exps, bonus);

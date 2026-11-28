@@ -2167,8 +2167,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // host-driven segments to one replayed graph a card unasked. GGML_CUDA_AR_COPY_ENGINE_CAPTURE_LEGACY=1
     // reverts even that to today's refusal. Read here once per pipeline like the other switches tests flip
     // between configs; both unset means the route stays on the live path.
+#ifdef USE_CUDA_GRAPH
     p->ce_cap = !ggml_env_switch("GGML_CUDA_AR_COPY_ENGINE_CAPTURE_LEGACY") &&
                 ggml_env_switch("GGML_CUDA_AR_COPY_ENGINE_CAPTURE");
+#else
+    p->ce_cap = false;
+#endif
     // Ranks on one GPU share its work queues: in captured steps one rank's publish can queue behind the other ranks'
     // branches that wait on it, so these ranks keep their reductions on their compute streams.
     bool shared_gpu = false;
