@@ -201,6 +201,7 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const bool use_kv_mixed = !no_alloc && !other && !is_indexer && !v_trans && type_k == type_v &&
+            type_k != GGML_TYPE_F16 &&
             model.n_seq_devices() == 1 && swa_type == LLAMA_SWA_TYPE_NONE &&
             model.arch == LLM_ARCH_INKLING2 && llama_kv_mixed_enabled();
     if (use_kv_mixed) {

@@ -599,9 +599,8 @@ static bool run_rot_case(ggml_backend_t cuda, ggml_backend_t cpu, const rot_case
 // contiguous range would take as owned: their gate/up rows must be zero and their down slots must not enter the sum.
 // The CPU reference runs on ids remapped here (l or -1), so the expected map does not come from the code under test.
 static bool run_rot_fused(ggml_backend_t cuda, ggml_backend_t cpu, int n_threads) {
-    const char * tma = getenv("GGML_CUDA_MMQ_TMA");
-    if (tma == nullptr || strcmp(tma, "1") != 0) {
-        printf("rotated fused bonus: skipped, GGML_CUDA_MMQ_TMA is not 1\n");
+    if (!ggml_env_switch("GGML_CUDA_MMQ_TMA")) {
+        printf("rotated fused bonus: skipped, GGML_CUDA_MMQ_TMA is off\n");
         return true;
     }
     constexpr int64_t n_tok = 23, n_used = 8, n_local = ROT_TOTAL/ROT_CARDS, k = 4608, n_ff = 256, n_embd = 4608;

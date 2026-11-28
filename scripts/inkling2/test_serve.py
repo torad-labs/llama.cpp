@@ -19,16 +19,9 @@ ENV = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "LL
        "LLAMA_TOK_EMBD_GPU": "1",
        "LLAMA_STATE_SAVE_ASYNC": "1", "LLAMA_STATE_RESTORE_ASYNC": "1",
        "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin"), **HOST_ROUTE}
-TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912", "LLAMA_SLOT_PREFIX_COPY": "1", "LLAMA_INKLING2_MEAN_MASK_DECODE": "1",
-               "GGML_CUDA_MMVQ_KQUANT_MMID_MAX": "23", "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated",
-               "LLAMA_INKLING2_BUCKET_PREFILL_KV": "1", "GGML_CUDA_MMVQ_EXPERT_SORT_23": "1",
-               "GGML_CUDA_FATTN_REL_QUERY_FIRST": "1", "LLAMA_INKLING2_COMPACT_GREEDY": "1",
-               "LLAMA_INKLING2_KV_RUNS": "1", "GGML_CUDA_FATTN_REL_RUNS_SHARED": "1",
-               "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE": "1", "LLAMA_INKLING2_KV_MIXED": "1",
-               "GGML_CUDA_FATTN_REL_PACKED_PREFILL": "1", "GGML_CUDA_F32_FEW": "1", "GGML_CUDA_MOE_FUSE": "1",
-               "GGML_CUDA_MMQ_TMA": "1", "GGML_CUDA_INKLING2_L2_PERSIST": "1",
-               "GGML_CUDA_L2_EXPERT_WARM": "1", "LLAMA_INKLING2_ROUTER_BAKE": "1", "GGML_CUDA_MOE_ROUTE_GATE": "1",
-               "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "1",
+TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912", "LLAMA_SLOT_PREFIX_COPY": "1",
+               "GGML_CUDA_MMVQ_KQUANT_MMID_MAX": "23",
+               "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
                "LLAMA_GRAPH_SLOTS": "32", "GGML_META_CAPTURE_GRAPHS": "46",
                "LLAMA_GRAPH_PROMPT_KEPT": "1", "LLAMA_PROMPT_SHAPES": "1",
                "LLAMA_RS_FIXED_ROWS": "1", "LLAMA_GRAPH_ANY_SEQS": "1",
@@ -36,17 +29,27 @@ TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912", "LLAMA_SLOT_PREFIX_COPY": 
                "LLAMA_RS_STAGE_ROWS": "2", "LLAMA_CHECKPOINT_RAM_MIB": "16384"}
 
 
-def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="256"):
+def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="256",
+           ubatch="256", draft=None, draft_sampling="greedy"):
     argv = [SERVER, "-m", str(PACKS / (pack + ".gguf")), "--mmproj", projector,
             "-ngl", "99", "-sm", "tensor", "-ts", "1,1,1,1", "--jinja", "-fa", "on", "--poll", "0",
             "--cache-type-k", kv, "--cache-type-v", kv,
-            "-b", "2048", "-ub", "2048", "--prompt-step", prompt_step, "--prompt-chunk", "128", "--attn-mask-bits"]
+            "-b", "2048", "-ub", ubatch, "--prompt-step", prompt_step, "--prompt-chunk", "128", "--attn-mask-bits"]
     if swa_kv:
         argv += ["--cache-type-k-swa", swa_kv, "--cache-type-v-swa", swa_kv]
     argv += ["--temp", "1.0", "--top-p", "1.0", "--top-k", "0", "--min-p", "0.0",
              "--alias", pack, "--chat-template-file", str(serve.TEMPLATE),
              "-c", context, "-np", "23", "--kv-unified", "--cache-ram", cache_ram, "--no-cache-idle-slots",
              "--metrics", "--host", "127.0.0.1", "--port", "8103", "--log-timestamps"]
+    if draft is not None:
+        argv += ["--checkpoint-every", "32768",
+                 "--spec-type", "draft-dspark", "--spec-draft-model", draft,
+                 "--spec-draft-n-max", "3", "--spec-draft-n-min", "1",
+                 "--spec-draft-p-min", "0", "--spec-draft-sampling", draft_sampling,
+                 "--spec-draft-device", "CUDA0,CUDA1,CUDA2,CUDA3", "--spec-draft-ngl", "99",
+                 "--spec-draft-ubatch", "256",
+                 "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0",
+                 "--spec-draft-split-mode", "tensor"]
     return argv
 
 
@@ -59,27 +62,26 @@ class ProfilePlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             packs = Path(root)
             draft = packs / serve.DRAFT
-            plain, _ = plan("--packs", root)
-            self.assertNotIn("--spec-type", plain)
             draft.touch()
-            self.assertEqual(plain, plan("--packs", root)[0])
-            auto, auto_env = plan("--packs", root, "--draft")
+            plain, _ = plan("--packs", root, "--no-draft")
+            self.assertNotIn("--spec-type", plain)
+            auto, auto_env = plan("--packs", root)
+            self.assertEqual((auto, auto_env), plan("--packs", root, "--draft"))
             for flag, value in {
                 "--spec-type": "draft-dspark", "--spec-draft-model": str(draft),
-                "--spec-draft-n-max": "3", "--spec-draft-sampling": "probabilistic",
+                "--spec-draft-n-max": "3", "--spec-draft-sampling": "greedy",
                 "--spec-draft-device": "CUDA0,CUDA1,CUDA2,CUDA3", "--spec-draft-type-k": "q8_0",
                 "--spec-draft-split-mode": "tensor",
                 "--cache-type-k": "f8_e4m3", "--cache-type-k-swa": "q8_0", "-c": "3014656", "-ub": "256",
             }.items():
                 self.assertEqual(auto[auto.index(flag) + 1], value)
-            self.assertEqual(auto_env["LLAMA_INKLING2_KV_MIXED"], "1")
-            self.assertEqual(auto_env["LLAMA_DSPARK_TRIM_BLOCK"], "1")
-            self.assertNotIn("LLAMA_DSPARK_TRIM_BLOCK", plan("--packs", root, "--draft", "--no-dspark-trim-block")[1])
-            greedy, _ = plan("--packs", root, "--draft", "--draft-sampling", "greedy")
-            self.assertEqual(greedy[greedy.index("--spec-draft-sampling") + 1], "greedy")
+            self.assertNotIn("LLAMA_INKLING2_KV_MIXED", auto_env)
+            self.assertNotIn("LLAMA_DSPARK_TRIM_BLOCK", auto_env)
+            self.assertEqual(plan("--packs", root, "--draft", "--no-dspark-trim-block")[1]["LLAMA_DSPARK_TRIM_BLOCK"], "0")
+            prob, _ = plan("--packs", root, "--draft", "--draft-sampling", "probabilistic")
+            self.assertEqual(prob[prob.index("--spec-draft-sampling") + 1], "probabilistic")
             override, _ = plan("--packs", root, "--draft", "--ubatch-size", "512")
             self.assertEqual(override[override.index("-ub") + 1], "512")
-            self.assertEqual(plain, plan("--packs", root, "--no-draft")[0])
             control, _ = plan("--packs", root, "--draft-layout", "--no-draft")
             self.assertEqual(control, auto[:auto.index("--spec-type")])
             custom = ["--packs", root, "--model", str(packs / "custom.gguf")]
@@ -127,37 +129,36 @@ class ProfilePlanTest(unittest.TestCase):
     def test_tensor_4_defaults_to_the_qualified_q3_pack_and_pool(self):
         argv, env = plan()
         self.assertEqual(argv, pinned("Inkling-2-Small-abliterated-e4853745-Q3_K_M-imatrix", "f8_e4m3", "3014656",
-                                      cache_ram="262144", projector=str(PACKS / "mmproj-F16.gguf")) + ["--checkpoint-every", "32768"])
+                                      cache_ram="262144", projector=str(PACKS / "mmproj-F16.gguf"),
+                                      draft=str(PACKS / serve.DRAFT)))
         self.assertEqual(env, TENSOR4_ENV)
         self.assertEqual((argv, env), plan("--profile", "tensor-4"))
 
-    def test_tensor_4_defaults_to_the_two_measured_decode_changes(self):
-        # the fastest measured serving configuration is the one profile (reports/inkling2-tensor4-implementation.md)
+    def test_tensor_4_defaults_rely_on_engine_defaults_and_opt_out_explicitly(self):
         argv, env = plan("--profile", "tensor-4")
-        self.assertIn("GGML_CUDA_FATTN_REL_QUERY_FIRST", env)
-        self.assertIn("LLAMA_INKLING2_COMPACT_GREEDY", env)
+        self.assertNotIn("GGML_CUDA_FATTN_REL_QUERY_FIRST", env)
+        self.assertNotIn("LLAMA_INKLING2_COMPACT_GREEDY", env)
         self.assertEqual((argv, env), plan())
 
-    def test_tensor_4_can_select_plain_engine_or_q8_wire_without_bf16_ownership(self):
+    def test_tensor_4_can_select_plain_engine_or_bf16_wire(self):
         profile = ("--profile", "tensor-4")
         _, engine = plan(*profile, "--reduction-route", "engine")
         self.assertEqual({key for key in engine if key.startswith("GGML_CUDA")},
-                         {"GGML_CUDA_MMVQ_KQUANT_MMID_MAX", "GGML_CUDA_MMVQ_EXPERT_SORT_23",
-                          "GGML_CUDA_FATTN_REL_QUERY_FIRST", "GGML_CUDA_FATTN_REL_RUNS_SHARED",
-                          "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE",
-                          "GGML_CUDA_FATTN_REL_PACKED_PREFILL", "GGML_CUDA_F32_FEW", "GGML_CUDA_MOE_FUSE",
-                          "GGML_CUDA_MMQ_TMA", "GGML_CUDA_INKLING2_L2_PERSIST",
-                          "GGML_CUDA_L2_EXPERT_WARM", "GGML_CUDA_MOE_ROUTE_GATE",
+                         {"GGML_CUDA_MMVQ_KQUANT_MMID_MAX", "GGML_CUDA_AR_WIRE_Q8", "GGML_CUDA_AR_GATHER_Q8",
                           "GGML_CUDA_GRAPH_NODES", "GGML_CUDA_GRAPH_IDLE_MS"})
-        _, q8 = plan(*profile, "--reduction-wire", "q8")
+        _, q8 = plan(*profile)
         self.assertEqual(q8["GGML_CUDA_AR_WIRE_Q8"], "1")
         self.assertEqual(q8["GGML_CUDA_AR_GATHER_Q8"], "1")
         self.assertNotIn("GGML_CUDA_AR_HOST_OWNER_ROWS", q8)
+        _, bf16 = plan(*profile, "--reduction-wire", "bf16")
+        self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", bf16)
+        self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", bf16)
         with self.assertRaises(ValueError):
             plan(*profile, "--reduction-route", "engine", "--host-owner-rows")
 
     def test_explicit_tensor_4_overrides(self):
-        argv, env = plan("--profile", "tensor-4", "--no-host-owner-rows", "--no-prefix-copy", "--no-mean-mask-decode", "--no-bucket-prefill-kv", "--no-stable-prefill", "--no-sort-expert-rows",
+        argv, env = plan("--profile", "tensor-4", "--no-draft", "--reduction-wire", "bf16",
+                         "--no-host-owner-rows", "--no-prefix-copy", "--no-mean-mask-decode", "--no-bucket-prefill-kv", "--no-stable-prefill", "--no-sort-expert-rows",
                          "--no-query-first-decode", "--no-compact-greedy",
                          "--no-kv-runs", "--no-packed-prefill", "--no-f32-few", "--no-moe-fuse", "--no-mmq-tma",
                          "--no-l2-persist", "--no-l2-expert-warm", "--no-router-bake", "--no-moe-route-gate", "--no-ar-copy-capture",
@@ -170,7 +171,15 @@ class ProfilePlanTest(unittest.TestCase):
             self.assertEqual(argv[argv.index(flag)+1], expected)
         self.assertEqual(env, {**HOST_ROUTE, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3",
                                "LLAMA_KV_SEQ_CELLS": "131072", "LLAMA_TOK_EMBD_GPU": "1",
-                               "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin")})
+                               "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin"),
+                               "LLAMA_INKLING2_BUCKET_PREFILL_KV": "0", "GGML_CUDA_MMVQ_EXPERT_SORT_23": "0",
+                               "LLAMA_INKLING2_MEAN_MASK_DECODE": "0", "GGML_CUDA_FATTN_REL_QUERY_FIRST": "0",
+                               "LLAMA_INKLING2_COMPACT_GREEDY": "0", "LLAMA_INKLING2_KV_RUNS": "0",
+                               "GGML_CUDA_FATTN_REL_RUNS_SHARED": "0", "GGML_CUDA_FATTN_REL_PACKED_PREFILL": "0",
+                               "GGML_CUDA_F32_FEW": "0", "GGML_CUDA_MOE_FUSE": "0", "GGML_CUDA_MMQ_TMA": "0",
+                               "GGML_CUDA_INKLING2_L2_PERSIST": "0", "GGML_CUDA_L2_EXPERT_WARM": "0",
+                               "LLAMA_INKLING2_ROUTER_BAKE": "0", "GGML_CUDA_MOE_ROUTE_GATE": "0",
+                               "LLAMA_INKLING2_EXPERT_LAYOUT": "auto", "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0"})
 
     def test_every_pool_holds_a_full_session_and_fits_the_combined_session_limits(self):
         for name in serve.PROFILES:
@@ -187,7 +196,7 @@ class ProfilePlanTest(unittest.TestCase):
                 text = " ".join(argv).lower()
                 for glm in ("-ctki", "glm", "unsloth", "ud-"):
                     self.assertNotIn(glm, text)
-                for key in ("LLAMA_INDEXER_Q8_QUERY", "LLAMA_MTP_DEVICE_H", "LLAMA_SPEC_COUPLED", "GGML_CUDA_AR_WIRE_Q8"):
+                for key in ("LLAMA_INDEXER_Q8_QUERY", "LLAMA_MTP_DEVICE_H", "LLAMA_SPEC_COUPLED"):
                     self.assertNotIn(key, env)
 
 
@@ -198,24 +207,25 @@ class OptionTest(unittest.TestCase):
 
     def test_prefill_kv_buckets_can_be_disabled(self):
         key = "LLAMA_INKLING2_BUCKET_PREFILL_KV"
-        self.assertNotIn(key, plan("--no-bucket-prefill-kv")[1])
-        self.assertEqual(plan("--bucket-prefill-kv")[1][key], "1")
+        self.assertEqual(plan("--no-bucket-prefill-kv")[1][key], "0")
+        self.assertNotIn(key, plan("--bucket-prefill-kv")[1])
         self.assertEqual(plan("--stable-prefill")[1]["GGML_CUDA_FATTN_REL_PREFILL_F32"], "1")
         self.assertNotIn("GGML_CUDA_FATTN_REL_PREFILL_F32", plan("--no-stable-prefill")[1])
-        self.assertEqual(plan("--sort-expert-rows")[1]["GGML_CUDA_MMVQ_EXPERT_SORT_23"], "1")
-        self.assertNotIn("GGML_CUDA_MMVQ_EXPERT_SORT_23", plan("--no-sort-expert-rows")[1])
+        self.assertNotIn("GGML_CUDA_MMVQ_EXPERT_SORT_23", plan("--sort-expert-rows")[1])
+        self.assertEqual(plan("--no-sort-expert-rows")[1]["GGML_CUDA_MMVQ_EXPERT_SORT_23"], "0")
 
     def test_decode_changes_switch_on_and_off_one_by_one(self):
         query_first, compact = "GGML_CUDA_FATTN_REL_QUERY_FIRST", "LLAMA_INKLING2_COMPACT_GREEDY"
-        self.assertNotIn(query_first, plan("--no-query-first-decode")[1])
-        self.assertNotIn(compact, plan("--no-compact-greedy")[1])
-        self.assertNotIn(query_first, plan("--no-query-first-decode", "--no-compact-greedy")[1])
-        self.assertNotIn(compact, plan("--no-query-first-decode", "--no-compact-greedy")[1])
+        self.assertEqual(plan("--no-query-first-decode")[1][query_first], "0")
+        self.assertEqual(plan("--no-compact-greedy")[1][compact], "0")
+        both = plan("--no-query-first-decode", "--no-compact-greedy")[1]
+        self.assertEqual(both[query_first], "0")
+        self.assertEqual(both[compact], "0")
 
     def test_mean_mask_decode_can_be_disabled(self):
         key = "LLAMA_INKLING2_MEAN_MASK_DECODE"
-        self.assertNotIn(key, plan("--no-mean-mask-decode")[1])
-        self.assertEqual(plan("--mean-mask-decode")[1][key], "1")
+        self.assertEqual(plan("--no-mean-mask-decode")[1][key], "0")
+        self.assertNotIn(key, plan("--mean-mask-decode")[1])
 
     def test_packs_folder_model_and_projector_overrides(self):
         argv, _ = plan("--packs", "/data/packs")
@@ -304,29 +314,25 @@ class OptionTest(unittest.TestCase):
             plan("--prompt-shapes", "0", "--prompt-shape-rows", "256")
         with self.assertRaises(ValueError):
             plan("--no-prompt-shapes", "--prompt-shape-rows", "256")
-        self.assertEqual(plan("--kv-cache", "q8_0")[1]["GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE"], "1")
-        self.assertEqual(plan("--kv-cache", "q4_0")[1]["GGML_CUDA_FATTN_REL_DECODE_Q4"], "1")
+        self.assertNotIn("GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE", plan("--kv-cache", "q8_0")[1])
+        self.assertNotIn("GGML_CUDA_FATTN_REL_DECODE_Q4", plan("--kv-cache", "q4_0")[1])
 
     def test_one_byte_and_mixed_kv(self):
         argv, env = plan("--kv-cache", "f8_e4m3", "--no-kv-mixed", "--swa-kv-cache", "f16")
         self.assertEqual(argv[argv.index("--cache-type-k") + 1], "f8_e4m3")
         self.assertEqual(argv[argv.index("--cache-type-v") + 1], "f8_e4m3")
-        self.assertEqual(env["GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE"], "1")
-        self.assertNotIn("LLAMA_INKLING2_KV_MIXED", env)
-        self.assertEqual(plan()[1]["LLAMA_INKLING2_KV_MIXED"], "1")
+        self.assertEqual(env["LLAMA_INKLING2_KV_MIXED"], "0")
+        self.assertNotIn("LLAMA_INKLING2_KV_MIXED", plan()[1])
         f16_argv, f16_env = plan("--kv-cache", "f16", "--swa-kv-cache", "f16")
         self.assertNotIn("LLAMA_INKLING2_KV_MIXED", f16_env)
-        self.assertNotIn("GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE", f16_env)
         self.assertEqual(f16_argv[f16_argv.index("-c") + 1], "2752512")
         self.assertEqual(plan("--kv-cache", "f16", "--no-keep-prompt-graphs")[0][f16_argv.index("-c") + 1], "3014656")
         for cold in ("q8_0", "f8_e4m3"):
             env = plan("--kv-cache", cold, "--kv-mixed", "--swa-kv-cache", "f16")[1]
-            self.assertEqual(env["LLAMA_INKLING2_KV_MIXED"], "1")
-            self.assertEqual(env["GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE"], "1")
+            self.assertNotIn("LLAMA_INKLING2_KV_MIXED", env)
             self.assertNotIn("LLAMA_INKLING2_KV_MIXED_HOT", env)
         env = plan("--kv-cache", "q4_0", "--kv-mixed", "--kv-mixed-hot", "2048")[1]
         self.assertEqual(env["LLAMA_INKLING2_KV_MIXED_HOT"], "2048")
-        self.assertEqual(env["GGML_CUDA_FATTN_REL_DECODE_Q4"], "1")
         for bad in (["--kv-cache", "f16", "--kv-mixed"], ["--kv-cache", "q8_0", "--no-kv-mixed", "--kv-mixed-hot", "2048"],
                     ["--kv-cache", "q8_0", "--kv-mixed", "--kv-mixed-hot", "32"]):
             with self.assertRaises(ValueError):
@@ -368,9 +374,9 @@ class OptionTest(unittest.TestCase):
                 plan("--expert-row-limit", count)
 
     def test_expert_layout_and_ledger_options(self):
-        self.assertEqual(plan()[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "rotated")
+        self.assertNotIn("LLAMA_INKLING2_EXPERT_LAYOUT", plan()[1])
         self.assertEqual(plan("--expert-layout", "contiguous")[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "contiguous")
-        self.assertNotIn("LLAMA_INKLING2_EXPERT_LAYOUT", plan("--expert-layout", "auto")[1])
+        self.assertEqual(plan("--expert-layout", "auto")[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "auto")
         self.assertNotIn("GGML_LEDGER", plan()[1])
         self.assertEqual(plan("--ledger")[1]["GGML_LEDGER"], "1")
         self.assertNotIn("GGML_LEDGER_FILE", plan("--ledger")[1])
@@ -397,8 +403,9 @@ class OptionTest(unittest.TestCase):
             self.assertNotIn(key, plan("--cache-ram", "0")[1])
 
     def test_reduction_wire_and_route(self):
-        env = plan("--reduction-wire", "q8")[1]
+        env = plan()[1]
         self.assertEqual(env["GGML_CUDA_AR_WIRE_Q8"], "1")
+        self.assertEqual(env["GGML_CUDA_AR_GATHER_Q8"], "1")
         self.assertEqual(plan("--reduction-route", "host")[1], TENSOR4_ENV)
         self.assertEqual(plan("--reduction-route", "host-sliced")[1], {**TENSOR4_ENV, "GGML_CUDA_AR_GATHER_HOST_SLICES": "1"})
         env = plan("--reduction-route", "engine")[1]
@@ -406,9 +413,11 @@ class OptionTest(unittest.TestCase):
             self.assertNotIn(key, env)
         nccl_env = plan("--reduction-route", "engine", "--nccl-sliced-gather")[1]
         self.assertEqual(nccl_env, {**env, "GGML_CUDA_NCCL_GATHER_SLICES": "1", "LLAMA_INKLING2_GATHER_TRANSPOSE": "1"})
-        self.assertEqual(plan("--host-owner-rows")[1], {**TENSOR4_ENV, "GGML_CUDA_AR_HOST_OWNER_ROWS": "1"})
+        bf16_env = plan("--reduction-wire", "bf16")[1]
+        self.assertEqual(plan("--reduction-wire", "bf16", "--host-owner-rows")[1],
+                         {**bf16_env, "GGML_CUDA_AR_HOST_OWNER_ROWS": "1"})
         for incompatible in (("--nccl-sliced-gather",), ("--host-owner-rows", "--reduction-route", "engine"),
-                             ("--host-owner-rows", "--reduction-wire", "q8")):
+                             ("--host-owner-rows", "--reduction-wire", "q8"), ("--host-owner-rows",)):
             with self.assertRaises(ValueError):
                 plan(*incompatible)
 
@@ -445,12 +454,12 @@ class DryRunTest(unittest.TestCase):
             self.assertEqual((launch["argv"], launch["settings"]), (argv, env))
 
     def test_dry_run_reports_and_exec_removes_inherited_engine_overrides(self):
-        inherited = {"PATH": os.environ.get("PATH", ""), "GGML_CUDA_AR_WIRE_Q8": "1", "LLAMA_SPEC_COUPLED": "1",
+        inherited = {"PATH": os.environ.get("PATH", ""), "GGML_CUDA_AR_HOST_OWNER_ROWS": "1", "LLAMA_SPEC_COUPLED": "1",
                      "LLAMA_API_KEY": "k"}
         out = self.dry_run(env=inherited)
-        self.assertEqual(out["removed"], ["GGML_CUDA_AR_WIRE_Q8", "LLAMA_SPEC_COUPLED"])
+        self.assertEqual(out["removed"], ["GGML_CUDA_AR_HOST_OWNER_ROWS", "LLAMA_SPEC_COUPLED"])
         env = serve.execution_environment(plan()[1], inherited)
-        self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", env)
+        self.assertNotIn("GGML_CUDA_AR_HOST_OWNER_ROWS", env)
         self.assertNotIn("LLAMA_SPEC_COUPLED", env)
         self.assertEqual(env["LLAMA_API_KEY"], "k")
 

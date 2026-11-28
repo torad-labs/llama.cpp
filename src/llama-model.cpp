@@ -2354,7 +2354,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const char * layout = ggml_env_str("LLAMA_INKLING2_EXPERT_LAYOUT");
         if (layout && strcmp(layout, "contiguous") == 0) {
             experts_by_expert = 1;
-        } else if (layout && strcmp(layout, "rotated") == 0) {
+        } else if (!layout || strcmp(layout, "rotated") == 0) {
             const auto ctx = ml.ctx_map.find({ggml_backend_dev_buffer_type(devices.front().dev), false});
             if (ctx != ml.ctx_map.end()) {
                 for (auto & l : layers) {

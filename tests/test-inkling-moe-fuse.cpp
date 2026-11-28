@@ -643,14 +643,8 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    const bool fused_arm = [] {
-        const char * env = getenv("GGML_CUDA_MOE_FUSE");
-        return env && *env && strcmp(env, "0") != 0;
-    }();
-    const bool tma_arm = [] {
-        const char * env = getenv("GGML_CUDA_MMQ_TMA");
-        return env && *env && strcmp(env, "0") != 0;
-    }();
+    const bool fused_arm = ggml_env_switch("GGML_CUDA_MOE_FUSE");
+    const bool tma_arm   = ggml_env_switch("GGML_CUDA_MMQ_TMA");
 
     const int n_threads = std::min<int>(16, std::max<int>(1, (int) std::thread::hardware_concurrency()));
     model_weights W;

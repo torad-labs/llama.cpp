@@ -417,8 +417,8 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
     llama_model_ptr one = get_model(gguf.get(), nullptr, seed, 0.0f, {devs.front()}, LLAMA_SPLIT_MODE_LAYER);
     llama_model_ptr split = get_model(gguf.get(), nullptr, seed, 0.0f, devs, LLAMA_SPLIT_MODE_TENSOR);
     if (banks) {
-        const char * layout = getenv("LLAMA_INKLING2_EXPERT_LAYOUT");
-        const bool rotated = layout && strcmp(layout, "rotated") == 0;
+        const char * layout = ggml_env_str("LLAMA_INKLING2_EXPERT_LAYOUT");
+        const bool rotated = !layout || strcmp(layout, "rotated") == 0;
         for (const auto & l : split->layers) {
             if (bool(l.ffn_down_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS) != rotated ||
                 bool(l.ffn_gate_up_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS) != rotated) {

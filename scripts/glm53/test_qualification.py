@@ -488,7 +488,7 @@ class ServingRecipeTest(unittest.TestCase):
         argv0, env0 = self.serve.make_plan(self.serve.arguments(base))
         step_ms = argv0.index("--prompt-step-ms")
         for options, drop, change, argv_expected in (
-                (["--no-ar-copy-capture"], {"GGML_CUDA_AR_COPY_ENGINE_CAPTURE"}, {}, argv0),
+                (["--no-ar-copy-capture"], set(), {"GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0"}, argv0),
                 (["--slot-context", "131072"], set(), {"LLAMA_KV_SEQ_CELLS": "131072"}, argv0),
                 (["--kept-graphs", "16"], set(), {"LLAMA_GRAPH_SLOTS": "16", "GGML_META_CAPTURE_GRAPHS": "22"}, argv0),
                 (["--session-step", "0"], {"LLAMA_KV_PAD_SHARED"}, {}, argv0),
@@ -501,7 +501,7 @@ class ServingRecipeTest(unittest.TestCase):
                 (["--no-prefix-copy"], {"LLAMA_SLOT_PREFIX_COPY"}, {}, argv0),
                 (["--sample-threads", "0"], set(), {"LLAMA_SAMPLE_THREADS": "1"}, argv0),
                 (["--sample-threads", "8"], set(), {"LLAMA_SAMPLE_THREADS": "8"}, argv0),
-                (["--no-f32-few"], {"GGML_CUDA_F32_FEW"}, {}, argv0),
+                (["--no-f32-few"], set(), {"GGML_CUDA_F32_FEW": "0"}, argv0),
                 (["--no-gdn-state-persist"], {"GGML_CUDA_GDN_STATE_PERSIST"}, {}, argv0)):
             with self.subTest(options=options):
                 argv, env = self.serve.make_plan(self.serve.arguments(base + options))
