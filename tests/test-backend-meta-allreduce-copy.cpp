@@ -834,6 +834,46 @@ static int test_direct(const std::vector<ggml_backend_dev_t> & devices, bool req
                         ok = check_pad_gather(9 * 1024 * 1024, 1, 0, 0, true, true) && ok;
                         // Multi-chunk 2D periodic (> 32 MB across rows on rank 0)
                         ok = check_pad_gather(200000, 44, 0, 0, true, true) && ok;
+                        // Circular PAD (op_params[8] = 1) wraps non-zero values into padded regions and must fall back
+                        // to generic bitwise-OR gather rather than owner-sliced copy-engine gather.
+                        {
+                            const int64_t ne_circ = 131072; // 512 KB (> 256 KB CE threshold)
+                            std::vector<ggml_context *> cctx(n);
+                            std::vector<ggml_tensor *> cts(n);
+                            std::vector<ggml_backend_buffer_t> cbufs(n);
+                            const int64_t slice = ne_circ / n;
+                            for (int r = 0; r < n; ++r) {
+                                cctx[r] = ggml_init({ggml_tensor_overhead(), nullptr, true});
+                                cts[r] = ggml_new_tensor_1d(cctx[r], GGML_TYPE_F32, ne_circ);
+                                cts[r]->op = GGML_OP_PAD;
+                                cts[r]->flags = GGML_TENSOR_FLAG_COMPUTE;
+                                memset(cts[r]->op_params, 0, sizeof(cts[r]->op_params));
+                                cts[r]->op_params[0] = (int32_t) (r * slice);
+                                cts[r]->op_params[1] = (int32_t) (ne_circ - (r + 1) * slice);
+                                cts[r]->op_params[8] = 1; // circular
+                                cbufs[r] = ggml_backend_alloc_ctx_tensors(cctx[r], backends[r]);
+                                GGML_ASSERT(cbufs[r]);
+                            }
+                            std::vector<float> ones(ne_circ, 1.0f), zeros(ne_circ, 0.0f), got(ne_circ);
+                            // Rank 0 holds 1.0f across the entire buffer (wrapped circularly); peers hold 0.
+                            for (int r = 0; r < n; ++r) {
+                                ggml_backend_tensor_set(cts[r], r == 0 ? ones.data() : zeros.data(), 0, ne_circ * sizeof(float));
+                            }
+                            bool circ_ok = gather(ce_comm, cts.data());
+                            for (auto b : backends) { ggml_backend_synchronize(b); }
+                            for (int r = 0; r < n && circ_ok; ++r) {
+                                ggml_backend_tensor_get(cts[r], got.data(), 0, ne_circ * sizeof(float));
+                                if (got != ones) {
+                                    fprintf(stderr, "FAIL: circular PAD gather rank=%d corrupted wrapped region\n", r);
+                                    circ_ok = false;
+                                }
+                            }
+                            for (int r = 0; r < n; ++r) {
+                                ggml_backend_buffer_free(cbufs[r]);
+                                ggml_free(cctx[r]);
+                            }
+                            ok = circ_ok && ok;
+                        }
                         free(ce_comm);
                     }
                     const bool ce_ran = n_copy_gathers > copy_before;

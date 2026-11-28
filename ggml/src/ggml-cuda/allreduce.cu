@@ -3804,6 +3804,7 @@ static void ggml_cuda_ar_allgather_copy_round_captured(
             CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, recv));
             CUDA_CHECK(cudaStreamWaitEvent(stream, p->ev_pool[i][slot].h2d));
         }
+        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
     }
 }
 
@@ -3885,8 +3886,9 @@ static ggml_cuda_ar_owner_layout ggml_cuda_ar_owner_layout_of(ggml_tensor ** ten
         bool exact_meta = true;
         for (int rank = 0; axis_ok && rank < n_ranks; ++rank) {
             const ggml_tensor * tensor = tensors[rank];
-            if (tensor->op != GGML_OP_PAD || !ggml_is_contiguous(tensor) ||
-                    !ggml_are_same_shape(tensor, tensors[0]) || !ggml_are_same_stride(tensor, tensors[0])) {
+            if (tensor->op != GGML_OP_PAD || ggml_get_op_params_i32(tensor, 8) != 0 ||
+                    !ggml_is_contiguous(tensor) || !ggml_are_same_shape(tensor, tensors[0]) ||
+                    !ggml_are_same_stride(tensor, tensors[0])) {
                 axis_ok = false;
                 break;
             }
