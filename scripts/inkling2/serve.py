@@ -499,6 +499,8 @@ def make_plan(args):
         env["LLAMA_INKLING2_GATHER_TRANSPOSE"] = "1"
     if args.reduction_route == "host-sliced":
         env["GGML_CUDA_AR_GATHER_HOST_SLICES"] = "1"
+    elif args.reduction_route == "host":
+        env["GGML_CUDA_AR_GATHER_HOST_SLICES"] = "0"
     if args.reduction_wire == "q8":
         env["GGML_CUDA_AR_WIRE_Q8"] = "1"
         env["GGML_CUDA_AR_GATHER_Q8"] = "1"

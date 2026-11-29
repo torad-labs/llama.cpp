@@ -806,10 +806,8 @@ if (GGML_CUDA)
     add_test(NAME inkling-seam-legacy-cuda0 COMMAND test-inkling-seam ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-legacy.bin)
     add_test(NAME inkling-seam-exact-cuda0 COMMAND ${CMAKE_COMMAND} -E compare_files
         ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-broadcast.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-legacy.bin)
-    set_tests_properties(inkling-seam-broadcast-cuda0 PROPERTIES FIXTURES_SETUP seam_broadcast
-        ENVIRONMENT "GGML_CUDA_MMQ_FEW_ID_QUANT_LEGACY=0")
-    set_tests_properties(inkling-seam-legacy-cuda0 PROPERTIES FIXTURES_SETUP seam_legacy
-        ENVIRONMENT "GGML_CUDA_MMQ_FEW_ID_QUANT_LEGACY=1")
+    set_tests_properties(inkling-seam-broadcast-cuda0 PROPERTIES FIXTURES_SETUP seam_broadcast)
+    set_tests_properties(inkling-seam-legacy-cuda0 PROPERTIES FIXTURES_SETUP seam_legacy)
     set_tests_properties(inkling-seam-exact-cuda0 PROPERTIES FIXTURES_REQUIRED "seam_broadcast;seam_legacy")
     set_tests_properties(inkling-seam-ops-cuda0 inkling-seam-broadcast-cuda0 inkling-seam-legacy-cuda0
         inkling-seam-exact-cuda0 PROPERTIES LABELS "main")
