@@ -227,6 +227,10 @@ std::map<std::string, case_def> cases(size_t seed, const std::vector<ggml_backen
                 llama_state_seq_get_data(ctx, seq.data(), seq.size(), 0) != seq.size()) {
             throw std::runtime_error("inkling2: the state was not saved");
         }
+        const char * stage_env = getenv("LLAMA_RS_STAGE_ROWS");
+        if (stage_env && atoi(stage_env) > 0 && llama_state_staged_rows(ctx) == 0) {
+            throw std::runtime_error("inkling2: staged rows disabled despite LLAMA_RS_STAGE_ROWS > 0");
+        }
         if (llama_state_staged_rows(ctx) > 0) {
             const size_t psize = llama_state_seq_get_size_ext(ctx, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             std::vector<uint8_t> pref(psize), pstaged(psize);

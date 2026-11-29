@@ -80,6 +80,7 @@ public:
     uint32_t n_stage = 0;
     std::vector<std::vector<ggml_tensor *>> r_stage; // [row][layer], nullptr where r_l is
     std::vector<std::vector<ggml_tensor *>> s_stage;
+    std::vector<std::vector<ggml_tensor *>> p_stage; // [row][layer], nullptr where p_l is
 
     // the row of the state tensors that holds the sequence's state, when it has one cell of its own; -1 otherwise
     int64_t stage_src(llama_seq_id seq_id) const;

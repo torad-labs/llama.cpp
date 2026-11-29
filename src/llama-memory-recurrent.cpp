@@ -66,6 +66,7 @@ llama_memory_recurrent::llama_memory_recurrent(
     }
     r_stage.assign(n_stage, std::vector<ggml_tensor *>(n_layer, nullptr));
     s_stage.assign(n_stage, std::vector<ggml_tensor *>(n_layer, nullptr));
+    p_stage.assign(n_stage, std::vector<ggml_tensor *>(n_layer, nullptr));
 
     // Independent layer arenas keep every state's current rows and rollback
     // planes reachable by an access-policy window. They retain the canonical
@@ -89,7 +90,7 @@ llama_memory_recurrent::llama_memory_recurrent(
         if (it == ctx_map.end()) {
             ggml_init_params params = {
                 // r and s per layer, plus the separate PLE conv row where the model has one, plus the spare rows
-                /*.mem_size   =*/ size_t(((hparams.ple_conv_state() > 0 ? 3u : 2u) + 2u*n_stage)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((hparams.ple_conv_state() > 0 ? 3u*(1u + n_stage) : 2u*(1u + n_stage))*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -167,16 +168,19 @@ llama_memory_recurrent::llama_memory_recurrent(
             ggml_tensor * p = ggml_new_tensor_2d(ctx, type_r, hparams.ple_conv_state(), n_rows);
             ggml_format_name(p, "cache_ple_r_l%d", i);
             p_l[i] = p;
+            for (uint32_t k = 0; k < n_stage; ++k) {
+                p_stage[k][i] = ggml_new_tensor_2d(ctx, type_r, hparams.ple_conv_state(), 1);
+                ggml_format_name(p_stage[k][i], "cache_ple_r_l%d", i);
+            }
         }
     }
 
-    // a memory none of whose layers is recurrent (an MTP head's) has no row to copy; a PLE row has no spare row, and
-    // state_write_staged writes none
-    if (std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * tensor) { return tensor == nullptr; }) ||
-        std::any_of(p_l.begin(), p_l.end(), [](const ggml_tensor * tensor) { return tensor != nullptr; })) {
+    // a memory none of whose layers is recurrent (an MTP head's) has no row to copy
+    if (std::all_of(r_l.begin(), r_l.end(), [](const ggml_tensor * tensor) { return tensor == nullptr; })) {
         n_stage = 0;
         r_stage.clear();
         s_stage.clear();
+        p_stage.clear();
     }
 
     if (state_arena) {
@@ -219,7 +223,7 @@ llama_memory_recurrent::llama_memory_recurrent(
 
     if (n_stage > 0) {
         size_t row_bytes = 0;
-        for (const auto & layers : {r_stage[0], s_stage[0]}) {
+        for (const auto & layers : {r_stage[0], s_stage[0], p_stage[0]}) {
             for (const ggml_tensor * tensor : layers) {
                 row_bytes += tensor != nullptr ? ggml_nbytes(tensor) : 0;
             }
@@ -1334,6 +1338,12 @@ void llama_memory_recurrent::stage_tensors(uint32_t row, std::vector<ggml_tensor
             stages.push_back(s_stage[row][il]);
         }
     }
+    for (size_t il = 0; il < p_l.size(); ++il) {
+        if (p_l[il] != nullptr) {
+            states.push_back(p_l[il]);
+            stages.push_back(p_stage[row][il]);
+        }
+    }
 }
 
 void llama_memory_recurrent::state_write_staged(llama_io_write_i & io, llama_seq_id seq_id, uint32_t row) const {
@@ -1364,6 +1374,12 @@ void llama_memory_recurrent::state_write_staged(llama_io_write_i & io, llama_seq
         io.write(&r_type_i,   sizeof(r_type_i));
         io.write(&r_size_row, sizeof(r_size_row));
         io.write_tensor(r_stage[row][il], 0, r_size_row);
+
+        if (p_l[il] != nullptr) {
+            const uint64_t p_size_row = ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+            io.write(&p_size_row, sizeof(p_size_row));
+            io.write_tensor(p_stage[row][il], 0, p_size_row);
+        }
     }
 
     for (uint32_t il = 0; il < n_layer; ++il) {
