@@ -797,7 +797,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     const bool use_tau = rel->use_tau = rel->needs_tau(params);
     for (int i = 0; i < 2; ++i) {
         if (rel->classify_runs(params, i)) {
-            const int64_t n_entries = rel->runs_max[i] + 2 + (i == 1); // SWA can prepend one masked alignment run.
+            const int64_t n_entries = rel->runs_max[i] + 2;
             const int64_t cap_rows_p1 = cparams.rel_query_group ? 257 : 65;
             ggml_tensor * base_runs = n_stream == 1 && cparams.n_seq_devices == 1 && !rel->cache[i]->is_full() ?
                     rel->cache[i]->get_kv()->get_resident_kv_runs(n_entries, n_tokens + 1, cap_rows_p1) : nullptr;

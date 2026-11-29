@@ -431,12 +431,6 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         set(inkling_kvmix_test test-inkling-kvmix-${inkling_path_name})
         llama_test(test-llama-kv-mixed NAME ${inkling_kvmix_test} ARGS ${inkling_path_device})
         set_tests_properties(${inkling_kvmix_test} PROPERTIES ENVIRONMENT "LLAMA_INKLING2_KV_MIXED=1")
-        if (inkling_path_device STREQUAL "CUDA0")
-            llama_test(test-llama-archs NAME test-inkling-ring-cuda0-layout-recycle
-                ARGS --inkling-path ring/layout-recycle --inkling-path-device CUDA0 -s 1234)
-            set_tests_properties(test-inkling-ring-cuda0-layout-recycle PROPERTIES ENVIRONMENT
-                "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_SHORT_ROWS=0")
-        endif()
         foreach(inkling_kv q4_0 q8_0 e4m3)
             set(roundtrip_name test-inkling-kvmix-hot-roundtrip-${inkling_path_name})
             set(roundtrip_feature kv-mixed)

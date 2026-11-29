@@ -159,11 +159,6 @@ void llama_kv_runs::write_active(const llama_kv_cells & cells, const llama_ubatc
     const uint32_t n_rows = ubatch.n_tokens;
     const std::vector<llama_kv_run> * lists[32] = {};
     uint32_t first[32] = {};
-    const bool pad_window = n_swa > 0 && swa_type == LLAMA_SWA_TYPE_STANDARD;
-    llama_pos min_query[32];
-    if (pad_window) {
-        std::fill_n(min_query, 32, INT32_MAX);
-    }
 
     // Shared list: stride-1 runs held whole by at least two distinct sequences (skipped on SWA).
     using key = std::tuple<uint32_t, llama_pos, uint32_t>;
@@ -172,9 +167,6 @@ void llama_kv_runs::write_active(const llama_kv_cells & cells, const llama_ubatc
         const llama_seq_id seq = ubatch.seq_id[r][0];
         const uint32_t idx = ubatch.seq_idx[seq];
         GGML_ASSERT(idx < 32);
-        if (pad_window) {
-            min_query[idx] = std::min(min_query[idx], ubatch.pos[r]);
-        }
         if (lists[idx]) {
             continue;
         }
@@ -220,45 +212,22 @@ void llama_kv_runs::write_active(const llama_kv_cells & cells, const llama_ubatc
     list_end[3] = 0;
     active_counts[n_rows] = n_list + 2;
 
-    // Each row: the shared runs first, then the private runs.
-    std::vector<llama_kv_run> ordered;
+    // each row: the runs of the shared list first, then the others, in cell order as the sequence holds them
     for (uint32_t r = 0; r < n_rows; ++r) {
         int32_t * row = data + 4*n_entries*r;
-        const llama_seq_id seq = ubatch.seq_id[r][0];
-        const uint32_t idx = ubatch.seq_idx[seq];
+        const uint32_t idx = ubatch.seq_idx[ubatch.seq_id[r][0]];
         const uint32_t src = first[idx];
         if (src != r) {
             active_counts[r] = active_counts[src];
             std::copy_n(data + 4*n_entries*src, 4*active_counts[r], row);
             continue;
         }
-        const auto * runs = lists[idx];
         int32_t n = 0, at = 0, n_shared = 0;
-        if (pad_window && !runs->empty()) {
-            const auto by_pos = [](const auto & a, const auto & b) { return a.pos < b.pos; };
-            if (!std::is_sorted(runs->begin(), runs->end(), by_pos)) {
-                ordered.assign(runs->begin(), runs->end());
-                std::stable_sort(ordered.begin(), ordered.end(), by_pos);
-                runs = &ordered;
-            }
-            const auto & first_run = runs->front();
-            const llama_pos retained = std::max<llama_pos>(0, cells.seq_pos_max(seq) - 7 - (llama_pos) n_swa + 1);
-            const llama_pos live = std::max<llama_pos>(0, min_query[idx] - (llama_pos) n_swa + 1);
-            if (first_run.pos > retained && first_run.pos <= live) {
-                // Supply the masked draft slack when its rows are gone, so live keys keep the original CUDA lanes.
-                row[4] = int32_t(first_run.cell);
-                row[5] = retained;
-                row[6] = 0;
-                row[7] = 0;
-                n = 1;
-                at = first_run.pos - retained;
-            }
-        }
         for (const bool in_list : {true, false}) {
             if (in_list && held.empty()) {
                 continue;
             }
-            for (const auto & b : *runs) {
+            for (const auto & b : *lists[idx]) {
                 if ((b.stride == 1 && held.count({b.cell, b.pos, b.len})) != in_list) {
                     continue;
                 }
