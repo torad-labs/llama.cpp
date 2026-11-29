@@ -564,6 +564,31 @@ int main(int argc, char ** argv) {
     printf("%s %d executables made (%d expected), %d graphs not captured\n", ok_captures ? "ok  " : "FAIL",
         counts.executables, executables, counts.not_captured);
     ok = ok && ok_captures;
+    // A transient graph marked no_capture runs steps directly and creates zero outer executables.
+    {
+        const int execs_before = counts.executables;
+        auto g_nc     = std::make_unique<ffn_graph>(w_meta.up, w_meta.down, 5);
+        auto g_nc_cpu = std::make_unique<ffn_graph>(w_cpu.up,  w_cpu.down,  5);
+        ggml_graph_set_no_capture(g_nc->gf, true);
+        ggml_backend_sched_t s_nc     = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        ggml_backend_sched_t s_nc_cpu = ggml_backend_sched_new(&cpu,     nullptr, 1, GGML_DEFAULT_GRAPH_SIZE, false, true);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(s_nc,     g_nc->gf));
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(s_nc_cpu, g_nc_cpu->gf));
+        bool nc_ok = true;
+        for (int i = 0; i < 3; i++) {
+            std::vector<float> x(ggml_nelements(g_nc->x));
+            std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+            for (float & v : x) { v = dist(rng); }
+            const double e = nmse(compute(s_nc_cpu, *g_nc_cpu, x), compute(s_nc, *g_nc, x));
+            nc_ok = nc_ok && std::isfinite(e) && e < 1e-4;
+        }
+        nc_ok = nc_ok && counts.executables == execs_before;
+        printf("%s no_capture transient graph: %d new executables (0 expected)\n",
+               nc_ok ? "ok  " : "FAIL", counts.executables - execs_before);
+        ok = ok && nc_ok;
+        ggml_backend_sched_free(s_nc_cpu);
+        ggml_backend_sched_free(s_nc);
+    }
     if (ggml_env_switch("TEST_GLM_HC") && ggml_env_switch("GGML_CUDA_AR_HC_POST") && !legacy) {
         const bool ok_hc = n_devices == 2 ? counts.hc_fused > 0 : counts.hc_fused == 0;
         printf("%s %d collective HC consumers captured\n", ok_hc ? "ok" : "FAIL", counts.hc_fused);

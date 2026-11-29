@@ -4651,7 +4651,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     static const bool capture_legacy = ggml_env_switch("GGML_META_CAPTURE_LEGACY");
     ggml_backend_meta_context::capture_state & cap = backend_ctx->capture;
     ggml_backend_meta_context::capture_state::graph * cg = nullptr;
-    if (!capture_legacy && n_backends > 1 && cgraph->uid != 0 && cap.available()) {
+    if (!capture_legacy && !cgraph->no_capture && n_backends > 1 && cgraph->uid != 0 && cap.available()) {
         cg = &backend_ctx->capture_graph(cgraph->uid, cgraph->n_nodes, cgraph->uid_parent);
         if (!cg->execs.empty()) {
             if (backend_ctx->trace_graphs) {

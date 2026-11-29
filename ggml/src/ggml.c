@@ -8104,6 +8104,7 @@ struct ggml_cgraph * ggml_new_graph_custom(struct ggml_context * ctx, size_t siz
         /*.order        =*/ GGML_CGRAPH_EVAL_ORDER_LEFT_TO_RIGHT,
         /*.uid          =*/ 0,
         /*.uid_parent   =*/ 0,
+        /*.no_capture   =*/ false,
     };
 
     ggml_hash_set_reset(&cgraph->visited_hash_set);
@@ -8133,9 +8134,14 @@ struct ggml_cgraph ggml_graph_view(struct ggml_cgraph * cgraph0, int i0, int i1)
         /*.order            =*/ cgraph0->order,
         /*.uid              =*/ 0,
         /*.uid_parent   =*/ 0,
+        /*.no_capture   =*/ false,
     };
 
     return cgraph;
+}
+
+void ggml_graph_set_no_capture(struct ggml_cgraph * cgraph, bool no_capture) {
+    cgraph->no_capture = no_capture;
 }
 
 void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
@@ -8143,9 +8149,10 @@ void ggml_graph_cpy(struct ggml_cgraph * src, struct ggml_cgraph * dst) {
     GGML_ASSERT(dst->size >= src->n_nodes);
     GGML_ASSERT(dst->visited_hash_set.size >= src->visited_hash_set.size);
 
-    dst->n_leafs = src->n_leafs;
-    dst->n_nodes = src->n_nodes;
-    dst->order   = src->order;
+    dst->n_leafs    = src->n_leafs;
+    dst->n_nodes    = src->n_nodes;
+    dst->order      = src->order;
+    dst->no_capture = src->no_capture;
 
     for (int i = 0; i < src->n_leafs; ++i) {
         dst->leafs[i] = src->leafs[i];

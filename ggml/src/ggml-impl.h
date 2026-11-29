@@ -366,6 +366,9 @@ struct ggml_cgraph {
 
     // The scheduler graph generation shared by its splits; 0 for an unscheduled graph.
     uint64_t uid_parent;
+
+    // Transient graph: backends should skip outer graph capture/instantiation and run steps directly.
+    bool no_capture;
 };
 
 // returns a slice of cgraph with nodes [i0, i1)

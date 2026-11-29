@@ -3012,6 +3012,7 @@ extern "C" {
     GGML_API int                   ggml_graph_n_nodes(struct ggml_cgraph * cgraph);
 
     GGML_API void   ggml_graph_add_node(struct ggml_cgraph * cgraph, struct ggml_tensor * tensor);
+    GGML_API void   ggml_graph_set_no_capture(struct ggml_cgraph * cgraph, bool no_capture);
 
     GGML_API size_t ggml_graph_overhead(void);
     GGML_API size_t ggml_graph_overhead_custom(size_t size, bool grads);

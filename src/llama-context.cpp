@@ -3134,6 +3134,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             t_new.stop();
             llama_decode_phase_timer t(LLAMA_DECODE_PHASE_BUILD_GRAPH);
             gf = model.build_graph(gparams);
+            if (gf != nullptr) {
+                const bool allow_capture = (t_used != nullptr) || (graph_slots_max == 0 && !graph_reuse_disable);
+                ggml_graph_set_no_capture(gf, !allow_capture);
+            }
             return gf != nullptr;
         };
         const auto fallback = [&](const char * why) {
@@ -3313,7 +3317,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         llama_decode_phase_timer t(LLAMA_DECODE_PHASE_SET_INPUTS);
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        res->set_inputs(&ubatch, sched_gf);
     }
 
     ggml_status status;

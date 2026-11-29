@@ -1157,7 +1157,7 @@ public:
 
     void reset();
 
-    void set_inputs(const llama_ubatch * ubatch);
+    void set_inputs(const llama_ubatch * ubatch, ggml_backend_sched_t sched = nullptr);
     void inputs_lost();
     void set_outputs(const llm_graph_params & params);
 

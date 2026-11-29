@@ -1312,6 +1312,21 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // direct device-bound input writes queued before compute_splits
+    struct staged_write {
+        struct ggml_tensor * tensor;
+        int                  backend_id;
+        size_t               data_off;
+        size_t               tensor_off;
+        size_t               size;
+    };
+    struct staged_write * staged_writes;
+    int                   n_staged_writes;
+    int                   staged_writes_cap;
+    uint8_t             * staged_bytes;
+    size_t                n_staged_bytes;
+    size_t                staged_bytes_cap;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2039,6 +2054,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
         split->graph.uid_parent = graph->uid;
+        split->graph.no_capture = graph->no_capture;
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
@@ -2475,6 +2491,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     size_t staging_size[GGML_SCHED_MAX_BACKENDS] = { 0 };
     size_t staging_used[GGML_SCHED_MAX_BACKENDS] = { 0 };
     if (sched->async_inputs) {
+        for (int i = 0; i < sched->n_staged_writes; i++) {
+            staging_size[sched->staged_writes[i].backend_id] += GGML_PAD(sched->staged_writes[i].size, 64);
+        }
         for (int split_id = 0; split_id < sched->n_splits; split_id++) {
             const struct ggml_backend_sched_split * split = &splits[split_id];
             for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2488,6 +2507,62 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 staging_size[b] = 0;
             }
         }
+    }
+
+    if (sched->n_staged_writes > 0) {
+        constexpr size_t max_stage_batch = 64;
+        struct ggml_tensor * stage_tensors[max_stage_batch];
+        const void *         stage_data   [max_stage_batch];
+        size_t               stage_offsets[max_stage_batch];
+        size_t               stage_sizes  [max_stage_batch];
+
+        for (int b = 0; b < sched->n_backends; b++) {
+            ggml_backend_t backend = sched->backends[b];
+            size_t n_stage_batch = 0;
+            bool staged_b = false;
+            auto flush_b = [&]() {
+                if (n_stage_batch > 0) {
+                    ggml_backend_tensor_set_n_async(backend, stage_tensors, stage_data, stage_offsets, stage_sizes, n_stage_batch);
+                    n_stage_batch = 0;
+                }
+            };
+            for (int i = 0; i < sched->n_staged_writes; i++) {
+                const auto & w = sched->staged_writes[i];
+                if (w.backend_id != b) {
+                    continue;
+                }
+                const uint8_t * src = sched->staged_bytes + w.data_off;
+                if (staging_size[b] > 0) {
+                    auto & st = sched->staging[b][staging_slot];
+                    GGML_ASSERT(staging_used[b] + w.size <= ggml_backend_buffer_get_size(st.buf));
+                    uint8_t * dst = (uint8_t *) ggml_backend_buffer_get_base(st.buf) + staging_used[b];
+                    memcpy(dst, src, w.size);
+                    if (sched->batch_inputs && backend->iface.set_tensor_n_async != NULL) {
+                        if (n_stage_batch == max_stage_batch) {
+                            flush_b();
+                        }
+                        stage_tensors[n_stage_batch] = w.tensor;
+                        stage_data   [n_stage_batch] = dst;
+                        stage_offsets[n_stage_batch] = w.tensor_off;
+                        stage_sizes  [n_stage_batch] = w.size;
+                        n_stage_batch++;
+                    } else {
+                        ggml_backend_tensor_set_async(backend, w.tensor, dst, w.tensor_off, w.size);
+                    }
+                    staging_used[b] += GGML_PAD(w.size, 64);
+                    staged_b = true;
+                } else {
+                    ggml_backend_tensor_set(w.tensor, src, w.tensor_off, w.size);
+                }
+            }
+            flush_b();
+            if (staged_b) {
+                ggml_backend_event_record(sched->staging[b][staging_slot].event, backend);
+                sched->staging[b][staging_slot].recorded = true;
+            }
+        }
+        sched->n_staged_writes = 0;
+        sched->n_staged_bytes  = 0;
     }
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
@@ -2730,6 +2805,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
+    free(sched->staged_writes);
+    free(sched->staged_bytes);
     free(sched);
 }
 
@@ -2743,6 +2820,8 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
         sched->is_reset = true;
     }
+    sched->n_staged_writes = 0;
+    sched->n_staged_bytes  = 0;
     sched->is_alloc = false;
 }
 
@@ -2934,6 +3013,55 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
         return NULL;
     }
     return sched->backends[backend_index];
+}
+
+void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggml_tensor * tensor,
+        const void * data, size_t offset, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (sched == NULL || !sched->async_inputs || !sched->is_alloc ||
+            tensor == NULL || tensor->buffer == NULL || ggml_backend_buffer_is_host(tensor->buffer) ||
+            size > GGML_SCHED_STAGING_MAX_INPUT) {
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
+    const size_t hash_pos = ggml_hash_find(&sched->hash_set, tensor);
+    if (hash_pos == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, hash_pos)) {
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
+    const int backend_id = sched->hv_tensor_backend_ids[hash_pos];
+    if (backend_id < 0 || backend_id >= sched->n_backends || sched->staging_off[backend_id] ||
+            sched->backends[backend_id]->iface.set_tensor_async == NULL ||
+            sched->bufts[backend_id] != ggml_backend_buffer_get_type(tensor->buffer)) {
+        ggml_backend_tensor_set(tensor, data, offset, size);
+        return;
+    }
+    if (sched->n_staged_bytes + size > sched->staged_bytes_cap) {
+        const size_t new_cap = std::max<size_t>(sched->staged_bytes_cap * 2, std::max<size_t>(sched->n_staged_bytes + size, 4096));
+        auto * pnew = (uint8_t *) realloc(sched->staged_bytes, new_cap);
+        if (pnew == NULL) {
+            ggml_backend_tensor_set(tensor, data, offset, size);
+            return;
+        }
+        sched->staged_bytes = pnew;
+        sched->staged_bytes_cap = new_cap;
+    }
+    if (sched->n_staged_writes >= sched->staged_writes_cap) {
+        const int new_cap = std::max(sched->staged_writes_cap * 2, 16);
+        auto * pnew = (struct ggml_backend_sched::staged_write *) realloc(
+            sched->staged_writes, (size_t) new_cap * sizeof(struct ggml_backend_sched::staged_write));
+        if (pnew == NULL) {
+            ggml_backend_tensor_set(tensor, data, offset, size);
+            return;
+        }
+        sched->staged_writes = pnew;
+        sched->staged_writes_cap = new_cap;
+    }
+    memcpy(sched->staged_bytes + sched->n_staged_bytes, data, size);
+    sched->staged_writes[sched->n_staged_writes++] = { tensor, backend_id, sched->n_staged_bytes, offset, size };
+    sched->n_staged_bytes += size;
 }
 
 // utils
