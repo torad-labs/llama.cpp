@@ -5898,7 +5898,10 @@ private:
         const int32_t n_generating = std::count_if(slots.begin(), slots.end(), [](const server_slot & slot) {
             return slot.state == SLOT_STATE_GENERATING;
         });
-        const int32_t n_draft_per_slot = std::max(0, batch.n_tokens_alloc / std::max(1, n_generating) - 1);
+        const int32_t batch_row_cap = params_base.speculative.draft.dspark_adaptive
+            ? std::min<int32_t>(batch.n_tokens_alloc, common_dspark_depth::moe_banks_max_rows)
+            : batch.n_tokens_alloc;
+        const int32_t n_draft_per_slot = std::max(0, batch_row_cap / std::max(1, n_generating) - 1);
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {

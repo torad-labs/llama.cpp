@@ -2840,6 +2840,34 @@ static bool test_dspark_adaptive(llama_model *) {
                                             : "warmed mixed prefill recovery stuck at d=1");
             }
         }
+        // Mixed traffic where d=1 stays cleanly timed while every upward d=3 probe is contaminated by prompt rows
+        {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            const std::vector<llama_seq_id> m = { 0 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            for (int r = 0; r < 120; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                c.observe_accept(0, d, d, 0, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 1) return fail("contaminated-probe test did not settle at d=1");
+            for (int r = 0; r < 300; ++r) {
+                auto rows = verify_rows(m, d);
+                if (d >= 3) {
+                    rows.push_back(99);
+                }
+                c.observe_verify(rows, false);
+                c.observe_accept(0, d, d, d >= 3 ? d : 0, false, false);
+                now += d == 1 ? 30.0 : 300.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] < 3) {
+                return fail("cleanly-timed incumbent blocked upward promotion when upward probes were mixed");
+            }
+        }
     }
 
     // 3-of-4 mixed traffic with clean upward probes: sparse probe yield must accumulate and hold d=3 without oscillating

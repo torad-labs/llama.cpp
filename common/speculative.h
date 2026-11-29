@@ -82,6 +82,7 @@ struct common_dspark_depth {
     std::vector<double> rung_delivered;
     std::vector<double> rung_weight;
     std::vector<uint64_t> last_rung_round;
+    std::vector<int32_t> rung_untimed_rounds;
     double round_delivered_sum = 0.0;
     int32_t round_delivered_seqs = 0;
     int round_delivered_rung = -1;

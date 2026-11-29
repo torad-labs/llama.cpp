@@ -1612,6 +1612,7 @@ void common_dspark_depth::reset(int32_t n_max, int32_t n_min) {
     rung_delivered.assign(rungs.size(), 0.0);
     rung_weight.assign(rungs.size(), 0.0);
     last_rung_round.assign(rungs.size(), 0);
+    rung_untimed_rounds.assign(rungs.size(), 0);
     samples.assign(rungs.size(), {});
     n_samples.assign(rungs.size(), 0);
     next_sample.assign(rungs.size(), 0);
@@ -1655,10 +1656,12 @@ void common_dspark_depth::flush_ema() {
         if (rung_weight[r] > 0.0 && round_serial > last_rung_round[r] + rung_yield_ttl) {
             rung_delivered[r] = 0.0;
             rung_weight[r] = 0.0;
+            rung_untimed_rounds[r] = 0;
         }
         rung_delivered[r] = ema_keep * rung_delivered[r] + w * mean_del;
         rung_weight[r]    = ema_keep * rung_weight[r]    + w;
         last_rung_round[r] = round_serial;
+        rung_untimed_rounds[r] = median_time(r) > 0.0 ? 0 : rung_untimed_rounds[r] + 1;
         round_delivered_sum = 0.0;
         round_delivered_seqs = 0;
         round_delivered_rung = -1;
@@ -1758,6 +1761,9 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
                 next_sample[r] = (next_sample[r] + 1) % history;
                 n_samples[r] = std::min(history, n_samples[r] + 1);
                 last_sample_round[r] = round_serial;
+                if (n_samples[r] >= 2) {
+                    rung_untimed_rounds[r] = 0;
+                }
             }
         }
     }
@@ -1792,6 +1798,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
         std::fill(n_samples.begin(), n_samples.end(), 0);
         std::fill(next_sample.begin(), next_sample.end(), 0);
         std::fill(last_sample_round.begin(), last_sample_round.end(), 0);
+        std::fill(rung_untimed_rounds.begin(), rung_untimed_rounds.end(), 0);
         timing_n_active = n_active;
         timing_ctx_bucket = ctx_bucket;
         rounds_in_regime = 0;
@@ -1868,7 +1875,8 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
                 }
             }
         }
-        if (cur_rung < max_elig && t_cur <= 0.0 &&
+        if (cur_rung < max_elig &&
+                (t_cur <= 0.0 || (median_time(cur_rung + 1) <= 0.0 && rung_untimed_rounds[cur_rung + 1] >= 4)) &&
                 rung_weight[cur_rung + 1] >= 0.75 &&
                 round_serial <= last_rung_round[cur_rung + 1] + rung_yield_ttl) {
             const double s = cold_tps(cur_rung + 1);
@@ -2342,6 +2350,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         std::vector<int32_t> n_block    (n_seq,  0);
 
         int32_t d_step = params.n_max;
+        if (d_step <= 0) {
+            return;
+        }
         if (adaptive) {
             std::vector<llama_seq_id> members;
             llama_pos max_pos = 0;
@@ -2383,7 +2394,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
+            if (!dp.drafting || dp.n_max == 0) {
                 continue;
             }
 
