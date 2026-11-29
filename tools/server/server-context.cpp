@@ -1861,7 +1861,7 @@ private:
                           "--spec-draft-mtp-adaptive need the MTP head drafting (--spec-type draft-mtp)\n");
             return false;
         }
-        if (!spec_dspark && draft_opts.dspark_adaptive) {
+        if (!spec_dspark && draft_opts.dspark_adaptive && !(has_draft && params_base.speculative.types.empty())) {
             SRV_ERR("%s", "--spec-draft-dspark-adaptive needs DSpark drafting (--spec-type draft-dspark)\n");
             return false;
         }
@@ -5966,6 +5966,7 @@ private:
                         draft_params          = {};
                         draft_params.drafting = true;
                         draft_params.n_max    = n_draft_max;
+                        draft_params.n_remaining = slot.n_remaining();
                         draft_params.pos0     = slot.prompt.tokens.pos_next();
                         draft_params.id_last  = slot.sampled;
                         draft_params.prompt   = &spec_prompt;

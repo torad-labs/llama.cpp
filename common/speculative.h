@@ -76,6 +76,13 @@ struct common_dspark_depth {
     std::vector<float> round_trials;
     int32_t round_accept_seqs = 0;
 
+    // per-rung decayed delivered tokens (captures non-causal trimmed-block acceptance differences across rungs)
+    std::vector<double> rung_delivered;
+    std::vector<double> rung_weight;
+    double round_delivered_sum = 0.0;
+    int32_t round_delivered_seqs = 0;
+    int round_delivered_rung = -1;
+
     std::vector<std::array<double, history>> samples;
     std::vector<int> n_samples;
     std::vector<int> next_sample;
@@ -102,8 +109,10 @@ struct common_dspark_depth {
     void flush_ema();
     int32_t begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max, double now);
     void observe_verify(const std::vector<llama_seq_id> & row_seqs, bool has_embd);
-    void observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_accepted, bool is_other = false);
+    void observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_checked, int32_t n_accepted,
+            bool is_replay = false, bool is_other = false);
     double expected_tokens(int32_t d) const;
+    double rung_expected_tokens(int rung) const;
     double median_time(int rung) const;
     bool round_complete() const;
 };
@@ -236,6 +245,9 @@ struct common_speculative_draft_params {
     // proposes each token as that chain would draw it from the head's candidates (common_sampler_sample_coupled), with
     // the noise the target then draws the position with; otherwise the head's top token
     struct common_sampler * smpl = nullptr;
+
+    // tokens the request may still emit (-1 when unlimited), so adaptive drafters ignore unverified tail rows
+    int32_t n_remaining = -1;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

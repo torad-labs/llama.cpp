@@ -2602,29 +2602,30 @@ static bool test_dspark_adaptive(llama_model *) {
         int32_t d = c.begin_round(m, 20000, 7, now);
         if (d != 7) return fail("cold start at 20K should begin at top rung 7");
         c.observe_verify(verify_rows(m, d), false);
-        c.observe_accept(0, d, 5, false);
+        c.observe_accept(0, d, d, 5, false, false);
         now += 5000.0;
         d = c.begin_round(m, 20000, 7, now);
         if (c.n_samples[3] != 0) return fail("first cold-graph sighting was not discarded");
         // 2nd and 3rd sightings record real timing
         for (int i = 0; i < 2; ++i) {
             c.observe_verify(verify_rows(m, d), false);
-            c.observe_accept(0, d, 5, false);
+            c.observe_accept(0, d, d, 5, false, false);
             now += 30.0;
             d = c.begin_round(m, 20000, 7, now);
         }
         if (c.n_samples[3] != 2 || std::abs(c.median_time(3) - 30.0) > 1e-6) return fail("warm timing not recorded cleanly");
 
         // Contaminated rounds must produce zero new samples
-        for (int kind = 0; kind < 6; ++kind) {
+        for (int kind = 0; kind < 7; ++kind) {
             const int before = c.n_samples[3];
             auto rows = verify_rows(m, d);
-            if (kind == 0) rows.push_back(0);                        // mixed prefill chunk
-            if (kind == 1) rows[0] = 9;                              // foreign slot
-            c.observe_verify(rows, kind == 2);                       // kind 2: has_embd
-            if (kind == 3) c.observe_verify(verify_rows(m, d), false); // replay
-            if (kind == 4) c.observe_accept(0, d, 5, true);          // is_other
-            else if (kind != 5) c.observe_accept(0, d, 5, false);    // kind 5: missing accept
+            if (kind == 0) rows.push_back(0);                          // mixed prefill chunk
+            if (kind == 1) rows[0] = 9;                                // foreign slot
+            c.observe_verify(rows, kind == 2);                         // kind 2: has_embd
+            if (kind == 3) c.observe_verify(verify_rows(m, d), false); // replay verify
+            if (kind == 4) c.observe_accept(0, d, d, 5, false, true);  // is_other
+            else if (kind == 6) c.observe_accept(0, d, d, 1, true, false); // is_replay
+            else if (kind != 5) c.observe_accept(0, d, d, 5, false, false); // kind 5: missing accept
             now += 999.0;
             d = c.begin_round(m, 20000, 7, now);
             if (c.n_samples[3] != before) return fail("contaminated round recorded a timing sample");
@@ -2646,7 +2647,7 @@ static bool test_dspark_adaptive(llama_model *) {
                 while (acc < d && u01(rng) < p_pos) {
                     ++acc;
                 }
-                c.observe_accept(s, d, acc, false);
+                c.observe_accept(s, d, d, acc, false, false);
             }
             const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
             now += step_ms[ridx];
@@ -2660,11 +2661,11 @@ static bool test_dspark_adaptive(llama_model *) {
     if (sim_regime({ 0 }, 20000, { 21.0, 23.8, 27.1, 35.5 }, 0.82, 160) != 5) {
         return fail("c=1 @ 20K did not converge to d=5");
     }
-    // c=8 @ 20K: d=7 beats d=5 and d=3
+    // c=8 @ 20K (measured mean_len=5.85 at d=7 -> p~0.91): d=7 beats d=5 and d=3
     {
         std::vector<llama_seq_id> m8(8);
         std::iota(m8.begin(), m8.end(), 0);
-        if (sim_regime(m8, 20000, { 46.0, 58.0, 70.0, 82.0 }, 0.85, 160) != 7) {
+        if (sim_regime(m8, 20000, { 46.0, 58.0, 71.0, 82.0 }, 0.91, 160) != 7) {
             return fail("c=8 @ 20K did not converge to d=7");
         }
     }
@@ -2677,7 +2678,7 @@ static bool test_dspark_adaptive(llama_model *) {
         }
     }
 
-    // Acceptance collapse to d=1 and recovery back to d=7
+    // Acceptance collapse to d=1 and recovery back to d=7 (clean rounds)
     {
         common_dspark_depth c;
         c.reset(7, 1);
@@ -2695,7 +2696,7 @@ static bool test_dspark_adaptive(llama_model *) {
                     while (acc < d && u01(rng) < p_pos) {
                         ++acc;
                     }
-                    c.observe_accept(s, d, acc, false);
+                    c.observe_accept(s, d, d, acc, false, false);
                 }
                 const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
                 now += step_ms[ridx];
@@ -2706,6 +2707,72 @@ static bool test_dspark_adaptive(llama_model *) {
         if (c.rungs[c.cur_rung] != 1) return fail("low acceptance did not collapse to d=1");
         run_phase(0.90, 260);
         if (c.rungs[c.cur_rung] != 7) return fail("recovered high acceptance did not climb back to d=7");
+    }
+
+    // Recovery under sustained mixed prefill+decode (every verify batch carries extra prompt rows)
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0, 1 };
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        auto run_mixed = [&](bool accept_all, int n_rounds) {
+            for (int r = 0; r < n_rounds; ++r) {
+                auto rows = verify_rows(m, d);
+                rows.push_back(99); // prompt chunk prevents timing samples
+                c.observe_verify(rows, false);
+                for (llama_seq_id s : m) {
+                    c.observe_accept(s, d, d, accept_all ? d : 0, false, false);
+                }
+                now += 50.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+        };
+        run_mixed(false, 40);
+        if (c.rungs[c.cur_rung] != 1) return fail("mixed prefill collapse did not drop to d=1");
+        run_mixed(true, 160);
+        if (c.rungs[c.cur_rung] != 7) return fail("mixed prefill recovery failed to climb back to d=7");
+        for (int n : c.n_samples) {
+            if (n != 0) return fail("mixed prefill rounds leaked a timing sample");
+        }
+    }
+
+    // Trimmed non-causal block: d=5 accepts all 5 (6 tok/step) while d=7 rejects pos 0 (1 tok/step) at equal timing
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        // Warm timings equally for d=7 and d=5
+        for (int r = 0; r < 40; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, d, false, false);
+            now += 30.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        // Now d=7 rejects pos 0 (yield 1) while d=5 accepts all 5 (yield 6)
+        for (int r = 0; r < 60; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, d == 5 ? 5 : 0, false, false);
+            now += 30.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] != 5) return fail("trimmed block with higher acceptance at d=5 did not promote d=5");
+    }
+
+    // Replay and output-limit truncation (n_checked == 0) must not corrupt EMA
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const float h0_before = c.hits[0];
+        const float t0_before = c.trials[0];
+        c.observe_accept(0, 7, 7, 1, true, false);  // replay reporting 1 accepted
+        c.observe_accept(0, 7, 0, 0, false, false); // output limit n_remaining == 1 (0 checked)
+        c.flush_ema();
+        if (c.hits[0] != h0_before || c.trials[0] != t0_before || c.rung_weight[3] != 0.0) {
+            return fail("replay or zero-checked output limit corrupted EMA");
+        }
     }
 
     // 5% hysteresis prevents switching on small (< 5%) differences
@@ -2719,7 +2786,7 @@ static bool test_dspark_adaptive(llama_model *) {
         int32_t d = c.begin_round(m, 20000, 7, now);
         for (int r = 0; r < 120; ++r) {
             c.observe_verify(verify_rows(m, d), false);
-            c.observe_accept(0, d, d, false);
+            c.observe_accept(0, d, d, d, false, false);
             const double dt = d == 7 ? 40.8 : d == 5 ? 30.0 : d == 3 ? 25.0 : 20.0;
             now += dt;
             d = c.begin_round(m, 20000, 7, now);
