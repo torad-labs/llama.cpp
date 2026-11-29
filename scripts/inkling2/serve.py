@@ -53,8 +53,8 @@ SINGLE_DEVICE_DRAFT_CONTEXT = {"q8_0": 2097152, "f16": 1310720}
 #     tensor-4-quality  {SOURCE}-Q4_K_M-imatrix.gguf, f16 KV, context 2*SLOT_CONTEXT - a two-session quality box.
 PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
-                 "draft": True, "draft_sampling": "greedy", "draft_depth": 3,
-                 "context": 3014656, "slot_context": CODING_SLOT_CONTEXT, "kv": "f8_e4m3", "kv_mixed": True, "swa_kv": "q8_0",
+                 "draft": True, "draft_sampling": "greedy", "draft_depth": 7,
+                 "context": 6029312, "slot_context": CODING_SLOT_CONTEXT, "kv": "q4_0", "kv_mixed": True, "swa_kv": "q8_0",
                  "cache_ram": 262144, "keep_graphs": 32, "keep_prompt_graphs": True, "prompt_shapes": 32,
                  # Prompt tokens beside decode match the 256-row retained prompt shape: in the v4 4-card run the
                  # 1024-token mixed steps took 260 ms to 1.41 s and stalled every decoding stream
@@ -98,7 +98,7 @@ def arguments(argv=None):
                         help="Apply the draft layout without a draft: the matched control of a draft A/B")
     parser.add_argument("--draft-model", type=Path, help="An explicit Inkling DSpark GGUF with its own vocabulary tensors")
     parser.add_argument("--draft-depth", type=int, choices=range(1, 8),
-                        help="Maximum DSpark proposals per verification (default: 3)")
+                        help="Maximum DSpark proposals per verification (default: 7)")
     parser.add_argument("--draft-sampling", choices=["probabilistic", "greedy"],
                         help="probabilistic samples the draft at the request's temperature and verifies by rejection; "
                              "greedy proposes the draft's first choice and verifies by matching (tensor-4 default: greedy)")
@@ -301,6 +301,8 @@ def make_plan(args):
         default_context = SINGLE_DEVICE_DRAFT_CONTEXT.get(kv, SINGLE_DEVICE_DRAFT_CONTEXT["q8_0"])
     elif kv == "f16" and args.keep_prompt_graphs:
         default_context = 2752512
+    elif kv in ("f8_e4m3", "q8_0", "f16"):
+        default_context = 3014656
     else:
         default_context = profile["context"]
     context = args.context if args.context is not None else default_context

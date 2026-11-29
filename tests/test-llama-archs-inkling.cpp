@@ -471,22 +471,6 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
             INFINITY : nmse(expected.moe, actual.moe);
         fprintf(stderr, "Meta 4-rank expert banks: %zu differing top tokens, MoE NMSE %g\n", differing, moe_nmse);
         ok = differing == 0 && moe_nmse <= 1e-3;
-        if (ok && (split->layers[0].ffn_down_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS)) {
-            record legacy_split;
-            set_env("LLAMA_INKLING2_MOE_BANKS_LEGACY", "1");
-            {
-                auto ctx_leg = make_context(split.get(), it->second.shape, &legacy_split);
-                it->second.run(ctx_leg.get(), legacy_split);
-            }
-            set_env("LLAMA_INKLING2_MOE_BANKS_LEGACY", "0");
-            const double leg_moe_nmse = legacy_split.moe.size() == actual.moe.size() ?
-                nmse(legacy_split.moe, actual.moe) : INFINITY;
-            const double leg_log_nmse = legacy_split.logits.size() == actual.logits.size() ?
-                nmse(legacy_split.logits, actual.logits) : INFINITY;
-            fprintf(stderr, "Meta 4-rank unified vs legacy banks: MoE NMSE %g, logits NMSE %g\n",
-                leg_moe_nmse, leg_log_nmse);
-            ok = leg_moe_nmse <= 1e-5 && leg_log_nmse <= 1e-5;
-        }
     }
     const double logits_nmse = ok ? nmse(expected.logits, actual.logits) : INFINITY;
     const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(one.get()));

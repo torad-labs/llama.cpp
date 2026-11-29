@@ -39,7 +39,7 @@ def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0"
     if draft is not None:
         argv += ["--checkpoint-every", "32768",
                  "--spec-type", "draft-dspark", "--spec-draft-model", draft,
-                 "--spec-draft-n-max", "3", "--spec-draft-n-min", "1",
+                 "--spec-draft-n-max", "7", "--spec-draft-n-min", "1",
                  "--spec-draft-p-min", "0", "--spec-draft-sampling", draft_sampling,
                  "--spec-draft-device", "CUDA0,CUDA1,CUDA2,CUDA3", "--spec-draft-ngl", "99",
                  "--spec-draft-ubatch", "256",
@@ -64,10 +64,10 @@ class ProfilePlanTest(unittest.TestCase):
             self.assertEqual((auto, auto_env), plan("--packs", root, "--draft"))
             for flag, value in {
                 "--spec-type": "draft-dspark", "--spec-draft-model": str(draft),
-                "--spec-draft-n-max": "3", "--spec-draft-sampling": "greedy",
+                "--spec-draft-n-max": "7", "--spec-draft-sampling": "greedy",
                 "--spec-draft-device": "CUDA0,CUDA1,CUDA2,CUDA3", "--spec-draft-type-k": "q8_0",
                 "--spec-draft-split-mode": "tensor",
-                "--cache-type-k": "f8_e4m3", "--cache-type-k-swa": "q8_0", "-c": "3014656", "-ub": "256",
+                "--cache-type-k": "q4_0", "--cache-type-k-swa": "q8_0", "-c": "6029312", "-ub": "256",
             }.items():
                 self.assertEqual(auto[auto.index(flag) + 1], value)
             self.assertNotIn("LLAMA_INKLING2_KV_MIXED", auto_env)
@@ -94,10 +94,10 @@ class ProfilePlanTest(unittest.TestCase):
                 argv, _ = plan("--packs", root, "--draft", *options)
                 return argv, argv[argv.index("--spec-draft-device") + 1], argv[argv.index("-c") + 1]
             default = draft()
-            self.assertEqual(default[1:], ("CUDA0,CUDA1,CUDA2,CUDA3", "3014656"))
+            self.assertEqual(default[1:], ("CUDA0,CUDA1,CUDA2,CUDA3", "6029312"))
             self.assertEqual(draft("--draft-device", "all"), default)
             multi = draft("--draft-device", "CUDA3,CUDA1")
-            self.assertEqual(multi[1:], ("CUDA3,CUDA1", "3014656"))
+            self.assertEqual(multi[1:], ("CUDA3,CUDA1", "6029312"))
             self.assertEqual(multi[0][multi[0].index("--spec-draft-split-mode") + 1], "tensor")
             single = draft("--draft-device", "CUDA3")
             self.assertEqual(single[1:], ("CUDA3", "2097152"))
@@ -123,7 +123,7 @@ class ProfilePlanTest(unittest.TestCase):
 
     def test_tensor_4_defaults_to_the_qualified_q3_pack_and_pool(self):
         argv, env = plan()
-        self.assertEqual(argv, pinned("Inkling-2-Small-abliterated-e4853745-Q3_K_M-imatrix", "f8_e4m3", "3014656",
+        self.assertEqual(argv, pinned("Inkling-2-Small-abliterated-e4853745-Q3_K_M-imatrix", "q4_0", "6029312",
                                       cache_ram="262144", projector=str(PACKS / "mmproj-F16.gguf"),
                                       draft=str(PACKS / serve.DRAFT)))
         self.assertEqual(env, TENSOR4_ENV)
@@ -474,7 +474,7 @@ class DryRunTest(unittest.TestCase):
             out = self.dry_run(*options, env=clean)
         self.assertEqual(set(out), {"argv", "env", "removed"})
         self.assertEqual(out["argv"][out["argv"].index("--spec-draft-device") + 1], "CUDA0,CUDA1,CUDA2,CUDA3")
-        self.assertEqual(out["argv"][out["argv"].index("-c") + 1], "3014656")
+        self.assertEqual(out["argv"][out["argv"].index("-c") + 1], "6029312")
 
     def test_qualifier_dry_run_uses_tensor_4_and_honors_opt_outs(self):
         options = ["--profile", "tensor-4", "--no-prefix-copy", "--no-mean-mask-decode", "--no-host-owner-rows", "--no-bucket-prefill-kv", "--stable-prefill",

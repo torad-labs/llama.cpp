@@ -2277,12 +2277,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-// GGML_SCHED_ASYNC_INPUTS_LEGACY=1: every input is copied after its split's backend has finished all its work (the
-// behaviour before the staging slots)
-static bool ggml_backend_sched_async_inputs_legacy() {
-    return ggml_env_switch("GGML_SCHED_ASYNC_INPUTS_LEGACY");
-}
-
 // GGML_SCHED_BATCH_INPUTS_LEGACY=1: each staged input is uploaded via its own set_tensor_async call
 static bool ggml_backend_sched_batch_inputs_legacy() {
     return ggml_env_switch("GGML_SCHED_BATCH_INPUTS_LEGACY");
@@ -2738,7 +2732,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
-    sched->async_inputs = sched->n_copies == 1 && !ggml_backend_sched_async_inputs_legacy();
+    sched->async_inputs = sched->n_copies == 1;
     sched->batch_inputs = sched->async_inputs && !ggml_backend_sched_batch_inputs_legacy();
 
     // initialize hash table

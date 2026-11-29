@@ -191,7 +191,8 @@ static void cpu_rms_norm(const std::vector<float> & x, int64_t n_tokens, float e
 }
 
 static layer build(const model_weights & W, int64_t n_tokens, bool computed_cur, bool use_q5_down = false,
-        int rank = -1, ggml_tensor * gate_bonus = nullptr, ggml_tensor * down_bonus = nullptr) {
+        int rank = -1, ggml_tensor * gate_bonus = nullptr, ggml_tensor * down_bonus = nullptr,
+        bool use_unified_banks = true) {
     layer L;
     ggml_init_params params = { 512*ggml_tensor_overhead() + 8*ggml_graph_overhead(), nullptr, true };
     L.ctx = ggml_init(params);
@@ -213,7 +214,7 @@ static layer build(const model_weights & W, int64_t n_tokens, bool computed_cur,
     L.weights = ggml_scale(ctx, w, 8.0f);
 
     auto * input = ggml_reshape_3d(ctx, L.cur, n_embd, 1, n_tokens);
-    if (gate_bonus && !ggml_env_switch("LLAMA_INKLING2_MOE_BANKS_LEGACY") && n_tokens >= 1 && n_tokens <= 256) {
+    if (gate_bonus && use_unified_banks && n_tokens >= 1 && n_tokens <= 256) {
         L.out = ggml_moe_expert_banks(ctx, W.gate_up, gate_bonus,
             use_q5_down ? W.down_q5 : W.down, down_bonus, input, L.ids, L.weights, situ_beta, situ_lb);
         ggml_moe_expert_banks_set_bonus_range(L.out, rank, 4);
@@ -566,11 +567,6 @@ static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bo
         const bool rotated = mode > 0;
         const bool legacy  = mode == 1 || mode == 3;
         const bool use_q5  = mode >= 3;
-        if (legacy) {
-            setenv("LLAMA_INKLING2_MOE_BANKS_LEGACY", "1", 1);
-        } else {
-            unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
-        }
         ggml_context * ctx = ggml_init({16*ggml_tensor_overhead(), nullptr, true});
         model_weights w;
         w.router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);
@@ -608,7 +604,7 @@ static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bo
             std::vector<float> input;
             fill_cur(s.rows, input);
             for (int rank = 0; rank < 4; ++rank) {
-                layer l = build(w, s.rows, true, use_q5, rank, bg, bd);
+                layer l = build(w, s.rows, true, use_q5, rank, bg, bd, !legacy);
                 auto * galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
                 GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, l.gf));
                 for (int trial = -4; trial < trials; ++trial) {
@@ -635,7 +631,6 @@ static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bo
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
     }
-    unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
     printf("layout rows routes draws mean_max_us mean_rank_us rank0_us rank1_us rank2_us rank3_us\n");
     for (const auto & s : work) {
         if (no_prefill && s.rows > 256) {
@@ -1050,11 +1045,8 @@ int main(int argc, char ** argv) {
                     const int rank = (int) ((nt + (use_q5 ? 1 : 0)) % 4);
                     ggml_tensor * bd = use_q5 ? bd5 : bd4;
 
-                    unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
-                    layer Lu = build(RW, nt, /*computed_cur=*/true, use_q5, rank, bg, bd);
-                    setenv("LLAMA_INKLING2_MOE_BANKS_LEGACY", "1", 1);
-                    layer Ll = build(RW, nt, /*computed_cur=*/true, use_q5, rank, bg, bd);
-                    unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
+                    layer Lu = build(RW, nt, /*computed_cur=*/true, use_q5, rank, bg, bd, /*use_unified_banks=*/true);
+                    layer Ll = build(RW, nt, /*computed_cur=*/true, use_q5, rank, bg, bd, /*use_unified_banks=*/false);
 
                     ggml_gallocr_t gau = ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev_backend));
                     ggml_gallocr_t gal = ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev_backend));

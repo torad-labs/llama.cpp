@@ -1403,9 +1403,6 @@ static bool mmq_tma_arch_ok(const int device) {
 }
 
 static int mmq_tma_narrow_max() {
-    if (ggml_env_switch("GGML_CUDA_MMQ_TMA_NARROW_LEGACY")) {
-        return 0;
-    }
     return (int) ggml_env_int("GGML_CUDA_MOE_BANKS_NARROW_MAX");
 }
 

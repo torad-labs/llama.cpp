@@ -953,8 +953,8 @@ static bool run_rot_expert_banks(ggml_backend_t cuda, ggml_backend_t cpu, int n_
             ok = ggml_backend_graph_compute(cuda, gf_u) == GGML_STATUS_SUCCESS;
             ggml_backend_tensor_get(out_u, got_u.data(), 0, got_u.size()*sizeof(float));
 
-            setenv("GGML_CUDA_MMQ_TMA_NARROW_LEGACY", "1", 1);
-            // Force eager compute by running a fresh graph context so narrow_legacy is read at launch.
+            setenv("GGML_CUDA_MOE_BANKS_NARROW_MAX", "0", 1);
+            // Force eager compute by running a fresh graph context so narrow_max=0 is read at launch.
             ggml_context * ctx_nw = ggml_init({ 32*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true });
             ggml_tensor * cur_nw  = ggml_new_tensor_3d(ctx_nw, GGML_TYPE_F32, n_embd, 1, tc.n_tok);
             ggml_tensor * ids_nw  = ggml_new_tensor_2d(ctx_nw, GGML_TYPE_I32, n_used, tc.n_tok);
@@ -972,7 +972,7 @@ static bool run_rot_expert_banks(ggml_backend_t cuda, ggml_backend_t cpu, int n_
             ggml_backend_tensor_set(wts_nw, h_wts.data(), 0, h_wts.size()*sizeof(float));
             ok = ok && ggml_backend_graph_compute(cuda, gf_nw) == GGML_STATUS_SUCCESS;
             ggml_backend_tensor_get(out_nw, got_nw.data(), 0, got_nw.size()*sizeof(float));
-            unsetenv("GGML_CUDA_MMQ_TMA_NARROW_LEGACY");
+            unsetenv("GGML_CUDA_MOE_BANKS_NARROW_MAX");
             ggml_gallocr_free(ga_nw);
             ggml_free(ctx_nw);
 
