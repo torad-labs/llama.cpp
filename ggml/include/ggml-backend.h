@@ -412,6 +412,7 @@ extern "C" {
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
     // Queue a device-bound input write into the scheduler's staging batch (falls back to sync copy when unsupported)
     GGML_API void                 ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+    GGML_API void                 ggml_backend_sched_set_no_capture(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool no_capture);
 
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);

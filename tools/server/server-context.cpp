@@ -1283,7 +1283,11 @@ struct server_slot {
 
         other.i_batch = i_batch;
 
+        const int64_t child_t_queued   = other.stats.t_queued;
+        const int64_t child_t_launched = other.stats.t_launched;
         other.stats = stats;
+        other.stats.t_queued   = child_t_queued;
+        other.stats.t_launched = child_t_launched;
 
         // the clone copies this slot's checkpoints and drops the other's
         checkpoints_wait();
@@ -1611,7 +1615,8 @@ private:
     // slots that recently finished saving or released and can wake deferred tasks
     std::deque<int> ready_wake_slots;
     int ready_wake_slot = -1;
-    int ready_wake_min_id = -1;
+    int ready_wake_task_id = -1;
+    std::unordered_set<int> ready_wake_tried;
 
     // LLAMA_PROMPT_CACHE_DIR: a directory of these models' own in it, where a stop leaves the prompt cache and the next start takes it from
     std::string prompt_cache_dir;
@@ -2619,7 +2624,19 @@ private:
                prompt_cache->has_save_refusal(slot.id, slot.prompt.tokens.size());
     }
 
-    bool advance_ready_wake(bool start_slot) {
+    void clear_ready_wake_slot() {
+        ready_wake_slot = -1;
+        ready_wake_task_id = -1;
+        ready_wake_tried.clear();
+    }
+
+    bool advance_ready_wake() {
+        if (ready_wake_task_id >= 0) {
+            if (queue_tasks.has_pending_task(ready_wake_task_id)) {
+                return true;
+            }
+            ready_wake_task_id = -1;
+        }
         while (true) {
             if (ready_wake_slot < 0) {
                 if (ready_wake_slots.empty()) {
@@ -2627,19 +2644,19 @@ private:
                 }
                 ready_wake_slot = ready_wake_slots.front();
                 ready_wake_slots.pop_front();
-                ready_wake_min_id = -1;
-                start_slot = true;
+                ready_wake_tried.clear();
             }
             if (!is_slot_ready(ready_wake_slot)) {
-                ready_wake_slot = -1;
-                ready_wake_min_id = -1;
+                clear_ready_wake_slot();
                 continue;
             }
-            if (queue_tasks.pop_deferred_task(ready_wake_slot, start_slot ? -1 : ready_wake_min_id)) {
+            int popped_id = -1;
+            if (queue_tasks.pop_deferred_task(ready_wake_slot, &ready_wake_tried, &popped_id)) {
+                ready_wake_task_id = popped_id;
+                ready_wake_tried.insert(popped_id);
                 return true;
             }
-            ready_wake_slot = -1;
-            ready_wake_min_id = -1;
+            clear_ready_wake_slot();
         }
     }
 
@@ -2651,8 +2668,8 @@ private:
                 std::find(ready_wake_slots.begin(), ready_wake_slots.end(), id_slot) == ready_wake_slots.end()) {
             ready_wake_slots.push_back(id_slot);
         }
-        if (ready_wake_slot < 0) {
-            advance_ready_wake(true);
+        if (ready_wake_slot < 0 || ready_wake_task_id < 0 || !queue_tasks.has_pending_task(ready_wake_task_id)) {
+            advance_ready_wake();
         }
     }
 
@@ -2666,29 +2683,12 @@ private:
         }
     }
 
-    void on_task_deferred(int id_task) {
-        if (ready_wake_slot < 0) {
-            return;
-        }
-        if (!is_slot_ready(ready_wake_slot)) {
-            ready_wake_slot = -1;
-            ready_wake_min_id = -1;
-            advance_ready_wake(true);
-            return;
-        }
-        if (id_task > ready_wake_min_id) {
-            ready_wake_min_id = id_task;
-            advance_ready_wake(false);
-        }
-    }
-
     void on_slot_launched(int id_slot) {
         if (ready_wake_slot == id_slot || (ready_wake_slot >= 0 && !is_slot_ready(ready_wake_slot))) {
-            ready_wake_slot = -1;
-            ready_wake_min_id = -1;
+            clear_ready_wake_slot();
         }
         if (ready_wake_slot < 0 && !ready_wake_slots.empty()) {
-            advance_ready_wake(true);
+            advance_ready_wake();
             return;
         }
         // If no save is active and deferred tasks remain, let the next ready slot start progress.
@@ -4736,6 +4736,28 @@ private:
             return false;
         }
 
+        if (task.id_slot >= 0 && !slots.empty()) {
+            task.id_slot = task.id_slot % (int) slots.size();
+        }
+
+        const bool owns_ready_wake = (ready_wake_task_id >= 0 && task.id == ready_wake_task_id);
+        if (owns_ready_wake) {
+            ready_wake_task_id = -1;
+        }
+        struct ready_wake_guard {
+            server_context_impl * self;
+            bool active;
+            ~ready_wake_guard() {
+                if (!active) {
+                    return;
+                }
+                if (self->ready_wake_slot >= 0 && !self->is_slot_ready(self->ready_wake_slot)) {
+                    self->clear_ready_wake_slot();
+                }
+                self->advance_ready_wake();
+            }
+        } wake_guard { this, owns_ready_wake };
+
         switch (task.type) {
             case SERVER_TASK_TYPE_COMPLETION:
             case SERVER_TASK_TYPE_INFILL:
@@ -4772,7 +4794,6 @@ private:
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
-                        on_task_deferred(id_task);
                         break;
                     }
 
@@ -4780,7 +4801,6 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
-                        on_task_deferred(id_task);
                         break;
                     }
 
@@ -4790,8 +4810,8 @@ private:
                         std::vector<server_slot *> child_slots = get_free_slots(n_child_tasks, slot->id);
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
+                            task.deferred_need_children = true;
                             queue_tasks.defer(std::move(task));
-                            on_task_deferred(id_task);
                             break;
                         }
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -4838,6 +4858,10 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
+                    if (task.id_target == ready_wake_task_id) {
+                        ready_wake_task_id = -1;
+                        advance_ready_wake();
+                    }
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
@@ -4972,6 +4996,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        task.id_slot = slot->id;
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -5035,6 +5060,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        task.id_slot = slot->id;
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -5107,6 +5133,7 @@ private:
                     if (slot->is_processing()) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        task.id_slot = slot->id;
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -5529,13 +5556,19 @@ private:
                 common_decode_trace::range trace_reap([&] {
                     return "stage=idle_reap iteration=" + std::to_string(trace_id);
                 });
-                // with no slot to step, wait for one save completion so deferred tasks can resume
+                // with no slot to step, reap saves until a deferred task becomes runnable or no saves remain
                 if (all_idle && prompt_cache->is_saving()) {
-                    prompt_cache->reap_one();
+                    while (prompt_cache->is_saving()) {
+                        prompt_cache->reap_one();
+                        wake_deferred_from_prompt_cache();
+                        if (queue_tasks.queue_tasks_pending_size() > 0 || queue_tasks.queue_tasks_deferred_size() == 0) {
+                            break;
+                        }
+                    }
                 } else {
                     prompt_cache->reap(false);
+                    wake_deferred_from_prompt_cache();
                 }
-                wake_deferred_from_prompt_cache();
             }
 
             if (all_idle) {

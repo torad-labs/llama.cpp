@@ -199,6 +199,7 @@ public:
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
     uint32_t get_n_devices() const;
+    llama_swa_type get_swa_type() const { return swa_type; }
 
     bool get_has_shift() const;
 

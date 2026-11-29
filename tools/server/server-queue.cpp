@@ -65,6 +65,11 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
         if (task.t_enqueue == 0) {
             task.t_enqueue = ggml_time_us();
         }
+        for (auto & child : task.child_tasks) {
+            if (child.t_enqueue == 0) {
+                child.t_enqueue = task.t_enqueue;
+            }
+        }
         QUE_DBG("new task, id = %d/%d, front = %d\n", task.id, (int) tasks.size(), front);
         if (front) {
             queue_tasks.push_front(std::move(task));
@@ -109,28 +114,35 @@ void server_queue::pop_deferred_tasks() {
     condition_tasks.notify_one();
 }
 
-bool server_queue::pop_deferred_task(int id_slot, int min_task_id) {
+bool server_queue::pop_deferred_task(int id_slot, const std::unordered_set<int> * skip_ids, int * popped_task_id) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     bool popped = false;
+    if (popped_task_id != nullptr) {
+        *popped_task_id = -1;
+    }
     if (!queue_tasks_deferred.empty()) {
         auto chosen = queue_tasks_deferred.end();
-        auto first_unnamed = queue_tasks_deferred.end();
+        auto first_any = queue_tasks_deferred.end();
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (it->id <= min_task_id) {
+            if (skip_ids != nullptr && skip_ids->count(it->id) > 0) {
                 continue;
             }
             if (it->id_slot == id_slot) {
                 chosen = it;
                 break;
             }
-            if (first_unnamed == queue_tasks_deferred.end() && it->id_slot == -1) {
-                first_unnamed = it;
+            if (first_any == queue_tasks_deferred.end() && (it->id_slot == -1 || it->deferred_need_children)) {
+                first_any = it;
             }
         }
         if (chosen == queue_tasks_deferred.end()) {
-            chosen = first_unnamed;
+            chosen = first_any;
         }
         if (chosen != queue_tasks_deferred.end()) {
+            chosen->deferred_need_children = false;
+            if (popped_task_id != nullptr) {
+                *popped_task_id = chosen->id;
+            }
             QUE_DBG("pop deferred task (slot %d), id_task = %d\n", id_slot, chosen->id);
             queue_tasks.emplace_front(std::move(*chosen));
             queue_tasks_deferred.erase(chosen);

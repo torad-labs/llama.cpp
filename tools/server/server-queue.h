@@ -66,8 +66,8 @@ public:
     int get_new_id();
 
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the oldest unnamed deferred task with id > min_task_id)
-    bool pop_deferred_task(int id_slot, int min_task_id = -1);
+    // prioritize tasks that use the specified slot, otherwise pop the oldest unnamed or child-waiting deferred task
+    bool pop_deferred_task(int id_slot, const std::unordered_set<int> * skip_ids = nullptr, int * popped_task_id = nullptr);
 
     // Call when what a deferred task waited for may hold for any of them: every deferred task goes back to the main
     // queue, in the order they were deferred, and is deferred again if it still cannot run
@@ -119,6 +119,21 @@ public:
     size_t queue_tasks_deferred_size() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return queue_tasks_deferred.size();
+    }
+
+    size_t queue_tasks_pending_size() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return queue_tasks.size();
+    }
+
+    bool has_pending_task(int id_task) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto & t : queue_tasks) {
+            if (t.id == id_task) {
+                return true;
+            }
+        }
+        return false;
     }
 
     //

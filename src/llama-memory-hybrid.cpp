@@ -300,7 +300,13 @@ void llama_memory_hybrid::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
 }
 
 llama_memory_recurrent * llama_memory_hybrid::staged() {
-    // state_write: under LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY only the recurrent memory is written
+    // decline staging whenever attention or indexer caches emit partial-state bytes
+    if (!llama_memory_hybrid_skip_attn(LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        if (mem_attn->get_swa_type() != LLAMA_SWA_TYPE_NONE ||
+            (mem_idx && mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE)) {
+            return nullptr;
+        }
+    }
     return mem_recr->staged();
 }
 

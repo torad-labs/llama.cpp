@@ -2980,6 +2980,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!graph_reuse_disable && gf_res_prev_active == res && res->same_shape(gparams)) {
         reuse   = res->can_reuse(gparams);
         refused = !reuse;
+        if (reuse) {
+            ggml_backend_sched_set_no_capture(sched_gf, res->get_gf(), false);
+        }
     }
     for (size_t i = 0; !reuse && use_slots && i < graph_slots.size(); ++i) {
         auto & slot = graph_slots[i];

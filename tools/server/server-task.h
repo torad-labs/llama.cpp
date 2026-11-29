@@ -178,6 +178,7 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
+    bool deferred_need_children = false; // parent pinned to a free slot waiting for child slots
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;

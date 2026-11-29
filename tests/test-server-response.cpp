@@ -329,51 +329,61 @@ bool test_prompt_budget() {
 }
 
 // Deferred task ordering: re-deferred waiters keep ascending id order, named-slot waiters
-// do not block unnamed waiters for other slots, and min_task_id advances within one wakeup pass.
+// do not block unnamed waiters for other slots, skip_ids does not skip older unnamed work,
+// and parents waiting for child slots are reconsidered on any slot release.
 bool test_deferred_queue_wakeup() {
     server_queue q;
-    std::vector<int> processed;
-    q.on_new_task([&](server_task && task, bool) {
-        processed.push_back(task.id);
-        return true;
-    });
-    q.on_update_slots([]() {});
 
-    auto make_task = [](int id, int id_slot) {
+    auto make_task = [](int id, int id_slot, bool need_children = false) {
         server_task t(SERVER_TASK_TYPE_COMPLETION);
         t.id = id;
         t.id_slot = id_slot;
+        t.deferred_need_children = need_children;
         return t;
     };
 
-    // Defer out of order: named slot 5 (id=10), unnamed (id=30), unnamed (id=20).
-    q.defer(make_task(10, 5));
+    // Defer out of order: named slot 5 (id=40), unnamed (id=30), unnamed (id=20).
+    q.defer(make_task(40, 5));
     q.defer(make_task(30, -1));
     q.defer(make_task(20, -1));
 
-    // Slot 7 ready: skips named slot 5, pops oldest unnamed (id=20).
-    if (!q.pop_deferred_task(7, -1)) {
-        return fail("expected unnamed waiter for slot 7");
+    // Slot 5 ready: tries newer named task (id=40) first; if id=40 re-defers and is skipped,
+    // older unnamed task (id=20) must still be popped next.
+    std::unordered_set<int> skip;
+    int popped = -1;
+    if (!q.pop_deferred_task(5, &skip, &popped) || popped != 40) {
+        return fail("expected named waiter id=40 for slot 5");
     }
-    // Simulate id=20 re-deferring and advancing min_task_id=20 for slot 7 -> pops id=30.
+    q.defer(make_task(40, 5));
+    skip.insert(40);
+    if (!q.pop_deferred_task(5, &skip, &popped) || popped != 20) {
+        return fail("expected older unnamed waiter id=20 after skipping named id=40");
+    }
     q.defer(make_task(20, -1));
-    if (!q.pop_deferred_task(7, 20)) {
-        return fail("expected next unnamed waiter after min_task_id=20");
+    skip.insert(20);
+    if (!q.pop_deferred_task(5, &skip, &popped) || popped != 30) {
+        return fail("expected unnamed waiter id=30 after skipping id=40 and id=20");
     }
-    // No unnamed waiter past id=30.
-    if (q.pop_deferred_task(7, 30)) {
-        return fail("unexpected waiter popped past id=30");
+    skip.insert(30);
+    if (q.pop_deferred_task(5, &skip, &popped)) {
+        return fail("unexpected waiter popped after exhausting skip set");
     }
-    // Slot 5 ready: pops named slot 5 waiter (id=10), leaving id=20 deferred.
-    if (!q.pop_deferred_task(5, -1)) {
-        return fail("expected named waiter for slot 5");
+
+    // Named parent pinned to slot 0 waiting on child slots is reconsidered when slot 1 frees.
+    q.defer(make_task(15, 0, true));
+    skip.clear();
+    if (!q.pop_deferred_task(1, &skip, &popped) || popped != 15) {
+        return fail("expected child-waiting parent id=15 on release of slot 1");
     }
-    if (q.queue_tasks_deferred_size() != 1) {
-        return fail("expected exactly one deferred waiter remaining");
+    // Re-deferred unnamed id=20 and named id=40 remain.
+    if (q.queue_tasks_deferred_size() != 2) {
+        return fail("expected two deferred waiters remaining");
     }
-    // Next ready slot pops re-deferred id=20.
-    if (!q.pop_deferred_task(9, -1) || q.queue_tasks_deferred_size() != 0) {
-        return fail("re-deferred waiter was lost");
+    if (!q.pop_deferred_task(9, &skip, &popped) || popped != 20) {
+        return fail("expected re-deferred unnamed waiter id=20");
+    }
+    if (!q.pop_deferred_task(5, &skip, &popped) || popped != 40 || q.queue_tasks_deferred_size() != 0) {
+        return fail("expected final named waiter id=40");
     }
     return true;
 }

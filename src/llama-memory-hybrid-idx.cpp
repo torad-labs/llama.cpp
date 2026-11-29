@@ -259,6 +259,14 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     }
 }
 
+llama_memory_recurrent * llama_memory_hybrid_idx::staged() {
+    if (mem_idx && (ggml_env_switch("LLAMA_KV_PARTIAL_STATE_LEGACY") ||
+            mem_idx->get_swa_type() != LLAMA_SWA_TYPE_NONE)) {
+        return nullptr;
+    }
+    return llama_memory_hybrid::staged();
+}
+
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike

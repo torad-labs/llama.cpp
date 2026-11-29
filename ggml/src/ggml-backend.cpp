@@ -1327,6 +1327,8 @@ struct ggml_backend_sched {
     uint8_t             * staged_bytes;
     size_t                n_staged_bytes;
     size_t                staged_bytes_cap;
+    bool                  staged_cross_sync[GGML_SCHED_MAX_BACKENDS];
+    int                   staged_active_slot;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2383,6 +2385,18 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+        // wait for any staged async upload on the input's owning backend before copying cross-backend
+        const int input_backend_id = tensor_backend_id(input);
+        if (input_backend_id >= 0 && input_backend_id != split_backend_id &&
+                sched->staged_cross_sync[input_backend_id]) {
+            auto & st = sched->staging[input_backend_id][sched->staged_active_slot];
+            if (st.event != NULL && st.recorded) {
+                ggml_backend_event_synchronize(st.event);
+            } else {
+                ggml_backend_synchronize(input_backend);
+            }
+            sched->staged_cross_sync[input_backend_id] = false;
+        }
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
@@ -2488,6 +2502,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     // the bytes each backend stages in this compute, and how far its slot is filled
     const int staging_slot = sched->staging_slot;
     sched->staging_slot ^= 1;
+    sched->staged_active_slot = staging_slot;
+    memset(sched->staged_cross_sync, 0, sizeof(sched->staged_cross_sync));
     size_t staging_size[GGML_SCHED_MAX_BACKENDS] = { 0 };
     size_t staging_used[GGML_SCHED_MAX_BACKENDS] = { 0 };
     if (sched->async_inputs) {
@@ -2559,6 +2575,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (staged_b) {
                 ggml_backend_event_record(sched->staging[b][staging_slot].event, backend);
                 sched->staging[b][staging_slot].recorded = true;
+                sched->staged_cross_sync[b] = true;
             }
         }
         sched->n_staged_writes = 0;
@@ -3015,6 +3032,40 @@ ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched,
     return sched->backends[backend_index];
 }
 
+static void ggml_backend_sched_flush_staged_tensor_sync(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+    if (sched == NULL || sched->n_staged_writes == 0 || tensor == NULL) {
+        return;
+    }
+    int out = 0;
+    for (int i = 0; i < sched->n_staged_writes; i++) {
+        const auto & w = sched->staged_writes[i];
+        if (w.tensor == tensor) {
+            ggml_backend_tensor_set(w.tensor, sched->staged_bytes + w.data_off, w.tensor_off, w.size);
+        } else {
+            if (out != i) {
+                sched->staged_writes[out] = w;
+            }
+            out++;
+        }
+    }
+    sched->n_staged_writes = out;
+    if (out == 0) {
+        sched->n_staged_bytes = 0;
+    }
+}
+
+void ggml_backend_sched_set_no_capture(ggml_backend_sched_t sched, struct ggml_cgraph * graph, bool no_capture) {
+    if (graph != NULL) {
+        ggml_graph_set_no_capture(graph, no_capture);
+    }
+    if (sched != NULL) {
+        sched->graph.no_capture = no_capture;
+        for (int i = 0; i < sched->n_splits; i++) {
+            sched->splits[i].graph.no_capture = no_capture;
+        }
+    }
+}
+
 void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggml_tensor * tensor,
         const void * data, size_t offset, size_t size) {
     if (size == 0) {
@@ -3023,11 +3074,13 @@ void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggm
     if (sched == NULL || !sched->async_inputs || !sched->is_alloc ||
             tensor == NULL || tensor->buffer == NULL || ggml_backend_buffer_is_host(tensor->buffer) ||
             size > GGML_SCHED_STAGING_MAX_INPUT) {
+        ggml_backend_sched_flush_staged_tensor_sync(sched, tensor);
         ggml_backend_tensor_set(tensor, data, offset, size);
         return;
     }
     const size_t hash_pos = ggml_hash_find(&sched->hash_set, tensor);
     if (hash_pos == GGML_HASHSET_FULL || !ggml_bitset_get(sched->hash_set.used, hash_pos)) {
+        ggml_backend_sched_flush_staged_tensor_sync(sched, tensor);
         ggml_backend_tensor_set(tensor, data, offset, size);
         return;
     }
@@ -3035,6 +3088,7 @@ void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggm
     if (backend_id < 0 || backend_id >= sched->n_backends || sched->staging_off[backend_id] ||
             sched->backends[backend_id]->iface.set_tensor_async == NULL ||
             sched->bufts[backend_id] != ggml_backend_buffer_get_type(tensor->buffer)) {
+        ggml_backend_sched_flush_staged_tensor_sync(sched, tensor);
         ggml_backend_tensor_set(tensor, data, offset, size);
         return;
     }
@@ -3042,6 +3096,7 @@ void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggm
         const size_t new_cap = std::max<size_t>(sched->staged_bytes_cap * 2, std::max<size_t>(sched->n_staged_bytes + size, 4096));
         auto * pnew = (uint8_t *) realloc(sched->staged_bytes, new_cap);
         if (pnew == NULL) {
+            ggml_backend_sched_flush_staged_tensor_sync(sched, tensor);
             ggml_backend_tensor_set(tensor, data, offset, size);
             return;
         }
@@ -3053,6 +3108,7 @@ void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggm
         auto * pnew = (struct ggml_backend_sched::staged_write *) realloc(
             sched->staged_writes, (size_t) new_cap * sizeof(struct ggml_backend_sched::staged_write));
         if (pnew == NULL) {
+            ggml_backend_sched_flush_staged_tensor_sync(sched, tensor);
             ggml_backend_tensor_set(tensor, data, offset, size);
             return;
         }

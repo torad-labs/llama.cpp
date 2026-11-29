@@ -3641,11 +3641,29 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_ubatch        = 64;
     ctx_params.n_rs_seq        = n_draft_max;
 
+    const char * prev_stage = getenv("LLAMA_RS_STAGE_ROWS");
+    const std::string saved_stage = prev_stage ? prev_stage : "";
+    const bool had_stage = prev_stage != nullptr;
+#ifdef _WIN32
+    _putenv_s("LLAMA_RS_STAGE_ROWS", "2");
+#else
+    setenv("LLAMA_RS_STAGE_ROWS", "2", 1);
+#endif
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+#ifdef _WIN32
+    _putenv_s("LLAMA_RS_STAGE_ROWS", had_stage ? saved_stage.c_str() : "");
+#else
+    if (had_stage) {
+        setenv("LLAMA_RS_STAGE_ROWS", saved_stage.c_str(), 1);
+    } else {
+        unsetenv("LLAMA_RS_STAGE_ROWS");
+    }
+#endif
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
 
+    bool checked_staged = false;
     common_batch batch(lctx.get());
     for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
         batch.add(tokens[pos], pos, 0, false);
@@ -3673,6 +3691,25 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
 
         if (!llama_memory_seq_rm(llama_get_memory(lctx.get()), 0, pos + 1, -1)) {
             throw std::runtime_error("failed to reject the drafts");
+        }
+        if (!checked_staged && n_draft > 0) {
+            const size_t psize = llama_state_seq_get_size_ext(lctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            std::vector<uint8_t> pref(psize), pstaged(psize);
+            int32_t srow = -1;
+            if (llama_state_seq_get_data_ext(lctx.get(), pref.data(), psize, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != psize ||
+                    llama_state_seq_get_data_staged(lctx.get(), pstaged.data(), psize, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, &srow) != psize) {
+                throw std::runtime_error("staged partial state size mismatch after rollback");
+            }
+            if (llama_state_staged_rows(lctx.get()) > 0) {
+                if (srow < 0) {
+                    throw std::runtime_error("expected staged row for PLE rollback checkpoint");
+                }
+                llama_state_staged_wait(lctx.get(), srow);
+            }
+            if (pref != pstaged) {
+                throw std::runtime_error("staged PLE rollback checkpoint bytes differ from sync partial state");
+            }
+            checked_staged = true;
         }
     }
 
