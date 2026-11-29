@@ -25,6 +25,7 @@
 #include "speculative.h"
 #include "../src/llama-context.h"
 #include "../src/llama-model.h"
+#include "../src/llama-state-async.h"
 #include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
@@ -183,6 +184,220 @@ float largest(const std::vector<float> & values) {
     return ret;
 }
 
+void check_async_state_churn(llama_context * ctx, size_t seed) {
+    constexpr llama_seq_id n_seqs = 3;
+    constexpr llama_pos n_tokens = 160;
+    constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_NONE;
+    std::array<std::vector<uint8_t>, n_seqs> sync, async, restored;
+    record discarded;
+    size_t bytes = 0;
+    for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+        decode_span(ctx, get_tokens(n_tokens, 128, seed + seq), 0, seq, discarded);
+        const size_t size = llama_state_seq_get_size(ctx, seq);
+        sync[seq].resize(size);
+        async[seq].resize(size);
+        restored[seq].resize(size);
+        bytes += size;
+    }
+
+    const auto save = [&](bool queued) {
+        const int64_t start = ggml_time_us();
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            auto & dst = queued ? async[seq] : sync[seq];
+            const size_t size = (queued ? llama_state_seq_get_data_async : llama_state_seq_get_data_ext)(
+                    ctx, dst.data(), dst.size(), seq, flags);
+            if (!size || size != dst.size()) {
+                llama_state_seq_async_wait(ctx, -1);
+                throw std::runtime_error("inkling2: could not save sequence " + std::to_string(seq));
+            }
+        }
+        if (queued) {
+            llama_state_seq_async_wait(ctx, -1);
+        }
+        return ggml_time_us() - start;
+    };
+    const int64_t save_sync_us = save(false);
+    const int64_t save_async_us = save(true);
+    if (sync != async) {
+        throw std::runtime_error("inkling2: queued saves differ from sync saves");
+    }
+
+    const auto restore = [&](bool queued, record & next) {
+        llama_memory_clear(llama_get_memory(ctx), false);
+        const int64_t start = ggml_time_us();
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            const auto & src = async[seq];
+            const size_t size = (queued ? llama_state_seq_set_data_async : llama_state_seq_set_data_ext)(
+                    ctx, src.data(), src.size(), seq, flags);
+            if (size != src.size()) {
+                llama_state_seq_async_wait(ctx, -1);
+                throw std::runtime_error("inkling2: could not restore sequence " + std::to_string(seq));
+            }
+        }
+        if (queued) {
+            llama_state_seq_async_wait(ctx, -1);
+        }
+        const int64_t elapsed = ggml_time_us() - start;
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            auto & dst = queued ? sync[seq] : restored[seq];
+            if (llama_state_seq_get_data(ctx, dst.data(), dst.size(), seq) != dst.size() ||
+                    (queued && dst != restored[seq])) {
+                throw std::runtime_error("inkling2: queued restore differs from sync for sequence " + std::to_string(seq));
+            }
+        }
+        std::vector<std::array<int32_t, 3>> rows;
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            rows.push_back({get_tokens(1, 128, seed + n_seqs + seq)[0], n_tokens, seq});
+        }
+        decode(ctx, rows, next);
+        return elapsed;
+    };
+    record sync_next, async_next;
+    const int64_t restore_sync_us = restore(false, sync_next);
+    const int64_t restore_async_us = restore(true, async_next);
+    if (!(nmse(sync_next.logits, async_next.logits) <= tolerance)) {
+        throw std::runtime_error("inkling2: queued restores changed continuation logits");
+    }
+
+    const auto gb_s = [bytes](int64_t us) { return double(bytes) / (1000.0 * std::max<int64_t>(us, 1)); };
+    fprintf(stderr, "inkling2 split state (%d jobs, %zu bytes): D2H sync %.3f vs lanes %.3f GB/s; H2D sync %.3f vs lanes %.3f GB/s\n",
+            n_seqs, bytes, gb_s(save_sync_us), gb_s(save_async_us), gb_s(restore_sync_us), gb_s(restore_async_us));
+}
+
+void bench_split_state(const std::vector<ggml_backend_dev_t> & devs, size_t mib) {
+    constexpr int64_t width = 1024;
+    constexpr int64_t layer_rows = 32768;
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, width);
+    size_t rows_left = (mib*1024*1024 + row_bytes - 1)/row_bytes;
+    const size_t bytes = rows_left*row_bytes;
+    const size_t n_tensors = (rows_left + layer_rows - 1)/layer_rows;
+    size_t ranks = devs.size();
+    if (width % (ranks*ggml_blck_size(GGML_TYPE_Q4_0)) != 0) {
+        throw std::runtime_error("split state bench: Q4 rows must divide evenly by rank");
+    }
+    auto * meta = ggml_backend_meta_device(const_cast<ggml_backend_dev_t *>(devs.data()), ranks,
+            [](const ggml_tensor * t, void * ud) {
+                const size_t n = *static_cast<const size_t *>(ud);
+                ggml_backend_meta_split_state s = {GGML_BACKEND_SPLIT_AXIS_0, {}, {1}, 1};
+                std::fill_n(s.ne, n, t->ne[0]/int64_t(n));
+                return s;
+            }, &ranks);
+    ggml_context_ptr ctx(ggml_init({n_tensors*ggml_tensor_overhead(), nullptr, true}));
+    std::vector<ggml_tensor *> tensors;
+    std::vector<size_t> sizes, offsets(n_tensors, 0), host_offsets;
+    size_t offset = 0;
+    while (rows_left) {
+        const size_t rows = std::min<size_t>(layer_rows, rows_left);
+        tensors.push_back(ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, width, rows));
+        sizes.push_back(rows*row_bytes);
+        host_offsets.push_back(offset);
+        offset += sizes.back();
+        rows_left -= rows;
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(meta)));
+    if (!buffer) {
+        throw std::runtime_error("split state bench: could not allocate Q4 KV rows");
+    }
+
+    std::vector<uint8_t> input(bytes), output(bytes);
+    for (size_t i = 0; i < bytes; ++i) {
+        input[i] = uint8_t(i ^ (i >> 8) ^ (i >> 22));
+    }
+    const auto plan = [&](std::vector<uint8_t> & data) {
+        std::vector<llama_state_async::copy> result;
+        for (size_t i = 0; i < n_tensors; ++i) {
+            result.push_back({tensors[i], data.data() + host_offsets[i], sizes[i], 0});
+        }
+        return result;
+    };
+    const auto save = plan(output);
+    const auto restore = plan(input);
+    llama_state_async worker;
+    const auto measure = [&](bool queued, bool write) {
+        const int64_t start = ggml_time_us();
+        if (queued) {
+            worker.submit(0, write ? restore : save, write, true);
+            worker.wait(0);
+        } else if (write) {
+            ggml_backend_tensor_set_n(tensors.data(), input.data(), offsets.data(), sizes.data(), host_offsets.data(), n_tensors);
+        } else {
+            ggml_backend_tensor_get_n(tensors.data(), output.data(), offsets.data(), sizes.data(), host_offsets.data(), n_tensors);
+        }
+        return ggml_time_us() - start;
+    };
+    const auto gb_s = [bytes](std::array<int64_t, 5> us) {
+        std::sort(us.begin(), us.end());
+        return double(bytes)/(1000.0*std::max<int64_t>(us[us.size()/2], 1));
+    };
+    std::array<int64_t, 5> h2d[2], d2h[2];
+    for (size_t run = 0; run <= h2d[0].size(); ++run) {
+        for (bool queued : {bool(run % 2), !bool(run % 2)}) {
+            for (size_t i = 0; i < bytes; i += 32) {
+                input[i] ^= 0x5a;
+                output[i] = input[i] ^ 0xff;
+            }
+            const auto put = measure(queued, true);
+            const auto get = measure(queued, false);
+            if (input != output) {
+                throw std::runtime_error("split state bench: Q4 KV bytes changed on round trip");
+            }
+            if (run) {
+                h2d[queued][run - 1] = put;
+                d2h[queued][run - 1] = get;
+            }
+        }
+    }
+    const bool cross_ok = [&]() {
+        for (bool queued : {false, true}) {
+            for (size_t i = 0; i < bytes; i += 32) {
+                input[i] ^= 0xa5;
+                output[i] = input[i] ^ 0xff;
+            }
+            measure(queued, true);
+            measure(!queued, false);
+            if (input != output) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    if (!cross_ok) {
+        throw std::runtime_error("split state bench: Q4 KV bytes differ across copy paths");
+    }
+    fprintf(stderr, "split state Q4 KV (%zu bytes, %zu ranks): D2H sync %.3f vs lanes %.3f GB/s; H2D sync %.3f vs lanes %.3f GB/s\n",
+            bytes, ranks, gb_s(d2h[0]), gb_s(d2h[1]), gb_s(h2d[0]), gb_s(h2d[1]));
+
+    ggml_tensor * child = nullptr;
+    ggml_backend_meta_read_rows(tensors[0], 0, sizes[0],
+            [](ggml_tensor * t, size_t, size_t, size_t, size_t, size_t, size_t, void * ud) {
+                auto & first = *static_cast<ggml_tensor **>(ud);
+                if (!first) {
+                    first = t;
+                }
+            }, &child);
+    const size_t raw_bytes = std::min<size_t>(4*1024*1024, ggml_nbytes(child));
+    const auto buft = ggml_backend_dev_host_buffer_type(devs.front());
+    ggml_backend_buffer_ptr raw(buft ? ggml_backend_buft_alloc_buffer(buft, raw_bytes) : nullptr);
+    auto * slab = raw ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(raw.get())) : output.data();
+    memcpy(slab, input.data(), raw_bytes);
+    const auto raw_rate = [&](bool write) {
+        const int64_t start = ggml_time_us();
+        constexpr size_t n = 64;
+        for (size_t i = 0; i < n; ++i) {
+            if (write) {
+                ggml_backend_tensor_set(child, slab, 0, raw_bytes);
+            } else {
+                ggml_backend_tensor_get(child, slab, 0, raw_bytes);
+            }
+        }
+        return double(n*raw_bytes)/(1000.0*std::max<int64_t>(ggml_time_us() - start, 1));
+    };
+    const double raw_h2d = raw_rate(true);
+    const double raw_d2h = raw_rate(false);
+    fprintf(stderr, "split state raw %s (%zu-byte window): D2H %.3f GB/s; H2D %.3f GB/s\n",
+            raw && ggml_backend_buffer_get_type(raw.get()) == buft ? "pinned" : "pageable", raw_bytes, raw_d2h, raw_h2d);
+}
+
 using inkling_case = std::function<void(llama_context *, record &)>;
 
 struct case_def {
@@ -219,7 +434,7 @@ std::map<std::string, case_def> cases(size_t seed, const std::vector<ggml_backen
         read_state(ctx, 0, out);
         read_state(ctx, 1, out);
     }};
-    ret["state"] = {{70, 2, 0}, [=](llama_context * ctx, record & out) {
+    ret["state"] = {{70, 3, 0}, [=](llama_context * ctx, record & out) {
         decode_span(ctx, tokens(n_prompt, 0), 0, 0, out);
         std::vector<uint8_t> whole(llama_state_get_size(ctx));
         std::vector<uint8_t> seq(llama_state_seq_get_size(ctx, 0));
@@ -389,6 +604,17 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
         fprintf(stderr, "inkling2 split %s: a tensor split needs two ranks, %zu given\n", name.c_str(), devs.size());
         return 1;
     }
+    if (name == "state") {
+        if (const char * mib_arg = getenv("LLAMA_TEST_SPLIT_STATE_MIB")) {
+            size_t end = 0;
+            const auto mib = std::stoul(mib_arg, &end);
+            if (mib == 0 || mib > 1024 || mib_arg[end] != '\0') {
+                throw std::runtime_error("LLAMA_TEST_SPLIT_STATE_MIB must be from 1 to 1024");
+            }
+            bench_split_state(devs, mib);
+            return 0;
+        }
+    }
     if (name == "compact-greedy") {
         return compact_greedy(seed, devs) ? 0 : 1;
     }
@@ -451,6 +677,10 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
         }
         auto ctx = make_context(split.get(), it->second.shape, banks ? &actual : nullptr);
         it->second.run(ctx.get(), actual);
+        if (name == "state") {
+            llama_memory_clear(llama_get_memory(ctx.get()), false);
+            check_async_state_churn(ctx.get(), seed);
+        }
     }
     bool ok = expected.logits.size() == actual.logits.size() && !expected.logits.empty() &&
             expected.states.size() == actual.states.size() && !expected.states.empty();

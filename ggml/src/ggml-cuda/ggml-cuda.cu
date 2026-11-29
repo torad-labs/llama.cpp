@@ -13893,8 +13893,67 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static bool ggml_backend_cuda_supports_expert_partition() { return true; }
 
+static ggml_backend_dev_t ggml_backend_cuda_get_physical_device(ggml_backend_dev_t dev) {
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_backend_reg_dev_get(dev->reg, ggml_cuda_get_physical_device(ctx->device));
+}
+
+static bool ggml_backend_cuda_copy_split_rows(ggml_backend_t backend, ggml_backend_buffer_t staging, void * host,
+        ggml_tensor * const * tensors, const size_t * offsets, const size_t * widths, const size_t * pitches,
+        size_t count, size_t rows, size_t stride, bool write) {
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+
+    if (!host) {
+        for (size_t i = 0; i < count; ++i) {
+            auto * tensor = tensors[i];
+            auto * buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+            if (!ggml_backend_buffer_is_cuda(buf) || ggml_cuda_buffer_is_host_mapped(tensor)) {
+                return false;
+            }
+            const auto * child = static_cast<const ggml_backend_cuda_buffer_context *>(buf->context);
+            if (ggml_cuda_get_physical_device(child->device) != ggml_cuda_get_physical_device(ctx->device)) {
+                return false;
+            }
+            if (write) {
+                ggml_cuda_q8_register(buf, tensor);
+            }
+            if (ggml_cuda_q8_layout_of(tensor).base) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    auto * scratch = static_cast<char *>(ggml_backend_buffer_get_base(staging));
+    const auto stream = ctx->stream();
+    const size_t bytes = rows*stride;
+    if (write) {
+        CUDA_CHECK(cudaMemcpyAsync(scratch, host, bytes, cudaMemcpyHostToDevice, stream));
+    }
+    for (size_t i = 0, at = 0; i < count; ++i) {
+        auto * tensor = static_cast<char *>(tensors[i]->data) + offsets[i];
+        if (write) {
+            CUDA_CHECK(cudaMemcpy2DAsync(tensor, pitches[i], scratch + at, stride, widths[i], rows, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpy2DAsync(scratch + at, stride, tensor, pitches[i], widths[i], rows, cudaMemcpyDeviceToDevice, stream));
+        }
+        at += widths[i];
+    }
+    if (!write) {
+        CUDA_CHECK(cudaMemcpyAsync(host, scratch, bytes, cudaMemcpyDeviceToHost, stream));
+    }
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_copy_split_rows") == 0) {
+        return (void *) ggml_backend_cuda_copy_split_rows;
+    }
+    if (strcmp(name, "ggml_backend_dev_get_physical_device") == 0) {
+        return (void *) ggml_backend_cuda_get_physical_device;
+    }
     if (strcmp(name, "ggml_backend_dev_mapped_buffer_type") == 0) {
         return (void *) ggml_backend_cuda_mapped_buffer_type;
     }
