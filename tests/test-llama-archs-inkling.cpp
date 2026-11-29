@@ -183,6 +183,86 @@ float largest(const std::vector<float> & values) {
     return ret;
 }
 
+void check_async_state_churn(llama_context * ctx, size_t seed) {
+    constexpr llama_seq_id n_seqs = 3;
+    constexpr llama_pos n_tokens = 160;
+    constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_NONE;
+    std::array<std::vector<uint8_t>, n_seqs> sync, async, restored;
+    record discarded;
+    size_t bytes = 0;
+    for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+        decode_span(ctx, get_tokens(n_tokens, 128, seed + seq), 0, seq, discarded);
+        const size_t size = llama_state_seq_get_size(ctx, seq);
+        sync[seq].resize(size);
+        async[seq].resize(size);
+        restored[seq].resize(size);
+        bytes += size;
+    }
+
+    const auto save = [&](bool queued) {
+        const int64_t start = ggml_time_us();
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            auto & dst = queued ? async[seq] : sync[seq];
+            const size_t size = (queued ? llama_state_seq_get_data_async : llama_state_seq_get_data_ext)(
+                    ctx, dst.data(), dst.size(), seq, flags);
+            if (!size || size != dst.size()) {
+                llama_state_seq_async_wait(ctx, -1);
+                throw std::runtime_error("inkling2: could not save sequence " + std::to_string(seq));
+            }
+        }
+        if (queued) {
+            llama_state_seq_async_wait(ctx, -1);
+        }
+        return ggml_time_us() - start;
+    };
+    const int64_t save_sync_us = save(false);
+    const int64_t save_async_us = save(true);
+    if (sync != async) {
+        throw std::runtime_error("inkling2: queued saves differ from sync saves");
+    }
+
+    const auto restore = [&](bool queued, record & next) {
+        llama_memory_clear(llama_get_memory(ctx), false);
+        const int64_t start = ggml_time_us();
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            const auto & src = async[seq];
+            const size_t size = (queued ? llama_state_seq_set_data_async : llama_state_seq_set_data_ext)(
+                    ctx, src.data(), src.size(), seq, flags);
+            if (size != src.size()) {
+                llama_state_seq_async_wait(ctx, -1);
+                throw std::runtime_error("inkling2: could not restore sequence " + std::to_string(seq));
+            }
+        }
+        if (queued) {
+            llama_state_seq_async_wait(ctx, -1);
+        }
+        const int64_t elapsed = ggml_time_us() - start;
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            auto & dst = queued ? sync[seq] : restored[seq];
+            if (llama_state_seq_get_data(ctx, dst.data(), dst.size(), seq) != dst.size() ||
+                    (queued && dst != restored[seq])) {
+                throw std::runtime_error("inkling2: queued restore differs from sync for sequence " + std::to_string(seq));
+            }
+        }
+        std::vector<std::array<int32_t, 3>> rows;
+        for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+            rows.push_back({get_tokens(1, 128, seed + n_seqs + seq)[0], n_tokens, seq});
+        }
+        decode(ctx, rows, next);
+        return elapsed;
+    };
+    record sync_next, async_next;
+    const int64_t restore_sync_us = restore(false, sync_next);
+    const int64_t restore_async_us = restore(true, async_next);
+    if (!(nmse(sync_next.logits, async_next.logits) <= tolerance)) {
+        throw std::runtime_error("inkling2: queued restores changed continuation logits");
+    }
+
+    const auto gb_s = [bytes](int64_t us) { return double(bytes) / (1000.0 * std::max<int64_t>(us, 1)); };
+    fprintf(stderr, "inkling2 split state (%d jobs, %zu bytes): D2H sync %.3f vs lanes %.3f GB/s; H2D sync %.3f vs lanes %.3f GB/s\n",
+            n_seqs, bytes, gb_s(save_sync_us), gb_s(save_async_us), gb_s(restore_sync_us), gb_s(restore_async_us));
+}
+
 using inkling_case = std::function<void(llama_context *, record &)>;
 
 struct case_def {
@@ -219,7 +299,7 @@ std::map<std::string, case_def> cases(size_t seed, const std::vector<ggml_backen
         read_state(ctx, 0, out);
         read_state(ctx, 1, out);
     }};
-    ret["state"] = {{70, 2, 0}, [=](llama_context * ctx, record & out) {
+    ret["state"] = {{70, 3, 0}, [=](llama_context * ctx, record & out) {
         decode_span(ctx, tokens(n_prompt, 0), 0, 0, out);
         std::vector<uint8_t> whole(llama_state_get_size(ctx));
         std::vector<uint8_t> seq(llama_state_seq_get_size(ctx, 0));
@@ -451,6 +531,10 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
         }
         auto ctx = make_context(split.get(), it->second.shape, banks ? &actual : nullptr);
         it->second.run(ctx.get(), actual);
+        if (name == "state") {
+            llama_memory_clear(llama_get_memory(ctx.get()), false);
+            check_async_state_churn(ctx.get(), seed);
+        }
     }
     bool ok = expected.logits.size() == actual.logits.size() && !expected.logits.empty() &&
             expected.states.size() == actual.states.size() && !expected.states.empty();
