@@ -10,6 +10,8 @@ measured on NVIDIA RTX 50-series cards. It also carries the PQ and PTQ ternary f
 [PrismML's llama.cpp](https://github.com/PrismML-Eng/llama.cpp), so PrismML's Bonsai models
 load here.
 
+Built by [Torad Labs](https://torad.ai/), this fork is the basis for the [Bonsai serving write-up](https://torad.ai/posts/bonsai-27b-16gb/) and the [model serving measurements](https://torad.ai/private-inference#models).
+
 On one 16 GB card, [Ternary Bonsai 2 27B](docs/torad/bonsai-27b/README.md) decodes at
 67.3 tok/s at 131K context, where PrismML's release does 35.5, and at 104.8 tok/s served with
 its draft head.
