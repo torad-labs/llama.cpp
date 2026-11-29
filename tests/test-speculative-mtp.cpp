@@ -2868,6 +2868,43 @@ static bool test_dspark_adaptive(llama_model *) {
                 return fail("cleanly-timed incumbent blocked upward promotion when upward probes were mixed");
             }
         }
+        // Mixed n-gram + DSpark traffic where server pads DSpark d=3 probe to 7 rows (with extra pad hit)
+        {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            const std::vector<llama_seq_id> m = { 0 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            for (int r = 0; r < 120; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                c.observe_accept(0, d, d, 0, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 1) return fail("padded-probe test did not settle at d=1");
+            for (int r = 0; r < 300; ++r) {
+                if (d >= 3) {
+                    // slot 0 padded to 8 rows alongside slot 1 (7-tok n-gram); server reports 4 accepted (3 real + 1 pad)
+                    std::vector<llama_seq_id> rows;
+                    rows.insert(rows.end(), 8, 0);
+                    rows.insert(rows.end(), 8, 1);
+                    c.observe_verify(rows, false);
+                    c.observe_accept(0, d, d, d + 1, false, false);
+                    now += 90.0;
+                } else {
+                    c.observe_verify(verify_rows(m, d), false);
+                    c.observe_accept(0, d, d, 0, false, false);
+                    now += 30.0;
+                }
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] < 3) {
+                return fail("padded DSpark probe failed to record yield and promote d=3");
+            }
+            if (c.rung_expected_tokens(1) > 4.01) {
+                return fail("padded DSpark probe inflated d=3 expected tokens past real proposal count");
+            }
+        }
     }
 
     // 3-of-4 mixed traffic with clean upward probes: sparse probe yield must accumulate and hold d=3 without oscillating

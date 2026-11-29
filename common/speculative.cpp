@@ -2234,9 +2234,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             last_checked[seq_id] = 0;
             verify_passes[seq_id] = 0;
             verified_rows[seq_id] = 0;
+            // server padding adds rows past drafted; keep real drafted count for yield while clamping checked prefix
             const int32_t eff_checked = std::min(checked, actual_drafted);
-            const int32_t eff_drafted = actual_drafted == drafted ? drafted : std::max(drafted, actual_drafted);
-            depth_ctrl.observe_accept(seq_id, eff_drafted, eff_checked, (int32_t) n_accepted, is_replay, is_other);
+            depth_ctrl.observe_accept(seq_id, drafted, eff_checked, (int32_t) n_accepted, is_replay, is_other);
         }
     }
 
