@@ -82,9 +82,10 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(float);
 
-    const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
-    const int     n_cols    = d_conv - 1 + split_n_t;
-    const int     n_rows    = (int) min((int64_t) split_d_inner, nr - bidy * (int64_t) split_d_inner); // the block's channels
+    const int64_t local_n_t  = min(split_n_t, n_t - bidz * split_n_t);
+    const int     n_cols     = d_conv - 1 + split_n_t;
+    const int     n_rows     = (int) min((int64_t) split_d_inner, nr - bidy * (int64_t) split_d_inner); // the block's channels
+    const int     valid_cols = (int) (d_conv - 1 + local_n_t);
 
     extern __shared__ float smem[];
 
@@ -94,7 +95,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
     int col = tid % load_cols;
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
-        if (row < n_rows) {
+        if (row < n_rows && col < valid_cols) {
             smem[row * n_cols + col] = x_block[row * stride_x + col];
         }
 
@@ -556,10 +557,11 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
         case 3:  launch_kernel(std::integral_constant<int, 3 >{}); break;
         case 4:  launch_kernel(std::integral_constant<int, 4 >{}); break;
         case 5:  launch_kernel(std::integral_constant<int, 5 >{}); break;
+        case 6:  launch_kernel(std::integral_constant<int, 6 >{}); break;
         case 7:  launch_kernel(std::integral_constant<int, 7 >{}); break;
         case 9:  launch_kernel(std::integral_constant<int, 9 >{}); break;
         case 15: launch_kernel(std::integral_constant<int, 15>{}); break;
-        default: GGML_ABORT("Only support kernel sizes 2, 3, 4, 5, 7, 9, 15 right now.");
+        default: GGML_ABORT("Only support kernel sizes 2, 3, 4, 5, 6, 7, 9, 15 right now.");
     }
 }
 

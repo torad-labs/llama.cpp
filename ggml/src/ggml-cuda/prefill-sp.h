@@ -22,8 +22,8 @@ void ggml_cuda_prefill_sp_q8_1_dequantize(cudaStream_t stream, const void * src,
 // The payload of ne F32 values: one 36-byte block every 32 values.
 size_t ggml_cuda_prefill_sp_q8_1_bytes(int64_t ne);
 
-// Per-device staging payload for ne values, kept for the process so a captured step allocates nothing: on a capturing
-// stream only an existing buffer is returned, else nullptr and the caller keeps the stock F32 path. The cache grows
-// (cudaMalloc) only outside capture and never shrinks. The buffer holds whatever the caller wrote; zero the parts
-// outside the rank's own before an OR-gather.
-void * ggml_cuda_prefill_sp_q8_1_staging(int device, int64_t ne, cudaStream_t stream, int rank = 0);
+// Per-communicator, per-device staging payload for ne values, kept until the communicator is freed so a captured
+// step allocates nothing: on a capturing stream only an existing buffer is returned, else nullptr and the caller keeps
+// the stock F32 path. The buffer holds whatever the caller wrote; zero the parts outside the rank's own before an OR-gather.
+void * ggml_cuda_prefill_sp_q8_1_staging(int device, int64_t ne, cudaStream_t stream, int rank = 0, const void * owner = nullptr);
+void   ggml_cuda_prefill_sp_q8_1_staging_free(const void * owner);

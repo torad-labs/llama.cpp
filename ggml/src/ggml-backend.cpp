@@ -3056,10 +3056,35 @@ static void ggml_backend_sched_flush_staged_tensor_sync(ggml_backend_sched_t sch
     if (sched == NULL || sched->n_staged_writes == 0 || tensor == NULL) {
         return;
     }
+    const int n = sched->n_staged_writes;
+    std::vector<uint8_t> flush(n, 0);
+    bool any = false;
+    // Backward transitive closure: any earlier staged write overlapping a flushed write must
+    // also flush in order so deferred submission cannot overwrite a newer write.
+    for (int i = n - 1; i >= 0; i--) {
+        const auto & wi = sched->staged_writes[i];
+        bool hit = ggml_staged_write_overlaps(wi, tensor, offset, size);
+        for (int j = i + 1; !hit && j < n; j++) {
+            if (!flush[j]) {
+                continue;
+            }
+            const auto & wj = sched->staged_writes[j];
+            if (ggml_staged_write_overlaps(wi, wj.tensor, wj.tensor_off, wj.size)) {
+                hit = true;
+            }
+        }
+        if (hit) {
+            flush[i] = 1;
+            any = true;
+        }
+    }
+    if (!any) {
+        return;
+    }
     int out = 0;
-    for (int i = 0; i < sched->n_staged_writes; i++) {
+    for (int i = 0; i < n; i++) {
         const auto & w = sched->staged_writes[i];
-        if (ggml_staged_write_overlaps(w, tensor, offset, size)) {
+        if (flush[i]) {
             ggml_backend_tensor_set(w.tensor, sched->staged_bytes + w.data_off, w.tensor_off, w.size);
         } else {
             if (out != i) {

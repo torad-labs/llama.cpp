@@ -255,6 +255,9 @@ extern "C" {
     typedef bool   (*ggml_backend_capture_no_memory_t)(ggml_backend_t backend);
     typedef void   (*ggml_backend_capture_launch_t)(ggml_backend_t backend, void * exec);
     typedef void   (*ggml_backend_capture_free_t)(ggml_backend_t backend, void * exec);
+    // optional: monotonic counter incremented whenever the backend frees pooled memory that a retained
+    // captured graph may still reference; callers must drop retained executables on epoch change.
+    typedef uint64_t (*ggml_backend_capture_epoch_t)(ggml_backend_t backend);
 
     // The graph the backend computes after the next one, an all-reduce between them (meta backend), or NULL: a hint the
     // next graph_compute may plan with (reading ahead the weights it reads); valid until that graph_compute returns

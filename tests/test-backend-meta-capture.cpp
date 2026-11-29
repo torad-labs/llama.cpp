@@ -597,6 +597,52 @@ int main(int argc, char ** argv) {
         ggml_backend_sched_free(s_nc_cpu);
         ggml_backend_sched_free(s_nc);
     }
+    if (strncmp(ggml_backend_dev_name(gpus[0]), "CUDA", 4) == 0) {
+        auto reg = ggml_backend_dev_backend_reg(gpus[0]);
+        const auto epoch_fn = (ggml_backend_capture_epoch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_epoch");
+        const bool ok_epoch_sym = epoch_fn != nullptr;
+        printf("%s ggml_backend_capture_epoch exported on CUDA\n", ok_epoch_sym ? "ok  " : "FAIL");
+        ok = ok && ok_epoch_sym;
+
+        // Under a GGML_CUDA_NO_VMM build + TEST_LEGACY_POOL_FLUSH=1, trigger a legacy pool flush and verify meta recaptures.
+        if (ggml_env_switch("TEST_LEGACY_POOL_FLUSH") && !legacy) {
+            const int execs_before = counts.executables;
+            auto run_cel = [&](int64_t nrows, size_t reserve_bytes) {
+                ggml_context * c = ggml_init({8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+                ggml_tensor * a = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nrows);
+                ggml_tensor * b = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nrows);
+                ggml_tensor * out = ggml_cross_entropy_loss(c, a, b);
+                ggml_cgraph * gf = ggml_new_graph(c);
+                ggml_build_forward_expand(gf, out);
+                ggml_graph_set_no_capture(gf, true);
+                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, backend);
+                GGML_ASSERT(buf != nullptr);
+                ggml_backend_buffer_t filler = nullptr;
+                if (reserve_bytes > 0) {
+                    size_t free_mem = 0, total_mem = 0;
+                    ggml_backend_dev_memory(gpus[0], &free_mem, &total_mem);
+                    if (free_mem > reserve_bytes) {
+                        filler = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(gpus[0]), free_mem - reserve_bytes);
+                    }
+                }
+                GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+                ggml_backend_synchronize(backend);
+                if (filler) { ggml_backend_buffer_free(filler); }
+                ggml_backend_buffer_free(buf);
+                ggml_free(c);
+            };
+            // Seed each rank's legacy pool (~101 MiB), then leave 80 MiB free so a ~118 MiB pool alloc flushes it.
+            run_cel(24 * 1024 * 1024, 0);
+            run_cel(28 * 1024 * 1024, 80ull * 1024 * 1024);
+            // Eval 1 invalidates and runs uncaptured; Eval 2 recaptures graph 0 cleanly.
+            run(0);
+            run(0);
+            const bool ok_flush = counts.executables == execs_before + n_devices;
+            printf("%s legacy pool flush invalidated meta capture: %d new executables (%d expected)\n",
+                   ok_flush ? "ok  " : "FAIL", counts.executables - execs_before, n_devices);
+            ok = ok && ok_flush;
+        }
+    }
     if (ggml_env_switch("TEST_GLM_HC") && ggml_env_switch("GGML_CUDA_AR_HC_POST") && !legacy) {
         const bool ok_hc = n_devices == 2 ? counts.hc_fused > 0 : counts.hc_fused == 0;
         printf("%s %d collective HC consumers captured\n", ok_hc ? "ok" : "FAIL", counts.hc_fused);

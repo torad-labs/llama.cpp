@@ -826,6 +826,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
 #ifdef USE_CUDA_GRAPH
+        ctx.capture_epoch.fetch_add(1, std::memory_order_release);
         int n_captured = 0;
         for (const auto & [key, graph] : ctx.cuda_graphs) {
             n_captured += graph->instance != nullptr;
@@ -1960,8 +1961,16 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
-        if (!ggml_backend_buffer_is_cuda(src_buf)) {
+        ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
+        if (!ggml_backend_buffer_is_cuda(src_buf) || !ggml_backend_buffer_is_cuda(dst_buf)) {
             return false;
+        }
+        ggml_cuda_q8_prepare_write(dsts[i]);
+        if (ggml_cuda_buffer_is_host_mapped(srcs[i]) || ggml_cuda_buffer_is_host_mapped(dsts[i])) {
+            return false;
+        }
+        if (ggml_cuda_q8_layout_of(srcs[i]).base || ggml_cuda_q8_layout_of(dsts[i]).base) {
+            return false; // packed Q8_0 weights require canonical host fallback
         }
     }
 
@@ -12109,6 +12118,11 @@ static bool ggml_backend_cuda_capture_no_memory(ggml_backend_t backend) {
     return !cuda_ctx->cuda_graph_has_room();
 }
 
+static uint64_t ggml_backend_cuda_capture_epoch(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return cuda_ctx->capture_epoch.load(std::memory_order_acquire);
+}
+
 static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
@@ -13341,8 +13355,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return op->src[0]->ne[0] == 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[2] % 128 == 0 && op->src[4]->ne[1] == 1;
             }
         }
-        case GGML_OP_SSM_CONV:
-            return true; // any d_inner: a block of channels the last 128 do not fill is bounded
+        case GGML_OP_SSM_CONV: {
+            const int64_t nc = op->src[1]->ne[0];
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                   op->type == GGML_TYPE_F32 &&
+                   (nc == 2 || nc == 3 || nc == 4 || nc == 5 || nc == 6 || nc == 7 || nc == 9 || nc == 15);
+        }
         case GGML_OP_CONT:
             return true;
         case GGML_OP_SOFT_MAX:
@@ -13729,6 +13747,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_capture_free") == 0) {
         return (void *)ggml_backend_cuda_capture_free;
+    }
+    if (strcmp(name, "ggml_backend_capture_epoch") == 0) {
+        return (void *)ggml_backend_cuda_capture_epoch;
     }
 #endif // USE_CUDA_GRAPH
 #ifdef GGML_USE_NCCL

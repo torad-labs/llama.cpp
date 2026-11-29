@@ -945,6 +945,62 @@ static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 }
 
 
+// Overlapping staged writes A and B followed by a sync-fallback write C overlapping B (but not A)
+// must flush both A and B in order before C so deferred submission cannot overwrite B with older A.
+static test_result test_overlapping_staged_writes(ggml_backend_t backend, ggml_backend_t cpu) {
+    // Sync fallback is triggered when a write exceeds GGML_SCHED_STAGING_MAX_INPUT (1 MiB).
+    constexpr size_t n_floats = 384 * 1024; // 1.5 MiB backing tensor
+    constexpr size_t n_a      = 64 * 1024;  // [0, 64K)
+    constexpr size_t n_b_off  = 32 * 1024;  // [32K, 96K) overlaps A
+    constexpr size_t n_b      = 64 * 1024;
+    constexpr size_t n_c_off  = 64 * 1024;  // [64K, 384K) = 320K floats (> 1 MiB) overlaps B, NOT A
+    constexpr size_t n_c      = n_floats - n_c_off;
+
+    ggml_backend_t backends[] = { backend, cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true));
+
+    ggml_context_ptr ctx(ggml_init({ 16 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true }));
+    ggml_tensor * base = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_floats);
+    ggml_tensor * va   = ggml_view_1d(ctx.get(), base, n_a, 0);
+    ggml_tensor * vb   = ggml_view_1d(ctx.get(), base, n_b, n_b_off * sizeof(float));
+    ggml_tensor * vc   = ggml_view_1d(ctx.get(), base, n_c, n_c_off * sizeof(float));
+    ggml_set_input(base);
+    ggml_tensor * out = ggml_scale(ctx.get(), base, 1.0f);
+    ggml_set_output(out);
+
+    ggml_backend_sched_set_tensor_backend(sched.get(), out, backend);
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, va);
+    ggml_build_forward_expand(gf, vb);
+    ggml_build_forward_expand(gf, vc);
+    ggml_build_forward_expand(gf, out);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return TEST_FAIL;
+    }
+
+    std::vector<float> a(n_a, 1.0f);
+    std::vector<float> b(n_b, 2.0f);
+    std::vector<float> c(n_c, 3.0f);
+    ggml_backend_sched_set_tensor_staged(sched.get(), va, a.data(), 0, a.size() * sizeof(float));
+    ggml_backend_sched_set_tensor_staged(sched.get(), vb, b.data(), 0, b.size() * sizeof(float));
+    ggml_backend_sched_set_tensor_staged(sched.get(), vc, c.data(), 0, c.size() * sizeof(float));
+
+    if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+        return TEST_FAIL;
+    }
+    std::vector<float> got(n_floats, 0.0f);
+    ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+    for (size_t i = 0; i < n_floats; ++i) {
+        const float expected = i < n_b_off ? 1.0f : (i < n_c_off ? 2.0f : 3.0f);
+        if (got[i] != expected) {
+            note("overlapping staged write mismatch at %zu: got %.1f expected %.1f", i, got[i], expected);
+            return TEST_FAIL;
+        }
+    }
+    return TEST_OK;
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -995,6 +1051,11 @@ int main(int argc, char ** argv) {
                     case_begin("test_inputless_splits_scheduling      %-8s sleep_us = %6d, tensor_len = %4d", name_backend, sleep_us, tensor_len);
                     case_end(test_inputless_splits_scheduling(backend, cpu, tensor_len, sleep_us, use_device_host_buft));
                 }
+            }
+
+            if (!use_device_host_buft) {
+                case_begin("test_overlapping_staged_writes        %-8s", name_backend);
+                case_end(test_overlapping_staged_writes(backend, cpu));
             }
 
             log_maybe("\n");

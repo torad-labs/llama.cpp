@@ -78,9 +78,16 @@ size_t ggml_cuda_prefill_sp_q8_1_bytes(const int64_t ne) {
 namespace {
 
 struct prefill_sp_staging_entry {
+    const void * owner = nullptr;
     int device = -1;
     int rank = 0;
     size_t bytes = 0;
+    void * ptr = nullptr;
+};
+
+struct prefill_sp_retired_entry {
+    const void * owner = nullptr;
+    int device = -1;
     void * ptr = nullptr;
 };
 
@@ -90,8 +97,8 @@ static std::mutex & prefill_sp_staging_mutex() {
 }
 
 struct prefill_sp_staging_store {
-    std::vector<prefill_sp_staging_entry> active;
-    std::vector<std::pair<int, void *>>   retired; // kept alive so prior captured CUDA graphs never dangle
+    std::vector<prefill_sp_staging_entry>  active;
+    std::vector<prefill_sp_retired_entry>  retired; // kept alive until owner is freed so captured CUDA graphs never dangle
 
     ~prefill_sp_staging_store() {
         for (const auto & e : active) {
@@ -101,9 +108,9 @@ struct prefill_sp_staging_store {
             }
         }
         for (const auto & r : retired) {
-            if (r.second) {
-                cudaSetDevice(r.first);
-                cudaFree(r.second);
+            if (r.ptr) {
+                cudaSetDevice(r.device);
+                cudaFree(r.ptr);
             }
         }
     }
@@ -116,13 +123,13 @@ static prefill_sp_staging_store & prefill_sp_staging_cache() {
 
 } // namespace
 
-void * ggml_cuda_prefill_sp_q8_1_staging(const int device, const int64_t ne, cudaStream_t stream, const int rank) {
+void * ggml_cuda_prefill_sp_q8_1_staging(const int device, const int64_t ne, cudaStream_t stream, const int rank, const void * owner) {
     const size_t bytes = ggml_cuda_prefill_sp_q8_1_bytes(ne);
 
     std::lock_guard<std::mutex> lock(prefill_sp_staging_mutex());
     auto & store = prefill_sp_staging_cache();
     for (auto & entry : store.active) {
-        if (entry.device == device && entry.rank == rank && entry.ptr != nullptr && entry.bytes >= bytes) {
+        if (entry.owner == owner && entry.device == device && entry.rank == rank && entry.ptr != nullptr && entry.bytes >= bytes) {
             return entry.ptr;
         }
     }
@@ -135,7 +142,7 @@ void * ggml_cuda_prefill_sp_q8_1_staging(const int device, const int64_t ne, cud
 
     ggml_cuda_set_device(device);
     for (auto & entry : store.active) {
-        if (entry.device != device || entry.rank != rank) {
+        if (entry.owner != owner || entry.device != device || entry.rank != rank) {
             continue;
         }
         void * next_ptr = nullptr;
@@ -143,7 +150,7 @@ void * ggml_cuda_prefill_sp_q8_1_staging(const int device, const int64_t ne, cud
             return nullptr;
         }
         if (entry.ptr != nullptr) {
-            store.retired.emplace_back(entry.device, entry.ptr);
+            store.retired.push_back({ entry.owner, entry.device, entry.ptr });
         }
         entry.ptr = next_ptr;
         entry.bytes = bytes;
@@ -151,6 +158,7 @@ void * ggml_cuda_prefill_sp_q8_1_staging(const int device, const int64_t ne, cud
     }
 
     prefill_sp_staging_entry entry;
+    entry.owner = owner;
     entry.device = device;
     entry.rank = rank;
     if (cudaMalloc(&entry.ptr, bytes) != cudaSuccess) {
@@ -160,4 +168,31 @@ void * ggml_cuda_prefill_sp_q8_1_staging(const int device, const int64_t ne, cud
     entry.bytes = bytes;
     store.active.push_back(entry);
     return entry.ptr;
+}
+
+void ggml_cuda_prefill_sp_q8_1_staging_free(const void * owner) {
+    if (owner == nullptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(prefill_sp_staging_mutex());
+    auto & store = prefill_sp_staging_cache();
+    auto free_if = [&](auto & vec) {
+        size_t out = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (vec[i].owner == owner) {
+                if (vec[i].ptr) {
+                    cudaSetDevice(vec[i].device);
+                    cudaFree(vec[i].ptr);
+                }
+            } else {
+                if (out != i) {
+                    vec[out] = vec[i];
+                }
+                ++out;
+            }
+        }
+        vec.resize(out);
+    };
+    free_if(store.active);
+    free_if(store.retired);
 }

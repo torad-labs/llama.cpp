@@ -3213,7 +3213,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
         return;
     }
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
-    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
     if (ggml_backend_meta_outer_ranges(tensor, split_state, n_bufs, offset, size,
             [&](size_t rank, size_t local, size_t dst, size_t bytes) {
                 ggml_backend_tensor_get(ggml_backend_meta_buffer_simple_tensor(tensor, rank), (char *) data + dst, local, bytes);
@@ -3852,6 +3852,7 @@ struct ggml_backend_meta_context {
         ggml_backend_capture_no_memory_t         no_memory            = nullptr; // null: a capture is never put off
         ggml_backend_capture_launch_t            launch               = nullptr;
         ggml_backend_capture_free_t              free                 = nullptr;
+        ggml_backend_capture_epoch_t             epoch                = nullptr; // null: backend never invalidates captures
 
         struct graph {
             uint64_t            uid     = 0;     // the cgraph
@@ -3870,6 +3871,7 @@ struct ggml_backend_meta_context {
         const size_t n_graphs_max = (size_t) ggml_env_int("GGML_META_CAPTURE_GRAPHS");
         std::unordered_map<uint64_t, graph>      graphs;
         std::unordered_map<uint64_t, generation> generations;
+        std::vector<uint64_t>                    epochs;
         uint64_t                                 t_now = 0; // the evaluations so far, t_used's clock
 
         bool available() const {
@@ -3883,6 +3885,37 @@ struct ggml_backend_meta_context {
             capture.free(backend_configs[j].backend, g.execs[j]);
         }
         g.execs.clear();
+    }
+
+    // Drop retained captures whenever any backend freed pooled device scratch.
+    bool capture_sync_epochs() {
+        if (capture.epoch == nullptr) {
+            return false;
+        }
+        const size_t n = backend_configs.size();
+        if (capture.epochs.size() != n) {
+            capture.epochs.resize(n);
+            for (size_t j = 0; j < n; j++) {
+                capture.epochs[j] = capture.epoch(backend_configs[j].backend);
+            }
+            return false;
+        }
+        bool changed = false;
+        for (size_t j = 0; j < n; j++) {
+            const uint64_t cur = capture.epoch(backend_configs[j].backend);
+            if (cur != capture.epochs[j]) {
+                capture.epochs[j] = cur;
+                changed = true;
+            }
+        }
+        if (changed) {
+            for (auto & entry : capture.graphs) {
+                capture_free(entry.second);
+            }
+            capture.graphs.clear();
+            capture.generations.clear();
+        }
+        return changed;
     }
 
     // the state of the cgraph of this uid, new if it has none
@@ -4262,6 +4295,7 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_no_memory");
             capture.launch = (ggml_backend_capture_launch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_launch");
             capture.free   = (ggml_backend_capture_free_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_free");
+            capture.epoch  = (ggml_backend_capture_epoch_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_epoch");
             graph_next     = (ggml_backend_graph_next_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_next");
         }
     }
@@ -4485,7 +4519,8 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     GGML_ASSERT(ggml_is_contiguous(tensor));
 
-    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    // Read post-sync split state so reduced terminal PARTIAL outputs map to MIRRORED.
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ true);
     if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
         if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0 && split_state.nr[0] != 0 &&
                 tensor->ne[2] == 1 && tensor->ne[3] == 1 &&
@@ -4643,6 +4678,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     ggml_backend_meta_context::capture_state & cap = backend_ctx->capture;
     ggml_backend_meta_context::capture_state::graph * cg = nullptr;
     if (!capture_legacy && !cgraph->no_capture && n_backends > 1 && cgraph->uid != 0 && cap.available()) {
+        backend_ctx->capture_sync_epochs();
         cg = &backend_ctx->capture_graph(cgraph->uid, cgraph->n_nodes, cgraph->uid_parent);
         if (!cg->execs.empty()) {
             if (backend_ctx->trace_graphs) {
@@ -4711,6 +4747,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 auto skip_unrelated = [&]() {
                     while (id + 1 < cgraph->n_nodes) {
                         ggml_tensor * next = cgraph->nodes[id+1];
+                        if (!ggml_backend_meta_is_host_view(next) && ggml_backend_meta_is_gather(next)) {
+                            break;
+                        }
                         if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                             break;
                         }
@@ -4741,7 +4780,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 {
                     ggml_tensor * next = cgraph->nodes[id+1];
-                    if (next->op == GGML_OP_ADD_ID && next->src[0] == node &&
+                    if (n_used == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                            next->op == GGML_OP_ADD_ID && next->src[0] == node &&
                             ggml_backend_meta_get_split_state(next->src[1], false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
                             ggml_backend_meta_get_split_state(next->src[2], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                         node = next;
@@ -4751,7 +4791,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                 }
                 // Chain of MULs with MIRRORED src[1]
-                while (true) {
+                while (n_used == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                     skip_unrelated();
                     if (id + 1 >= cgraph->n_nodes) {
                         return idr;
@@ -4768,7 +4808,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                 }
 
-                if (n_used != node->ne[1] || id + 2*n_used-1 >= cgraph->n_nodes) {
+                if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || n_used != node->ne[1] || id + 2*n_used-1 >= cgraph->n_nodes) {
                     return idr;
                 }
                 for (int32_t k = 0; k < n_used; k++) {
@@ -4805,7 +4845,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 const int i_delayed = get_i_delayed_branch(i);
                 ggml_tensor * node = cgraph->nodes[i_delayed];
 
-                if (ggml_node_get_use_count(cgraph, i_delayed) != 1) {
+                if ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i_delayed) != 1) {
                     return i_delayed;
                 }
 
@@ -4823,6 +4863,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     if (ggml_backend_meta_is_host_view(next)) {
                         continue;
                     }
+                    // Never jump over an independent gather when combining reductions.
+                    if (ggml_backend_meta_is_gather(next)) {
+                        return i_delayed;
+                    }
                     if (ggml_backend_meta_get_split_state(next, false).axis != GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
                         continue;
                     }
@@ -4830,7 +4874,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     const int i_other = id;
                     const int i_other_delayed = get_i_delayed_branch(i_other);
                     ggml_tensor * other = cgraph->nodes[i_other_delayed];
-                    if (ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || i_other_delayed + 1 >= cgraph->n_nodes) {
+                    if ((other->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                            ggml_node_get_use_count(cgraph, i_other_delayed) != 1 || i_other_delayed + 1 >= cgraph->n_nodes) {
                         return i_delayed;
                     }
 
@@ -5433,7 +5478,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t j = 0; j < n_backends; j++) {
                 captured = captured && execs[j] != nullptr;
             }
-            if (status == GGML_STATUS_SUCCESS && captured) {
+            const bool epoch_changed = backend_ctx->capture_sync_epochs();
+            if (status == GGML_STATUS_SUCCESS && captured && !epoch_changed) {
                 cg->execs = std::move(execs);
                 ggml_ledger_add(ggml_ledger_slot("meta.capture"), cgraph->n_nodes);
                 if (backend_ctx->trace_graphs) {
@@ -5448,6 +5494,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (execs[j] != nullptr) {
                     cap.free(backend_ctx->backend_configs[j].backend, execs[j]);
                 }
+            }
+            if (epoch_changed) {
+                // capture_sync_epochs cleared capture.graphs, so cg is invalid; run uncaptured.
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+                return compute_steps();
             }
             cg->refused = true;
             ggml_ledger_add(ggml_ledger_slot("meta.capture.refuse.capture_end"), 1);

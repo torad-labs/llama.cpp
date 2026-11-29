@@ -2804,6 +2804,8 @@ struct ggml_backend_cuda_context {
     // the stream is being captured with the rest of an evaluation across backends (ggml_backend_cuda_capture_begin):
     // the graphs computed meanwhile are evaluated into it, with no CUDA graph of their own
     bool outer_capture = false;
+    // incremented when legacy pool flushes/frees memory that retained outer captures may still reference
+    std::atomic<uint64_t> capture_epoch{0};
 
     // Per-context staging for async batched H2D tensor writes (batch-copy.cu).
     struct ggml_cuda_async_batch_stage {

@@ -387,6 +387,22 @@ int main(int argc, char ** argv) {
             ggml_backend_tensor_get_async(backend, src, all.data(), 0, all.size());
             ggml_backend_synchronize(backend);
             GGML_ASSERT(all == expected);
+
+            // Batched copy from packed Q8_0 weight into an ordinary (compute-usage) CUDA tensor must
+            // fall back to canonical bytes instead of raw-copying packed device storage.
+            {
+                auto * ctx_plain = ggml_init({2*ggml_tensor_overhead(), nullptr, true});
+                auto * plain = ggml_new_tensor_2d(ctx_plain, GGML_TYPE_Q8_0, k, n_rows);
+                auto * buf_plain = ggml_backend_alloc_ctx_tensors(ctx_plain, backend);
+                GGML_ASSERT(buf_plain);
+                ggml_backend_buffer_set_usage(buf_plain, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                const ggml_tensor * batch_srcs[] = { src };
+                ggml_tensor *       batch_dsts[] = { plain };
+                ggml_backend_tensor_copy_n(batch_srcs, batch_dsts, 1);
+                check(plain, expected);
+                ggml_backend_buffer_free(buf_plain);
+                ggml_free(ctx_plain);
+            }
             ggml_backend_buffer_free(buffer);
             ggml_free(ctx);
         }

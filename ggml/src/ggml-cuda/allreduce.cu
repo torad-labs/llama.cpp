@@ -2376,6 +2376,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     p->pace_ptr = nullptr;
     p->ce_tokens.free();
     p->arrival.free();
+    ggml_cuda_prefill_sp_q8_1_staging_free(p);
     delete p;
 }
 
@@ -4009,7 +4010,7 @@ bool ggml_cuda_ar_allgather(
             void * q8_data[GGML_CUDA_MAX_DEVICES] = {};
             for (int i = 0; i < p->n_devices; ++i) {
                 auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
-                q8_data[i] = ggml_cuda_prefill_sp_q8_1_staging(p->devices[i], words, cuda_ctx->stream(), i);
+                q8_data[i] = ggml_cuda_prefill_sp_q8_1_staging(p->devices[i], words, cuda_ctx->stream(), i, p);
                 if (q8_data[i] == nullptr) {
                     q8_ok = false;
                     break;

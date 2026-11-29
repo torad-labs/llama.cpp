@@ -16693,6 +16693,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // 6-tap F32 + partial final time tile (n_t = 37 > 32, tail = 5) + unsupported 8-tap fallback check.
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {6 - 1 + 37, 256, 2, 1}, {6, 256, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 37, 130, 1, 1}, {4, 130, 1, 1}));
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {8 - 1 + 8,  128, 1, 1}, {8, 128, 1, 1}));
 
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 16, 1, 1024, 1, 32, 4)); // Mamba-1
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 64, 64, 112, 2, 32, 4)); // Zamba2 (real hparams: d_inner=7168, dt_rank=112, n_group=2 -> head_dim=7168/112=64)

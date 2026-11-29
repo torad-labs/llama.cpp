@@ -2164,6 +2164,142 @@ static void bench_restore(ggml_backend_dev_t dev, bool loop, bool batch) {
     }
 }
 
+// Audit regressions:
+// 1. Delaying meta reduction through MUL must not skip reducing a partial with a second reader (w = p*m; out = w + p).
+// 2. Combining independent reductions (A + B) must not erase an intervening gather G.
+// 3. Async host read of a terminal row-parallel matmul must resolve PARTIAL -> MIRRORED without aborting.
+static bool test_audit_meta_regressions(ggml_backend_dev_t gpu) {
+    constexpr int64_t D = 64;
+    constexpr int64_t R = 4;
+
+    auto split_cb = [](const ggml_tensor * t, void *) -> ggml_backend_meta_split_state {
+        if (strcmp(t->name, "w_split0") == 0 || strcmp(t->name, "x_split0") == 0) {
+            return {GGML_BACKEND_SPLIT_AXIS_0, {t->ne[0]/2, t->ne[0] - t->ne[0]/2}, {1}, 1};
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    };
+
+    ggml_backend_dev_t devs[2] = {gpu, second_device(gpu)};
+    ggml_backend_dev_t meta = ggml_backend_meta_device(devs, 2, split_cb, nullptr);
+    ggml_backend_t backend = ggml_backend_dev_init(meta, nullptr);
+
+    ggml_context * wctx = ggml_init({8*ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor * wa = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, D);
+    ggml_tensor * wb = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, D);
+    ggml_tensor * xa = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, R);
+    ggml_tensor * xb = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, R);
+    ggml_tensor * m  = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, D, R);
+    ggml_set_name(wa, "w_split0");
+    ggml_set_name(wb, "w_split0");
+    ggml_set_name(xa, "x_split0");
+    ggml_set_name(xb, "x_split0");
+    ggml_set_name(m,  "mirrored");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, ggml_backend_dev_buffer_type(meta));
+    GGML_ASSERT(wbuf);
+
+    std::vector<float> wa_d(D*D, 0.0f), wb_d(D*D, 0.0f), xa_d(D*R), xb_d(D*R), m_d(D*R);
+    for (int64_t i = 0; i < D; ++i) {
+        wa_d[i*D + i] = 1.0f;
+        wb_d[i*D + i] = 2.0f;
+    }
+    for (int64_t r = 0; r < R; ++r) {
+        for (int64_t c = 0; c < D; ++c) {
+            xa_d[r*D + c] = 1.0f + float((r*D + c) % 13) * 0.25f;
+            xb_d[r*D + c] = 0.5f + float((r*D + c) % 7) * 0.5f;
+            m_d[r*D + c]  = 2.0f;
+        }
+    }
+    ggml_backend_tensor_set(wa, wa_d.data(), 0, ggml_nbytes(wa));
+    ggml_backend_tensor_set(wb, wb_d.data(), 0, ggml_nbytes(wb));
+    ggml_backend_tensor_set(xa, xa_d.data(), 0, ggml_nbytes(xa));
+    ggml_backend_tensor_set(xb, xb_d.data(), 0, ggml_nbytes(xb));
+    ggml_backend_tensor_set(m,  m_d.data(),  0, ggml_nbytes(m));
+
+    bool ok = true;
+
+    // Case 1: w = p * m; out = w + p -> expected = 3 * xa_d.
+    {
+        ggml_context * ctx = ggml_init({16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        ggml_tensor * p   = ggml_mul_mat(ctx, wa, xa);
+        ggml_tensor * w   = ggml_mul(ctx, p, m);
+        ggml_tensor * out = ggml_add(ctx, w, p);
+        ggml_set_output(out);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_dev_buffer_type(meta));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        std::vector<float> got(D*R);
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        bool case_ok = true;
+        for (size_t i = 0; i < got.size(); ++i) {
+            case_ok = case_ok && std::fabs(got[i] - 3.0f*xa_d[i]) < 1e-4f;
+        }
+        printf("%s meta delayed MUL preserves second reader of partial\n", case_ok ? "ok  " : "FAIL");
+        ok = ok && case_ok;
+        ggml_gallocr_free(alloc);
+        ggml_free(ctx);
+    }
+
+    // Case 2: partial A; independent gather G; partial B; A + B; output uses both A+B and G.
+    {
+        ggml_context * ctx = ggml_init({24*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        ggml_tensor * pa  = ggml_mul_mat(ctx, wa, xa); // partial A (= xa)
+        ggml_tensor * g   = ggml_backend_meta_gather(ctx, xa); // gather G (= xa)
+        ggml_tensor * pb  = ggml_mul_mat(ctx, wb, xb); // partial B (= 2*xb)
+        ggml_tensor * ab  = ggml_add(ctx, pa, pb);     // A + B (= xa + 2*xb)
+        ggml_tensor * out = ggml_add(ctx, ab, g);      // 2*xa + 2*xb
+        ggml_set_output(out);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, pa);
+        ggml_build_forward_expand(gf, g);
+        ggml_build_forward_expand(gf, pb);
+        ggml_build_forward_expand(gf, ab);
+        ggml_build_forward_expand(gf, out);
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_dev_buffer_type(meta));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        std::vector<float> got(D*R);
+        ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+        bool case_ok = true;
+        for (size_t i = 0; i < got.size(); ++i) {
+            case_ok = case_ok && std::fabs(got[i] - (2.0f*xa_d[i] + 2.0f*xb_d[i])) < 1e-4f;
+        }
+        printf("%s meta combined reductions do not erase intervening gather\n", case_ok ? "ok  " : "FAIL");
+        ok = ok && case_ok;
+        ggml_gallocr_free(alloc);
+        ggml_free(ctx);
+    }
+
+    // Case 3: async host read of terminal row-parallel matmul (PARTIAL before sync).
+    {
+        ggml_context * ctx = ggml_init({8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        ggml_tensor * term = ggml_mul_mat(ctx, wa, xa);
+        ggml_set_output(term);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, term);
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_dev_buffer_type(meta));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(alloc, gf));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        std::vector<float> got_async(D*R, 0.0f);
+        ggml_backend_tensor_get_async(backend, term, got_async.data(), 0, ggml_nbytes(term));
+        ggml_backend_synchronize(backend);
+        bool case_ok = true;
+        for (size_t i = 0; i < got_async.size(); ++i) {
+            case_ok = case_ok && std::fabs(got_async[i] - xa_d[i]) < 1e-4f;
+        }
+        printf("%s meta async read of terminal PARTIAL matmul\n", case_ok ? "ok  " : "FAIL");
+        ok = ok && case_ok;
+        ggml_gallocr_free(alloc);
+        ggml_free(ctx);
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wctx);
+    ggml_backend_free(backend);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     // Isolate partition correctness from the optional BF16 collective round trip.
 #ifdef _WIN32
@@ -2342,6 +2478,9 @@ int main(int argc, char ** argv) {
     if (argc == 2 && strcmp(argv[1], "--permuted-read") == 0) {
         return test_permuted_reads(gpu) ? 0 : 1;
     }
+    if (argc == 2 && strcmp(argv[1], "--audit") == 0) {
+        return test_audit_meta_regressions(gpu) ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--candidates") == 0) { return test_candidates_all(gpu) ? 0 : 1; }
     if (argc == 2 && strcmp(argv[1], "--candidates-perf") == 0) {
         bool ok = true;
@@ -2430,6 +2569,7 @@ int main(int argc, char ** argv) {
     ok = test_tensor_mode(gpu, 1, 8) && ok;
     ok = test_steps_kept(gpu, false, false) && test_steps_kept(gpu, true, false) && ok;
     ok = test_inkling_split_decisions(gpu) && ok;
+    ok = test_audit_meta_regressions(gpu) && ok;
 
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
