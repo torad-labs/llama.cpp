@@ -389,6 +389,45 @@ def test_inkling_ram_restore_matches_file_from_same_prefix(files, tmp_path, monk
     assert not list(tmp_path.glob("inkling-reference-*.bin"))
 
 
+@pytest.mark.parametrize("returning_first", [True, False], ids=["returning-first", "new-first"])
+def test_inkling_reads_a_shared_prefix_once_in_either_order(files, tmp_path, monkeypatch, returning_first):
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    s = ServerProcess()
+    s.model_hf_repo = s.model_hf_file = None
+    s.model_file = files["model"]
+    s.offline = s.kv_unified = s.no_cache_idle_slots = True
+    s.cache_ram = 0
+    s.n_ctx, s.n_slots, s.n_batch, s.n_ubatch = 4096, 6, 32, 32
+    s.n_gpu_layer = 99
+    s.override_kv = "inkling2.context_length=int:1024"
+    s.log_path = str(tmp_path / "server.log")
+    s.start()
+
+    def complete(prompt, n_predict=1):
+        res = s.make_request("POST", "/completion", data={
+            "prompt": prompt, "cache_prompt": True, "n_predict": n_predict, "ignore_eos": True, "temperature": 0})
+        assert res.status_code == 200, res.body
+        return res.body
+
+    prefix = [3] * 640
+    tail_n = 96
+    prompts = [prefix + [token] * tail_n for token in range(4, 9)]
+    returning, *new, later = prompts
+    complete(returning)
+    # Leave a later turn idle, so replaying the first turn copies rather than continuing it.
+    complete(returning + [9] * tail_n)
+
+    # The prompt array submits separate tasks in order without a race between HTTP clients.
+    group = [returning, *new] if returning_first else [new[0], returning, *new[1:]]
+    # Keep the fast replay live for the waiters' first handoff.
+    prompt_n = [item["timings"]["prompt_n"] for item in complete(group, n_predict=2)]
+    later_n = complete(later)["timings"]["prompt_n"]
+    group_budget = len(prefix) + len(group) * tail_n
+    assert sum(prompt_n) <= group_budget and later_n <= tail_n, (
+        f"group prompt_n={prompt_n}, sum={sum(prompt_n)} (budget {group_budget}); "
+        f"later prompt_n={later_n} (tail {tail_n})")
+
+
 def test_inkling_active_prefix_with_projector(files, monkeypatch):
     monkeypatch.setenv("LLAMA_MEDIA_MARKER", MARKER)
     pictures = [base64.b64encode(fx.png(seed=29)).decode()]

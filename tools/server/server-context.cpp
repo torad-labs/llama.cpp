@@ -3008,6 +3008,33 @@ private:
                 source.id, source.prompt.n_tokens(), n_reuse);
     }
 
+    struct prompt_resume {
+        int32_t n_past;
+        llama_pos pos_next;
+        const common_prompt_checkpoint * checkpoint;
+    };
+
+    prompt_resume plan_prompt_resume(const server_slot & slot, int32_t n_past, llama_pos pos_min, llama_pos pos_next) const {
+        const int32_t n_input = slot.task->n_tokens();
+        // The last token must be read for logits even when the whole prompt matches.
+        const llama_pos pos_eval = pos_next - (n_past == n_input);
+        const llama_pos pos_min_thold = std::max(0, n_swa_reuse > 0 ? pos_eval - n_swa_reuse + 2 : pos_eval);
+        if (n_past == 0 || pos_min < pos_min_thold || slot.prompt.can_append(n_past, n_input)) {
+            return { n_past, pos_next, nullptr };
+        }
+        const auto * checkpoint = slot.prompt.checkpoint_before(n_past, n_input, pos_next, pos_min_thold);
+        if (!checkpoint) {
+            return { 0, 0, nullptr };
+        }
+        pos_next = std::min(pos_next, std::max(checkpoint->pos_min + 1, checkpoint->pos_max));
+        n_past = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) checkpoint->n_tokens);
+        return { n_past, pos_next, checkpoint };
+    }
+
+    static int32_t prompt_eval_start(int32_t n_past, int32_t n_input) {
+        return n_past - (n_past > 0 && n_past == n_input);
+    }
+
     void share_active_prefix(server_slot & recipient, bool saved_prompt) {
         const auto & task = *recipient.task;
         if (!prefix_copy() || slot_prompt_similarity == 0 || task.id_slot != -1 ||
@@ -3038,13 +3065,21 @@ private:
             // Leave one token for each request's own logits.
             const size_t fork = std::min({ common, (size_t) task.n_tokens() - 1,
                     (size_t) candidate.task->n_tokens() - 1 });
-            const bool future = candidate.state == SLOT_STATE_STARTED ||
-                    (candidate.state == SLOT_STATE_PROCESSING_PROMPT && (size_t) candidate.prompt.n_tokens() < fork);
-            if (future && !candidate.can_split()) {
-                continue;
+            const auto pos_min = candidate.prompt.tokens.empty() ? -1 :
+                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), candidate.id);
+            const size_t ready = server_prompt_cache::reusable_prefix(candidate.prompt, task.tokens, pos_min, n_swa_reuse);
+            bool future = false;
+            if (ready < fork && candidate.can_split()) {
+                if (candidate.state == SLOT_STATE_STARTED) {
+                    // This task can only reuse a prefix, with no shift or shared parent prompt.
+                    const int32_t matched = candidate.prompt.tokens.get_common_prefix(candidate.task->tokens);
+                    const auto resume = plan_prompt_resume(candidate, matched, pos_min, candidate.prompt.tokens.pos_next(matched));
+                    future = (size_t) prompt_eval_start(resume.n_past, candidate.task->n_tokens()) <= fork;
+                } else if (candidate.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    future = (size_t) candidate.prompt.n_tokens() < fork;
+                }
             }
-            const size_t reuse = future ? fork : server_prompt_cache::reusable_prefix(candidate.prompt, task.tokens,
-                    llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), candidate.id), n_swa_reuse);
+            const size_t reuse = future ? fork : ready;
             // A handoff should save a useful prompt pass, not wait for a few common tokens.
             if (reuse < 256 || reuse <= best || float(reuse) / task.tokens.size() <= slot_prompt_similarity) {
                 continue;
@@ -6369,16 +6404,6 @@ private:
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
 
-                            // ref: https://github.com/ggml-org/llama.cpp/pull/24110
-                            const bool has_new_tokens = (n_past < slot.task->n_tokens());
-
-                            // the first evaluated token attends to the positions > pos_eval - n_swa, so a SWA state
-                            // starting at pos_eval - n_swa + 1 is enough, while a state without SWA must end before pos_eval
-                            const llama_pos pos_eval = pos_next - (has_new_tokens ? 0 : 1);
-
-                            // a state or a checkpoint is useful when its pos_min is below this threshold
-                            const auto pos_min_thold = std::max(0, n_swa_reuse > 0 ? pos_eval - n_swa_reuse + 2 : pos_eval);
-
                             if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
@@ -6429,8 +6454,9 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold && !slot.prompt.can_append(n_past, slot.task->n_tokens())) {
-                                    const auto * checkpoint = slot.prompt.checkpoint_before(n_past, slot.task->n_tokens(), pos_next, pos_min_thold);
+                                const auto resume = plan_prompt_resume(slot, n_past, pos_min, pos_next);
+                                if (resume.checkpoint || resume.n_past != n_past) {
+                                    const auto * checkpoint = resume.checkpoint;
                                     bool do_reset = !checkpoint;
                                     double ms_restore = 0.0;
 
@@ -6463,8 +6489,8 @@ private:
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
-                                        pos_next = std::min(pos_next, std::max(cur.pos_min + 1, cur.pos_max));
-                                        n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) cur.n_tokens);
+                                        pos_next = resume.pos_next;
+                                        n_past   = resume.n_past;
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB, %.2f ms)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_past, (float) cur.size() / 1024 / 1024, ms_restore);
                                     }
 
@@ -6493,9 +6519,10 @@ private:
                         }
 
                         // [TAG_PROMPT_LOGITS]
-                        if (n_past == slot.task->n_tokens() && n_past > 0) {
+                        const int32_t n_start = prompt_eval_start(n_past, slot.task->n_tokens());
+                        if (n_start != n_past) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
-                            n_past--;
+                            n_past = n_start;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
