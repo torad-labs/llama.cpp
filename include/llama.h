@@ -912,6 +912,20 @@ extern "C" {
                const llama_token * tokens,
                           size_t   n_token_count);
 
+    struct llama_state_seq_size {
+        size_t global_bytes_per_cell;
+        size_t hot_bytes_per_pair;
+        size_t swa_bytes_per_cell;
+        size_t fixed_bytes_per_seq;
+        uint32_t hot_pairs_per_stream;
+        uint32_t swa_window;
+    };
+
+    // Payload sizes for a full host snapshot, excluding serialization metadata. Returns false for unsupported memory types.
+    LLAMA_API bool llama_state_seq_size_info(
+            const struct llama_context * ctx,
+            struct llama_state_seq_size * info);
+
     // Get the exact size needed to copy the state of a single sequence
     LLAMA_API size_t llama_state_seq_get_size(
             struct llama_context * ctx,

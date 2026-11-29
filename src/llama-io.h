@@ -24,6 +24,9 @@ public:
     virtual size_t n_bytes() = 0;
 
     void write_string(const std::string & str);
+
+    bool seq_hot = false;
+    virtual bool defers_tensors() const { return false; }
 };
 
 class llama_io_read_i {
@@ -39,6 +42,11 @@ public:
         read_tensor(tensor, offset, size);
     }
 
+    // Complete the upload before returning, so the caller can publish metadata that exposes these bytes.
+    virtual void read_tensor_immediate(ggml_tensor * tensor, size_t offset, size_t size) {
+        read_tensor_now(tensor, offset, size);
+    }
+
     // drop tensor data that has been read but not yet applied (e.g. when a restore fails)
     virtual void discard() {}
 
@@ -46,4 +54,5 @@ public:
     virtual size_t n_bytes() = 0;
 
     void read_string(std::string & str);
+    virtual bool defers_tensors() const { return false; }
 };
