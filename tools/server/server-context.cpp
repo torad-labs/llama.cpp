@@ -720,6 +720,7 @@ struct server_slot {
     void reset() {
         idle_cache_refusal = {};
         prefix_source = {};
+        i_batch = -1;
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
@@ -1577,7 +1578,7 @@ private:
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
 
-    int n_empty_consecutive = 0;
+    std::unordered_set<int> pool_stalled_tasks;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
     // slots that recently finished saving or released and can wake deferred tasks
@@ -3408,9 +3409,6 @@ private:
             send_partial_response(slot, {}, false, true);
         }
 
-        // reset server kill-switch counter
-        n_empty_consecutive = 0;
-
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
     }
@@ -3952,6 +3950,13 @@ private:
                 });
             }
         }
+    }
+
+    void reject_pool_pressure(server_slot & slot) {
+        ++metrics.requests_rejected_pool_pressure_total;
+        send_error(slot, "The shared KV pool is full. Retry the request.", ERROR_TYPE_POOL_PRESSURE);
+        slot.release();
+        slot.prompt_clear();
     }
 
     void send_error(const server_task & task, const std::string & error, const enum error_type type = ERROR_TYPE_SERVER) {
@@ -5238,6 +5243,78 @@ private:
         }
     }
 
+    server_slot * newest_slot(bool admitting) {
+        server_slot * newest = nullptr;
+        for (auto & slot : slots) {
+            if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                continue;
+            }
+            if (admitting ? slot.state == SLOT_STATE_GENERATING : !pool_stalled_tasks.count(slot.task->id)) {
+                continue;
+            }
+            if (!newest || std::tie(slot.stats.t_launched, slot.task->id) > std::tie(newest->stats.t_launched, newest->task->id)) {
+                newest = &slot;
+            }
+        }
+        return newest;
+    }
+
+    server_slot * untried_generator() {
+        for (auto & slot : slots) {
+            if (slot.state == SLOT_STATE_GENERATING && !slot.audio_wait &&
+                    slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                    !pool_stalled_tasks.count(slot.task->id)) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    // Keep decoded rows and remap the output indices of the remaining rows.
+    void prune_batch(int32_t off, llama_seq_id hold = -1) {
+        std::vector<int32_t> remap(batch.size() - off, -1);
+        int32_t dst = off;
+        for (int32_t i = off; i < batch.size(); ++i) {
+            const auto & row = batch.tokens[i];
+            if (row.id_slot != hold && slots[row.id_slot].is_processing()) {
+                remap[i - off] = dst;
+                batch.tokens[dst++] = row;
+            }
+        }
+        for (auto & slot : slots) {
+            if (slot.i_batch >= off) {
+                slot.i_batch = remap[slot.i_batch - off];
+            }
+            for (auto & i : slot.spec_i_batch) {
+                if (i >= off) {
+                    i = remap[i - off];
+                }
+            }
+        }
+        batch.tokens.resize(dst);
+    }
+
+    void hold_generation(server_slot & slot, int32_t off) {
+        int32_t n_removed = 0;
+        for (int32_t i = off; i < batch.size(); ++i) {
+            const auto & row = batch.tokens[i];
+            if (row.id_slot == slot.id) {
+                ++n_removed;
+                if (row.i_embd >= 0) {
+                    const auto * data = batch.embd.data() + (size_t) row.i_embd * batch.n_embd;
+                    if (n_removed == 1) {
+                        slot.inp_embd.clear();
+                    }
+                    slot.inp_embd.insert(slot.inp_embd.end(), data, data + batch.n_embd);
+                }
+            }
+        }
+        // Preparation failed before evaluation, so only the prompt's queued rows need to be undone.
+        slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_removed);
+        slot.spec_i_batch.clear();
+        prune_batch(off, slot.id);
+    }
+
     // @ngxson : for debugging only
     int64_t t_pre_decode  = 0;
     int64_t t_decode      = 0;
@@ -5578,6 +5655,7 @@ private:
             }
 
             if (all_idle) {
+                pool_stalled_tasks.clear();
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
@@ -5622,6 +5700,7 @@ private:
         } catch (const std::exception & e) {
             SRV_ERR("process_tts_slots() failed: %s\n", e.what());
             abort_all_slots("process_tts_slots() failed: " + std::string(e.what()));
+            return;
         }
 
         // so do the realtime conversations
@@ -5630,6 +5709,7 @@ private:
         } catch (const std::exception & e) {
             SRV_ERR("process_realtime_slots() failed: %s\n", e.what());
             abort_all_slots("process_realtime_slots() failed: " + std::string(e.what()));
+            return;
         }
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
@@ -5666,38 +5746,59 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
-        int32_t off_next = 0;
+        bool progressed = false;
+        std::vector<int> held;
         int32_t n_batch = llama_n_batch(ctx_tgt);
-        for (int32_t off = 0; off < batch.size(); off = off_next) {
+        for (int32_t off = 0; off < batch.size();) {
             const int32_t n_tokens = prepare_batch_view(off, n_batch);
+            int ret;
             try {
                 scoped_timer t(t_decode, n_decode);
                 common_decode_trace::range trace_dec([&] {
                     return "stage=decode iteration=" + std::to_string(trace_id) +
                             " rows=" + std::to_string(n_tokens);
                 });
-                // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
-
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off, trace_id);
+                ret = decode(off, trace_id);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
-
-                if (ok) {
-                    // move the head of the batch forward with the number of tokens we just processed
-                    off_next = off + n_tokens;
-
-                    // on successful decode, restore the original batch size
-                    n_batch = llama_n_batch(ctx_tgt);
-                } else {
-                    // try again with the updated n_batch
-                    continue;
-                }
             } catch (const std::exception & e) {
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+
+            if (ret == 1 && params_base.kv_unified) {
+                if (try_clear_idle_slots()) {
+                    continue;
+                }
+                if (auto * victim = newest_slot(true)) {
+                    reject_pool_pressure(*victim);
+                    prune_batch(off);
+                } else if (n_tokens > 1) {
+                    n_batch = n_tokens / 2;
+                } else {
+                    auto & slot = slots[batch.tokens[off].id_slot];
+                    if (slot.is_processing()) {
+                        held.push_back(slot.task->id);
+                        hold_generation(slot, off);
+                    } else {
+                        prune_batch(off);
+                    }
+                    n_batch = llama_n_batch(ctx_tgt);
+                }
+                continue;
+            }
+            if (ret == 1 && n_tokens > 1) {
+                n_batch = n_tokens / 2;
+                continue;
+            }
+            if (ret != 0) {
+                fail_batch(off, n_tokens, ret);
+                prune_batch(off);
+                n_batch = llama_n_batch(ctx_tgt);
+                continue;
             }
 
             try {
@@ -5711,6 +5812,27 @@ private:
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+            progressed = true;
+            off += n_tokens;
+            n_batch = llama_n_batch(ctx_tgt);
+        }
+
+        if (progressed || held.empty()) {
+            pool_stalled_tasks.clear();
+        } else {
+            const bool retry = !pool_stalled_tasks.empty();
+            pool_stalled_tasks.insert(held.begin(), held.end());
+            if (retry && !untried_generator()) {
+                if (prompt_cache && prompt_cache->is_saving()) {
+                    // Nothing can decode while we wait for a pending eviction to release cells.
+                    prompt_cache->reap_one();
+                    wake_deferred_from_prompt_cache();
+                } else if (auto * victim = newest_slot(false)) {
+                    SLT_ERR(*victim, "%s", "shared KV pool made no progress after retry; rejecting newest generator\n");
+                    reject_pool_pressure(*victim);
+                    pool_stalled_tasks.clear();
+                }
             }
         }
     }
@@ -5880,7 +6002,6 @@ private:
         // start populating the batch for this iteration
         batch.clear();
 
-        // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
 
         std::vector<server_slot *> generating;
@@ -5891,12 +6012,12 @@ private:
         const int32_t n_draft_per_slot = std::max(0, batch.n_tokens_alloc / std::max(1, n_generating) - 1);
 
         // determine which slots are generating and drafting
-        iterate(slots, [&](server_slot & slot) {
+        const auto add_generator = [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
 
-            if (slot.audio_stream && !slot_audio_step(slot)) {
+            if (slot.audio_stream && slot.inp_embd.empty() && !slot_audio_step(slot)) {
                 return; // waiting for audio, or the stream ended
             }
 
@@ -5972,7 +6093,21 @@ private:
                     }
                 }
             }
-        });
+        };
+
+        // Try a different adapter/task group if the previous one made no progress.
+        auto * probe = pool_stalled_tasks.empty() ? nullptr : untried_generator();
+        if (probe) {
+            std::vector<server_slot *> first = {probe};
+            iterate(first, add_generator);
+            iterate(slots, [&](server_slot & slot) {
+                if (&slot != probe) {
+                    add_generator(slot);
+                }
+            });
+        } else {
+            iterate(slots, add_generator);
+        }
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
@@ -6190,8 +6325,8 @@ private:
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
-                    // TODO: maybe move branch to outside of this loop in the future
-                    if (slot.state == SLOT_STATE_STARTED) {
+                    const bool starting = slot.state == SLOT_STATE_STARTED;
+                    if (starting) {
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -6506,39 +6641,44 @@ private:
 
                         slot.checkpoint_near_end = false;
 
-                        metrics.add_prompt_cached(n_past);
-
                         slot.prompt.tokens.keep_first(n_past);
+                    }
 
-                        // this is to signal the client that the request has started processing
+                    const llama_pos p0 = slot.prompt.tokens.pos_next();
+                    SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
+                    slot.mem.seq_rm(slot.id, p0, -1);
+
+                    if (starting) {
+                        if (params_base.kv_unified) {
+                            const auto mem = llama_get_memory(ctx_tgt);
+                            // Reserve one row per generator without making room for draft guesses.
+                            const int64_t needed = int64_t(slot.task->n_tokens() - slot.prompt.n_tokens()) +
+                                (batch.size() - n_generated) + n_generating + slot.task->need_sampling();
+                            int64_t free = llama_memory_seq_free_cells(mem, slot.id);
+                            while (free >= 0 && free < needed && try_clear_idle_slots()) {
+                                free = llama_memory_seq_free_cells(mem, slot.id);
+                            }
+                            if (free >= 0 && free < needed) {
+                                reject_pool_pressure(slot);
+                                return;
+                            }
+                        }
+
+                        metrics.add_prompt_cached(slot.stats.n_prompt_cached);
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
-                                // send initial 0% progress update if needed
                                 send_partial_response(slot, {}, true);
-                            } else {
-                                // otherwise, for streaming without progress, signal HTTP to send the headers (i.e. 200 status)
+                            } else if (!params_base.kv_unified) {
                                 send_partial_response(slot, {}, false, true);
                             }
                         }
-                    } // end of SLOT_STATE_STARTED
-
-                    if (!slot.can_split()) {
-                        // cannot fit the prompt in the current batch - will try next iter
-                        if (batch.size() + slot.task->n_tokens() > n_batch) {
-                            return;
-                        }
                     }
 
-                    // note: the prompt timing is advanced in post_decode(), so it does not cover
-                    //       the tokens added to the batch below
+                    if (!slot.can_split() && batch.size() + slot.task->n_tokens() > n_batch) {
+                        return;
+                    }
+
                     slot.print_timings_pp();
-
-                    // truncate any tokens that are beyond n_past for this slot
-                    const llama_pos p0 = slot.prompt.tokens.pos_next();
-
-                    SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
-
-                    slot.mem.seq_rm(slot.id, p0, -1);
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -6966,24 +7106,45 @@ private:
         return true;
     }
 
-    // returns true = success ; false = retry with smaller batch size
-    // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off, uint64_t trace_id) {
-        SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
+    void fail_batch(int32_t off, int32_t n_tokens, int ret) {
+        const char * err = ret == 1  ? "Context size has been exceeded." :
+                           ret == -1 ? "Invalid input batch." :
+                           ret == -4 ? "A session's cached state could not be trusted and was dropped. Send the request again." :
+                           ret == 2  ? "Decode was aborted." : "Compute error.";
+        SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err, off, n_tokens, ret);
+
+        std::set<llama_seq_id> owners;
+        for (int32_t i = off; i < off + n_tokens; ++i) {
+            owners.insert(batch.tokens[i].id_slot);
+        }
+
+        std::vector<llama_seq_id> lost;
+        if (ret == -4) {
+            for (auto id : owners) {
+                if (llama_memory_seq_lost(llama_get_memory(ctx_tgt), id)) {
+                    lost.push_back(id);
+                }
+            }
+        }
+
+        // For compute errors the core does not report which ubatches committed.
+        if (lost.empty()) {
+            lost.assign(owners.begin(), owners.end());
+        }
+        for (auto id : lost) {
+            auto & slot = slots[id];
+            if (slot.is_processing()) {
+                send_error(slot, err);
+                slot.release();
+                slot.prompt_clear();
+            }
+        }
+    }
+
+    int decode(int32_t off, uint64_t trace_id) {
+        SRV_DBG("n_batch (effective) = %d, off = %d\n", (int) batch.view.size(), off);
 
         metrics_pre_decode();
-
-        if (batch.size() == 0) {
-            SRV_WRN("%s", "no tokens to decode\n");
-
-            if (++n_empty_consecutive > 3) {
-                GGML_ABORT("fatal error - please provide logs and repro in %s\n", "https://github.com/ggml-org/llama.cpp/pull/20277");
-            }
-
-            return true; // nothing to decode
-        } else {
-            n_empty_consecutive = 0;
-        }
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
@@ -7047,63 +7208,9 @@ private:
         });
 
         if (ret != 0) {
-            {
-                std::string err;
-
-                if (n_batch == 1 && ret == 1) {
-                    // TODO: try to terminate only the largest active slot/sequence and continue with the rest
-                    //       need to remove the tokens from the current batch too
-                    err = "Context size has been exceeded.";
-                }
-
-                if (ret == -1) {
-                    err = "Invalid input batch.";
-                }
-
-                if (ret < -1) {
-                    // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
-                    err = "Compute error.";
-                }
-
-                if (ret == -4) {
-                    // the memory dropped the state of a sequence of this batch (llama_memory_seq_lost): nothing that was
-                    // computed for the batch is used, and the slots at work start again from nothing below
-                    err = "A session's cached state could not be trusted and was dropped. Send the request again.";
-                }
-
-                // TODO: handle ret == 2 (abort) when we start aborting
-
-                if (!err.empty()) {
-                    SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
-
-                    for (auto & slot : slots) {
-                        if (slot.is_processing()) {
-                            send_error(slot, err);
-                            slot.release();
-
-                            // note: it's complicated to keep track of how much of the current batch has been
-                            //       processed before the error occurred, so we simply clear the entire context
-                            slot.prompt_clear();
-                        }
-                    }
-
-                    // stop, do not retry with smaller batch size
-                    throw std::runtime_error(err);
-                }
-            }
-
-            // retry with half the batch size to try to find a free slot in the KV cache
-            if (!try_clear_idle_slots()) {
-                n_batch /= 2;
-            }
-
-            SRV_WRN("failed to find free space in the KV cache, retrying with smaller batch size, off = %d, n_batch = %d, ret = %d\n", off, n_batch, ret);
-
-            return false; // retry with the updated n_batch
-        } else {
-            // success, apply batch metrics
-            metrics_post_decode(off, batch.view.size(), has_output);
+            return ret;
         }
+        metrics_post_decode(off, batch.view.size(), has_output);
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
@@ -7152,7 +7259,7 @@ private:
             }
         }
 
-        return true;
+        return 0;
     }
 
     struct cpu_sample_result {
@@ -7956,6 +8063,10 @@ struct server_res_generator : server_res_spipe {
     }
     void error(const json & error_data) {
         status = json_value(error_data, "code", 500);
+        const int retry_after = json_value(error_data, "retry_after", 0);
+        if (retry_after > 0) {
+            headers["Retry-After"] = std::to_string(retry_after);
+        }
         data = safe_json_to_str({{ "error", error_data }});
     }
 };

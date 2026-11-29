@@ -256,6 +256,7 @@ enum error_type {
     ERROR_TYPE_NOT_FOUND,
     ERROR_TYPE_PERMISSION,
     ERROR_TYPE_UNAVAILABLE, // custom error
+    ERROR_TYPE_POOL_PRESSURE,
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
 };
@@ -794,6 +795,7 @@ struct server_metrics {
     uint64_t n_prompt_cached = 0;
 
     uint64_t n_tokens_max = 0;
+    uint64_t requests_rejected_pool_pressure_total = 0;
 
     uint64_t n_decode     = 0;
     uint64_t n_busy_slots = 0;

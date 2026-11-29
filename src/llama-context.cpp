@@ -7382,6 +7382,23 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+int64_t llama_memory_seq_free_cells(llama_memory_t mem, llama_seq_id seq_id) {
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        mem = hybrid->get_mem_attn();
+    } else if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        mem = hybrid->get_mem_attn();
+    }
+    if (auto * swa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        mem = swa->get_base();
+    }
+    auto * kv = dynamic_cast<llama_kv_cache *>(mem);
+    if (!kv) {
+        return -1;
+    }
+    const auto & cells = kv->get_cells(seq_id);
+    return cells.size() - cells.get_used();
+}
+
 bool llama_memory_can_shift(llama_memory_t mem) {
     if (!mem) {
         return false;

@@ -864,6 +864,9 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Empty cells in the global attention stream for seq_id, or -1 if that count is not available.
+    LLAMA_API int64_t llama_memory_seq_free_cells(llama_memory_t mem, llama_seq_id seq_id);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
