@@ -278,13 +278,17 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
 
     try {
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
-        get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
+        const bool read_attn = !(ggml_env_switch("LLAMA_KV_PARTIAL_STATE_LEGACY") &&
+                (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+        if (read_attn) {
+            get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
+        }
 
         get_mem_recr()->state_read(io, seq_id, flags);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {
-            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, read_attn ? &sinfos_attn : nullptr);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
                 mem_idx_stale_set(seq_id, 0);

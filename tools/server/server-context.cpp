@@ -2650,8 +2650,14 @@ private:
                 clear_ready_wake_slot();
                 continue;
             }
+            size_t n_ready_slots = 0;
+            for (const auto & s : slots) {
+                if (is_slot_ready(s.id)) {
+                    n_ready_slots++;
+                }
+            }
             int popped_id = -1;
-            if (queue_tasks.pop_deferred_task(ready_wake_slot, &ready_wake_tried, &popped_id)) {
+            if (queue_tasks.pop_deferred_task(ready_wake_slot, &ready_wake_tried, &popped_id, n_ready_slots)) {
                 ready_wake_task_id = popped_id;
                 ready_wake_tried.insert(popped_id);
                 return true;
@@ -4771,8 +4777,8 @@ private:
             return false;
         }
 
-        if (task.id_slot >= 0 && !slots.empty()) {
-            task.id_slot = task.id_slot % (int) slots.size();
+        if (task.id_slot != -1 && !slots.empty()) {
+            task.id_slot = (int) ((size_t) task.id_slot % slots.size());
         }
 
         const bool owns_ready_wake = (ready_wake_task_id >= 0 && task.id == ready_wake_task_id);

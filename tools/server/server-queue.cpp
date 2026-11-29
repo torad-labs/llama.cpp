@@ -114,7 +114,7 @@ void server_queue::pop_deferred_tasks() {
     condition_tasks.notify_one();
 }
 
-bool server_queue::pop_deferred_task(int id_slot, const std::unordered_set<int> * skip_ids, int * popped_task_id) {
+bool server_queue::pop_deferred_task(int id_slot, const std::unordered_set<int> * skip_ids, int * popped_task_id, size_t n_ready_slots) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     bool popped = false;
     if (popped_task_id != nullptr) {
@@ -125,6 +125,9 @@ bool server_queue::pop_deferred_task(int id_slot, const std::unordered_set<int> 
         auto first_any = queue_tasks_deferred.end();
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
             if (skip_ids != nullptr && skip_ids->count(it->id) > 0) {
+                continue;
+            }
+            if (it->is_parent() && n_ready_slots < 1 + it->child_tasks.size()) {
                 continue;
             }
             if (it->id_slot == id_slot) {

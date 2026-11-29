@@ -244,7 +244,7 @@ void llama_memory_recurrent::zero_rs_z() {
             return;
         }
         if (owner_context) { llama_synchronize(owner_context); }
-        for (const auto & layers : {r_l, s_l}) {
+        for (const auto & layers : {r_l, s_l, p_l}) {
             for (ggml_tensor * tensor : layers) {
                 if (!tensor) { continue; }
                 ggml_backend_tensor_memset(tensor, 0, (size_t) rs_z*tensor->nb[1], tensor->nb[1]);
@@ -254,7 +254,7 @@ void llama_memory_recurrent::zero_rs_z() {
     }
     if (is_fixed_rows()) {
         if (!zero_cells.empty() && owner_context) { llama_synchronize(owner_context); }
-        for (const auto & layers : {r_l, s_l}) {
+        for (const auto & layers : {r_l, s_l, p_l}) {
             for (ggml_tensor * tensor : layers) {
                 if (!tensor) { continue; }
                 for (const uint32_t cell : zero_cells) {
@@ -364,7 +364,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                         const uint32_t dst_row = state_row(dst_id, (uint32_t) rollback);
                         // A sibling keeps this cell. Copy the rollback snapshot before publishing a separate cell.
                         if (owner_context) { llama_synchronize(owner_context); }
-                        for (const auto & layers : {r_l, s_l}) {
+                        for (const auto & layers : {r_l, s_l, p_l}) {
                             for (ggml_tensor * tensor : layers) {
                                 if (!tensor) { continue; }
                                 std::vector<uint8_t> bytes(tensor->nb[1]);
@@ -464,7 +464,7 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
         const uint32_t target = llama_seq_to_stream(seq_id_dst, n_seq_max, n_seq_devices);
         if (owner_context) { llama_synchronize(owner_context); }
         seq_rm(seq_id_dst, -1, -1);
-        for (const auto & layers : {r_l, s_l}) {
+        for (const auto & layers : {r_l, s_l, p_l}) {
             for (ggml_tensor * tensor : layers) {
                 if (!tensor) { continue; }
                 std::vector<uint8_t> bytes(tensor->nb[1]);
@@ -780,7 +780,7 @@ void llama_memory_recurrent::settle() {
 
     // a memory whose layers keep no state here (the MTP head's) has cells and nothing a move would have carried
     bool has_state = false;
-    for (const auto & layers : {r_l, s_l}) {
+    for (const auto & layers : {r_l, s_l, p_l}) {
         for (const ggml_tensor * tensor : layers) {
             has_state = has_state || tensor != nullptr;
         }
@@ -1115,7 +1115,7 @@ void llama_memory_recurrent::set_relocate(bool value) {
     // f32 states only: a row is moved through an f32 tensor of the graph's, which a block type would not survive bit
     // for bit
     bool f32 = true;
-    for (const auto & layers : {r_l, s_l}) {
+    for (const auto & layers : {r_l, s_l, p_l}) {
         for (const ggml_tensor * tensor : layers) {
             f32 = f32 && (tensor == nullptr || tensor->type == GGML_TYPE_F32);
         }
@@ -1158,7 +1158,7 @@ void llama_memory_recurrent::relocate_states(uint32_t n_seqs) {
     }
 
     std::vector<ggml_tensor *> states;
-    for (const auto & layers : {r_l, s_l}) {
+    for (const auto & layers : {r_l, s_l, p_l}) {
         for (ggml_tensor * tensor : layers) {
             if (tensor) { states.push_back(tensor); }
         }

@@ -3700,6 +3700,10 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
                     llama_state_seq_get_data_staged(lctx.get(), pstaged.data(), psize, 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, &srow) != psize) {
                 throw std::runtime_error("staged partial state size mismatch after rollback");
             }
+            const bool expect_staged = !ggml_env_switch("LLAMA_KV_PARTIAL_STATE_LEGACY");
+            if (expect_staged && llama_state_staged_rows(lctx.get()) <= 0) {
+                throw std::runtime_error("expected staged checkpoint rows to be active");
+            }
             if (llama_state_staged_rows(lctx.get()) > 0) {
                 if (srow < 0) {
                     throw std::runtime_error("expected staged row for PLE rollback checkpoint");
