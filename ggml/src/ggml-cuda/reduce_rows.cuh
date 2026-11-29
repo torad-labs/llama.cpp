@@ -99,11 +99,63 @@ static void launch_reduce_rows_f32(const float * x, float * dst, const int ncols
     }
 }
 
+template <bool norm, bool strided>
+static __global__ void reduce_rows_narrow_f32(const float * x, float * dst, const int ncols,
+        const int64_t nrows, const reduce_rows_layout layout) {
+    ggml_cuda_pdl_sync();
+    const int64_t row = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= nrows) {
+        return;
+    }
+    const float * row_x;
+    if constexpr (strided) {
+        const int64_t i1 = row % layout.ne1;
+        const int64_t i2 = (row / layout.ne1) % layout.ne2;
+        const int64_t i3 = row / (layout.ne1 * layout.ne2);
+        row_x = (const float *) ((const char *) x + i1*layout.nb1 + i2*layout.nb2 + i3*layout.nb3);
+    } else {
+        row_x = x + row*ncols;
+    }
+    double sum = 0.0;
+    if constexpr (!strided) {
+        if (ncols % 4 == 0 && reinterpret_cast<uintptr_t>(x) % alignof(float4) == 0) {
+            const float4 * x4 = reinterpret_cast<const float4 *>(row_x);
+            const int nvec = ncols / 4;
+            for (int i = 0; i < nvec; ++i) {
+                const float4 v = x4[i];
+                sum += (double) v.x;
+                sum += (double) v.y;
+                sum += (double) v.z;
+                sum += (double) v.w;
+            }
+            dst[row] = (float) (norm ? sum / ncols : sum);
+            return;
+        }
+    }
+    for (int i = 0; i < ncols; ++i) {
+        sum += (double) row_x[i];
+    }
+    dst[row] = (float) (norm ? sum / ncols : sum);
+}
+
 static constexpr int REDUCE_ROWS_WIDE_COLS = 8192;
+static constexpr int REDUCE_ROWS_NARROW_COLS = 32;
 
 template <bool norm>
 static void reduce_rows_f32_cuda(const float * x, float * dst, const int ncols, const int nrows,
         cudaStream_t stream, const ggml_tensor * src = nullptr) {
+    if (ncols >= 1 && ncols <= REDUCE_ROWS_NARROW_COLS && nrows >= 64) {
+        const int threads = 256;
+        const int blocks = (int) (((int64_t) nrows + threads - 1) / threads);
+        const ggml_cuda_kernel_launch_params launch(dim3(blocks), dim3(threads), 0, stream);
+        if (src && !ggml_is_contiguous(src)) {
+            const reduce_rows_layout layout{src->ne[1], src->ne[2], src->nb[1], src->nb[2], src->nb[3]};
+            ggml_cuda_kernel_launch(reduce_rows_narrow_f32<norm, true>, launch, x, dst, ncols, (int64_t) nrows, layout);
+        } else {
+            ggml_cuda_kernel_launch(reduce_rows_narrow_f32<norm, false>, launch, x, dst, ncols, (int64_t) nrows, reduce_rows_layout{});
+        }
+        return;
+    }
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const bool few_rows = nrows / nsm < 2;
     const int threads = few_rows ? 512 : (ncols < 1024 ? 32 : 128);
