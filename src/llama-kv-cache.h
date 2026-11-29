@@ -486,7 +486,18 @@ private:
     uint32_t                           kv_mixed_hot_rows = 0;
     std::vector<std::vector<uint32_t>> kv_mixed_slot_to_cell; // [stream][slot] -> cell or UINT32_MAX
     std::vector<std::vector<int32_t>>  kv_mixed_cell_to_slot; // [stream][cell] -> slot or -1
-    std::vector<uint64_t>              kv_mixed_cursor;       // [stream]
+    struct hot_fifo {
+        struct links {
+            uint32_t bucket;
+            uint32_t prev;
+            uint32_t next;
+        };
+        uint32_t cursor = 0;
+        std::vector<uint32_t> expiry;
+        std::vector<links>    slots;
+        std::vector<uint32_t> free;
+    };
+    std::vector<hot_fifo>              kv_mixed_fifo;        // [stream]
     std::vector<int64_t>               kv_mixed_hot_k_idxs;
     std::vector<int64_t>               kv_mixed_hot_v_idxs;
     mutable bool                       kv_mixed_dirty_all = true;
@@ -495,8 +506,9 @@ private:
     bool kv_mixed_is_near(uint32_t strm, uint32_t cell) const;
     void kv_mixed_mark_dirty(uint32_t strm, uint32_t cell) const;
     void kv_mixed_unlink(uint32_t strm, const uint32_t * idxs, size_t n);
-    uint32_t kv_mixed_reserve(uint32_t strm);
-    void kv_mixed_link(uint32_t strm, uint32_t cell, uint32_t slot);
+    void kv_mixed_make_room(uint32_t strm, size_t count);
+    uint32_t kv_mixed_reserve(uint32_t strm, uint32_t cell);
+    uint32_t kv_mixed_link(uint32_t strm, uint32_t cell, uint32_t bucket);
     void kv_mixed_reset_stream(uint32_t strm);
     void kv_mixed_reset();
 
@@ -579,7 +591,7 @@ private:
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const;
     void state_write_hot(llama_io_write_i & io, const cell_ranges_t & cr) const;
-    void state_read_hot(llama_io_read_i & io, uint32_t strm, const slot_info & sinfo);
+    void state_read_hot(llama_io_read_i & io, uint32_t strm, const slot_info & sinfo, bool has_expiry);
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
