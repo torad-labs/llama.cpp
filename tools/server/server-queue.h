@@ -67,7 +67,12 @@ public:
 
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
     // prioritize tasks that use the specified slot, otherwise pop the oldest unnamed or child-waiting deferred task
-    bool pop_deferred_task(int id_slot, const std::unordered_set<int> * skip_ids = nullptr, int * popped_task_id = nullptr, size_t n_ready_slots = SIZE_MAX);
+    bool pop_deferred_task(
+            int id_slot,
+            const std::unordered_set<int> * skip_ids = nullptr,
+            int * popped_task_id = nullptr,
+            size_t n_ready_slots = SIZE_MAX,
+            const std::unordered_set<int> * ready_slots = nullptr);
 
     // Call when what a deferred task waited for may hold for any of them: every deferred task goes back to the main
     // queue, in the order they were deferred, and is deferred again if it still cannot run

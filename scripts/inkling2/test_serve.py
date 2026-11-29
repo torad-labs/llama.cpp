@@ -421,18 +421,32 @@ class OptionTest(unittest.TestCase):
             tuned.write_text(json.dumps({"tensor-4": {
                 "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
                 "GGML_CUDA_F32_FEW": "0", "LLAMA_INKLING2_KV_MIXED": "0",
+                "LLAMA_STATE_SAVE_ASYNC": "0", "LLAMA_STATE_RESTORE_ASYNC": "0",
+                "LLAMA_PROMPT_SHAPES": "1", "LLAMA_PROMPT_SHAPE_SMALL": "16",
+                "LLAMA_PROMPT_SHAPE_ROWS": "128", "LLAMA_CHECKPOINT_RAM_MIB": "4096",
             }}))
             # saved tuning stands when no explicit CLI override is given
             kept = plan("--tuned", str(tuned))[1]
             self.assertEqual(kept["GGML_CUDA_F32_FEW"], "0")
             self.assertEqual(kept["LLAMA_INKLING2_KV_MIXED"], "0")
+            self.assertEqual(kept["LLAMA_STATE_SAVE_ASYNC"], "0")
+            self.assertEqual(kept["LLAMA_STATE_RESTORE_ASYNC"], "0")
+            self.assertEqual(kept["LLAMA_PROMPT_SHAPES"], "1")
+            self.assertEqual(kept["LLAMA_CHECKPOINT_RAM_MIB"], "16384")
             # explicit CLI flags override saved tuning
             cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows",
-                           "--f32-few", "--kv-mixed")[1]
+                           "--f32-few", "--kv-mixed", "--save-async", "--restore-async",
+                           "--no-prompt-shapes", "--checkpoint-ram", "0")[1]
             self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", cleared)
             self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", cleared)
             self.assertNotIn("GGML_CUDA_F32_FEW", cleared)
             self.assertNotIn("LLAMA_INKLING2_KV_MIXED", cleared)
+            self.assertNotIn("LLAMA_STATE_SAVE_ASYNC", cleared)
+            self.assertNotIn("LLAMA_STATE_RESTORE_ASYNC", cleared)
+            self.assertNotIn("LLAMA_PROMPT_SHAPES", cleared)
+            self.assertNotIn("LLAMA_PROMPT_SHAPE_SMALL", cleared)
+            self.assertNotIn("LLAMA_PROMPT_SHAPE_ROWS", cleared)
+            self.assertNotIn("LLAMA_CHECKPOINT_RAM_MIB", cleared)
             self.assertEqual(cleared["GGML_CUDA_AR_HOST_OWNER_ROWS"], "1")
         for incompatible in (("--nccl-sliced-gather",), ("--host-owner-rows", "--reduction-route", "engine"),
                              ("--host-owner-rows", "--reduction-wire", "q8"), ("--host-owner-rows",)):

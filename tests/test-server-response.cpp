@@ -385,6 +385,35 @@ bool test_deferred_queue_wakeup() {
     if (!q.pop_deferred_task(5, &skip, &popped) || popped != 40 || q.queue_tasks_deferred_size() != 0) {
         return fail("expected final named waiter id=40");
     }
+
+    // Named multi-completion parent initially deferred while pinned slot 0 was busy:
+    // slot 0 frees with n_ready_slots=1 (< 3), then slot 1 (n=2), then slot 2 (n=3) must wake it.
+    {
+        server_task parent(SERVER_TASK_TYPE_COMPLETION);
+        parent.id = 50;
+        parent.id_slot = 0;
+        parent.deferred_need_children = false;
+        parent.child_tasks.emplace_back(SERVER_TASK_TYPE_COMPLETION);
+        parent.child_tasks.emplace_back(SERVER_TASK_TYPE_COMPLETION);
+        q.defer(std::move(parent));
+
+        skip.clear();
+        if (q.pop_deferred_task(0, &skip, &popped, 1)) {
+            return fail("named parent must wait while fewer than 1 + n_children slots are ready");
+        }
+        if (q.pop_deferred_task(1, &skip, &popped, 2)) {
+            return fail("named parent must wait with 2 of 3 slots ready");
+        }
+        // When pinned slot 0 is NOT in ready_slots, slot 2 freeing must not churn the parent.
+        const std::unordered_set<int> without_pinned = {1, 2, 3};
+        if (q.pop_deferred_task(2, &skip, &popped, 3, &without_pinned)) {
+            return fail("named parent must not wake while pinned slot 0 is busy");
+        }
+        const std::unordered_set<int> with_pinned = {0, 1, 2};
+        if (!q.pop_deferred_task(2, &skip, &popped, 3, &with_pinned) || popped != 50) {
+            return fail("named parent must wake when pinned slot 0 and enough child slots are ready");
+        }
+    }
     return true;
 }
 

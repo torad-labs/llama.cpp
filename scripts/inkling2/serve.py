@@ -210,7 +210,7 @@ def arguments(argv=None):
                         help="Largest power-of-two prompt ubatch with --prompt-shapes (default: 256)")
     for direction in ("save", "restore"):
         mode = parser.add_mutually_exclusive_group()
-        mode.add_argument(f"--{direction}-async", dest=f"{direction}_async", action="store_true", default=True,
+        mode.add_argument(f"--{direction}-async", dest=f"{direction}_async", action="store_true", default=None,
                           help=f"Allow KV copies for slot exchanges to {direction} in the background (default)")
         mode.add_argument(f"--{direction}-sync", dest=f"{direction}_async", action="store_false",
                           help=f"Wait for all slot-exchange copies on the server thread during {direction}")
@@ -245,7 +245,8 @@ def arguments(argv=None):
     args.explicit = explicit
     args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--")}
     profile = PROFILES[args.profile]
-    for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("mean_mask_decode", True), ("reduction_route", "host"),
+    for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
+                          ("mean_mask_decode", True), ("reduction_route", "host"),
                           ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
                           ("keep_graphs", 0), ("keep_prompt_graphs", False), ("prompt_shapes", None),
@@ -421,10 +422,8 @@ def make_plan(args):
 
     set_default_on("LLAMA_SLOT_PREFIX_COPY", args.prefix_copy, "prefix_copy")
     if args.cache_ram != 0:
-        if not args.save_async:
-            env["LLAMA_STATE_SAVE_ASYNC"] = "0"
-        if not args.restore_async:
-            env["LLAMA_STATE_RESTORE_ASYNC"] = "0"
+        set_default_on("LLAMA_STATE_SAVE_ASYNC", args.save_async, "save_async")
+        set_default_on("LLAMA_STATE_RESTORE_ASYNC", args.restore_async, "restore_async")
 
     set_default_on("LLAMA_INKLING2_BUCKET_PREFILL_KV", args.bucket_prefill_kv, "bucket_prefill_kv")
     if args.stable_prefill:
@@ -478,12 +477,20 @@ def make_plan(args):
         env.pop("LLAMA_RS_STAGE_ROWS", None)
     if args.checkpoint_ram > 0:
         env["LLAMA_CHECKPOINT_RAM_MIB"] = str(args.checkpoint_ram)
+    elif "checkpoint_ram" in args.explicit:
+        env.pop("LLAMA_CHECKPOINT_RAM_MIB", None)
     if args.prompt_shapes:
         env["LLAMA_PROMPT_SHAPES"] = "1"
         if args.prompt_shapes != 32:
             env["LLAMA_PROMPT_SHAPE_SMALL"] = str(args.prompt_shapes)
+        elif "prompt_shapes" in args.explicit:
+            env.pop("LLAMA_PROMPT_SHAPE_SMALL", None)
         if args.prompt_shape_rows is not None:
             env["LLAMA_PROMPT_SHAPE_ROWS"] = str(args.prompt_shape_rows)
+    elif "prompt_shapes" in args.explicit:
+        env.pop("LLAMA_PROMPT_SHAPES", None)
+        env.pop("LLAMA_PROMPT_SHAPE_SMALL", None)
+        env.pop("LLAMA_PROMPT_SHAPE_ROWS", None)
     if args.expert_row_limit is not None and args.expert_row_limit != 23:
         env["GGML_CUDA_MMVQ_KQUANT_MMID_MAX"] = str(args.expert_row_limit)
     elif "expert_row_limit" in args.explicit:
@@ -499,11 +506,20 @@ def make_plan(args):
     if args.reduction_route in ("host", "host-sliced"):
         env.update({"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0", "GGML_CUDA_AR_P2P_MAX_BYTES": "0",
                     "GGML_CUDA_AR_COPY_THRESHOLD": "1", "GGML_CUDA_AR_COPY_PEER": "0"})
+        if "reduction_route" in args.explicit:
+            env.pop("GGML_CUDA_NCCL_GATHER_SLICES", None)
+            env.pop("LLAMA_INKLING2_GATHER_TRANSPOSE", None)
+    elif "reduction_route" in args.explicit:
+        for key in ("GGML_CUDA_ALLREDUCE", "GGML_CUDA_AR_LL_MAX_BYTES", "GGML_CUDA_AR_P2P_MAX_BYTES",
+                    "GGML_CUDA_AR_COPY_THRESHOLD", "GGML_CUDA_AR_COPY_PEER", "GGML_CUDA_AR_GATHER_HOST_SLICES"):
+            env.pop(key, None)
     set_default_on("GGML_CUDA_AR_COPY_ENGINE_CAPTURE", args.ar_copy_capture, "ar_copy_capture")
     if args.host_owner_rows:
         if args.reduction_route == "engine" or args.reduction_wire != "bf16":
             raise ValueError("host-owner-rows requires a BF16 host or host-sliced route")
         env["GGML_CUDA_AR_HOST_OWNER_ROWS"] = "1"
+    elif "host_owner_rows" in args.explicit or args.reduction_route == "engine" or args.reduction_wire == "q8":
+        env.pop("GGML_CUDA_AR_HOST_OWNER_ROWS", None)
     if args.nccl_sliced_gather:
         if args.reduction_route != "engine":
             raise ValueError("nccl-sliced-gather requires the engine route")

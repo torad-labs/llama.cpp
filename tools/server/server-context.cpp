@@ -1233,6 +1233,10 @@ struct server_slot {
         mem.seq_cp(id, other.id, -1, -1);
 
         other.prompt = prompt.clone();
+
+        std::vector<uint8_t> spec_state;
+        common_speculative_get_state(spec, id, spec_state);
+        common_speculative_set_state(spec, other.id, spec_state);
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1254,6 +1258,10 @@ struct server_slot {
         other.checkpoints_wait();
         other.prompt = prompt.clone();
         other.init_sampler();
+
+        std::vector<uint8_t> spec_state;
+        common_speculative_get_state(spec, id, spec_state);
+        common_speculative_set_state(spec, other.id, spec_state);
     }
 };
 
@@ -2610,14 +2618,14 @@ private:
                 clear_ready_wake_slot();
                 continue;
             }
-            size_t n_ready_slots = 0;
+            std::unordered_set<int> ready_slots;
             for (const auto & s : slots) {
                 if (is_slot_ready(s.id)) {
-                    n_ready_slots++;
+                    ready_slots.insert(s.id);
                 }
             }
             int popped_id = -1;
-            if (queue_tasks.pop_deferred_task(ready_wake_slot, &ready_wake_tried, &popped_id, n_ready_slots)) {
+            if (queue_tasks.pop_deferred_task(ready_wake_slot, &ready_wake_tried, &popped_id, ready_slots.size(), &ready_slots)) {
                 ready_wake_task_id = popped_id;
                 ready_wake_tried.insert(popped_id);
                 return true;
@@ -2967,9 +2975,6 @@ private:
         source.checkpoints_wait();
         source.copy_prompt_to(recipient);
         recipient.lora = source.lora;
-        std::vector<uint8_t> state;
-        common_speculative_get_state(spec.get(), source.id, state);
-        common_speculative_set_state(spec.get(), recipient.id, state);
         SLT_INF(recipient, "copied the prompt of active slot %d, %d tokens, to reuse %zu of them\n",
                 source.id, source.prompt.n_tokens(), n_reuse);
     }
@@ -7613,17 +7618,27 @@ private:
                 n_accepted_per_pos[i]++;
             }
 
-            // add accepted tokens to the prompt
+            // Trim draft tokens before delivering verified tokens one by one so context-limit
+            // checks and saved slot state match plain decoding.
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+            const int pos_first = slot.prompt.n_tokens();
 
-            slot.sampled = ids.back(); // last accepted token
-            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", ids.back(), ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-
-            // the prompt already holds ids[0..n-1): ids[i] sits at pos_first + i
-            const int pos_first = slot.prompt.n_tokens() - ((int) ids.size() - 1);
+            auto trim_slot_mem = [&]() -> bool {
+                const llama_pos p0 = slot.prompt.tokens.pos_next();
+                llama_state_seq_async_wait(slot.ctx_tgt, slot.id);
+                if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1)) {
+                    return false;
+                }
+                if (slot.ctx_dft) {
+                    llama_state_seq_async_wait(slot.ctx_dft, slot.id);
+                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, p0, -1)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
@@ -7648,13 +7663,31 @@ private:
                 }
 
                 if (!process_token(result, slot)) {
+                    if (!trim_slot_mem()) {
+                        const auto & ckpt = slot.spec_ckpt;
+                        if (ckpt.n_tokens > 0 && ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                            if (slot.ctx_dft) {
+                                GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                            }
+                            slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                            slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        } else {
+                            slot.prompt_clear();
+                        }
+                    }
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
 
                     return;
                 }
+
+                if (i + 1 < ids.size()) {
+                    slot.prompt.tokens.push_back(ids[i]);
+                }
             }
+
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             slot.print_timings_tg();
 

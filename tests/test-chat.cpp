@@ -8149,6 +8149,33 @@ static void test_inkling2_media_blocks() {
     assert_equals(U + T + "a" + E,                             render({ "a" }));
 }
 
+// Inkling native tool grammar must enforce function.parameters (e.g. required object keys).
+static void test_inkling2_tool_schema() {
+    LOG_DBG("%s\n", __func__);
+
+    common_chat_templates_ptr tmpls(common_chat_templates_init(nullptr, INKLING2_MIN_TEMPLATE));
+    common_chat_templates_inputs inputs;
+    inputs.messages = { message_user };
+    inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    common_chat_tool tool;
+    tool.name = "search";
+    tool.description = "Search docs";
+    tool.parameters = R"({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false})";
+    inputs.tools = { tool };
+
+    const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+    GGML_ASSERT(!params.grammar.empty());
+    auto grammar = build_grammar(params.grammar);
+    GGML_ASSERT(grammar != nullptr);
+
+    const std::string valid   = R"(<|message_model|>search<|content_invoke_tool_json|>{"name":"search","args":{"query":"hello"}}<|end_message|>)";
+    const std::string empty   = R"(<|message_model|>search<|content_invoke_tool_json|>{"name":"search","args":{}}<|end_message|>)";
+    const std::string scalar  = R"(<|message_model|>search<|content_invoke_tool_json|>{"name":"search","args":123}<|end_message|>)";
+    assert_equals(true,  match_string(valid,  grammar.get()));
+    assert_equals(false, match_string(empty,  grammar.get()));
+    assert_equals(false, match_string(scalar, grammar.get()));
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -9183,6 +9210,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_deepseek_v4_1_message_fields();
         test_inkling2_media_blocks();
+        test_inkling2_tool_schema();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
         test_prompt_parts();

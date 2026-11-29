@@ -114,7 +114,12 @@ void server_queue::pop_deferred_tasks() {
     condition_tasks.notify_one();
 }
 
-bool server_queue::pop_deferred_task(int id_slot, const std::unordered_set<int> * skip_ids, int * popped_task_id, size_t n_ready_slots) {
+bool server_queue::pop_deferred_task(
+        int id_slot,
+        const std::unordered_set<int> * skip_ids,
+        int * popped_task_id,
+        size_t n_ready_slots,
+        const std::unordered_set<int> * ready_slots) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     bool popped = false;
     if (popped_task_id != nullptr) {
@@ -128,13 +133,20 @@ bool server_queue::pop_deferred_task(int id_slot, const std::unordered_set<int> 
                 continue;
             }
             if (it->is_parent() && n_ready_slots < 1 + it->child_tasks.size()) {
+                // Record that the pinned slot became ready while waiting on child slots.
+                if (it->id_slot == id_slot) {
+                    it->deferred_need_children = true;
+                }
                 continue;
             }
             if (it->id_slot == id_slot) {
                 chosen = it;
                 break;
             }
-            if (first_any == queue_tasks_deferred.end() && (it->id_slot == -1 || it->deferred_need_children)) {
+            const bool pinned_ready = ready_slots == nullptr || it->id_slot == -1 || ready_slots->count(it->id_slot) > 0;
+            const bool parent_ready = it->is_parent() && ready_slots != nullptr && ready_slots->count(it->id_slot) > 0;
+            if (first_any == queue_tasks_deferred.end() &&
+                    (it->id_slot == -1 || (it->deferred_need_children && pinned_ready) || parent_ready)) {
                 first_any = it;
             }
         }
