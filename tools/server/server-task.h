@@ -627,6 +627,12 @@ struct server_task_result_metrics : server_task_result {
     // these are immediate stats, not accumulated (server_metrics is cumulative)
     int n_processing_slots = 0;
     int n_tasks_deferred = 0;
+    int n_slots_resident = 0;
+    int n_slots_idle = 0;
+    int n_slots_offloaded = 0;
+    size_t prompt_cache_bytes = 0;
+    size_t prompt_cache_entries = 0;
+    server_prompt_cache_stats prompt_cache_stats;
 
     server_metrics metrics;
 
@@ -796,6 +802,10 @@ struct server_prompt_data {
     }
 };
 
+enum class server_prompt_cache_reason { exchange, idle, pressure };
+
+const char * server_prompt_cache_reason_name(server_prompt_cache_reason reason);
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     // shared with a restore that still copies from it (server_prompt_cache::restoring)
@@ -803,6 +813,7 @@ struct server_prompt_cache_state {
     // The beginning of the restorable memory, including recurrent/SWA state.
     llama_pos pos_min = 0;
     size_t cached_size = 0;
+    server_prompt_cache_reason reason = server_prompt_cache_reason::exchange;
 
     size_t size() const {
         if (cached_size != 0) {
@@ -834,6 +845,16 @@ enum class server_prompt_cache_result {
 };
 
 const char * server_prompt_cache_result_name(server_prompt_cache_result result);
+
+struct server_prompt_cache_save {
+    int32_t id_slot = -1;
+    server_prompt_cache_reason reason = server_prompt_cache_reason::exchange;
+    server_prompt_cache_result result = server_prompt_cache_result::failed;
+    int n_tokens = 0;
+    size_t n_bytes = 0;
+    int64_t elapsed_us = 0;
+    std::weak_ptr<const server_prompt_data> snapshot;
+};
 
 struct server_prompt_cache_test_access;
 struct server_prompt_cache;
@@ -867,7 +888,15 @@ private:
         const llama_context * ctx_dft;
         int32_t id_slot;
         std::shared_ptr<const server_prompt_data> data;
+        int64_t t_start;
+        int n_tokens;
+        size_t n_bytes;
+        size_t n_checkpoints;
+        size_t n_copies;
+        bool consumed;
+        server_prompt_cache_reason reason;
     };
+    void restore_done(const restoring_state & state, bool async);
     std::list<restoring_state> restoring;
 
     // A snapshot a context still copies to (LLAMA_STATE_SAVE_ASYNC): it joins the cache when reap() finds its copy done.
@@ -875,25 +904,24 @@ private:
         const llama_context * ctx_tgt;
         const llama_context * ctx_dft;
         int32_t id_slot;
-        uint64_t save_gen;
         int64_t t_start;
-        int64_t t_placed;
         size_t n_copies;
         server_prompt_cache_state state;
     };
     std::list<saving_state> saving;
-    uint64_t next_save_gen = 1;
-    std::vector<std::pair<int32_t, uint64_t>> saved_completions;
+    std::vector<server_prompt_cache_save> saved_completions;
     // A slot whose copied snapshot the limits took out of the cache again, with its tokens: the task that comes back for the slot gets that result, not another copy.
     std::map<int32_t, std::pair<size_t, server_prompt_cache_result>> saving_refused;
 
     // the state joins the cache and the limits are applied: saved, or no_space when they took it out again
     // n_copies: the tensor ranges its save copied (llama_state_seq_n_copies), for the log
     server_prompt_cache_result publish(server_prompt_cache_state && state, const server_prompt_cache_state * protect, int32_t id_slot,
-            size_t n_copies);
+            size_t n_copies, int64_t t_start);
 
+    std::list<server_prompt_cache_state>::const_iterator find_cached(
+            const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
     void insert_state(server_prompt_cache_state && state);
-    std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::iterator it);
+    std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::iterator it, bool for_space = false);
 
 public:
     // in bytes, 0 = no limit
@@ -905,15 +933,19 @@ public:
     size_t size() const;
 
     size_t n_tokens() const;
+    size_t n_entries() const { return states.size(); }
+    bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const;
+
+    server_prompt_cache_stats stats;
 
     server_prompt_cache_result save_idle(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft,
             common_speculative * spec, int32_t id_slot, server_prompt_cache_refusal & refusal);
 
-    // async: the caller can come back for the slot. With LLAMA_STATE_SAVE_ASYNC=1 the result is then saving, a thread of
-    // the context copies the state while the other slots decode, and take_saved() says when a copy is done.
+    // Timed offload always saves asynchronously. For exchanges, LLAMA_STATE_SAVE_ASYNC controls async saves.
     server_prompt_cache_result save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft,
             common_speculative * spec, int32_t id_slot, const server_prompt_cache_state * protect = nullptr,
-            bool allow_evict = true, bool async = false);
+            bool allow_evict = true, bool async = false,
+            server_prompt_cache_reason reason = server_prompt_cache_reason::exchange, server_prompt_cache_save * info = nullptr);
 
     static size_t reusable_prefix(const server_prompt & prompt, const server_tokens & tokens_new,
             llama_pos pos_min, int32_t n_swa, std::optional<size_t> lcp = std::nullopt);
@@ -948,8 +980,8 @@ public:
     // this slot's most recent async save was refused by cache limits and is ready to report
     bool has_save_refusal(int32_t id_slot, size_t n_tokens) const;
 
-    // completed (id_slot, save_gen) entries since the last call
-    std::vector<std::pair<int32_t, uint64_t>> take_saved_slots();
+    // Completed async saves since the last call, including refused publications.
+    std::vector<server_prompt_cache_save> take_saved_slots();
 
     // a save's copy was done since the last call: a task deferred for its slot can be taken up again
     bool take_saved() { return !take_saved_slots().empty(); }

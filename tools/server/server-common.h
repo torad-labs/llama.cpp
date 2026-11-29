@@ -761,6 +761,29 @@ struct server_slot_stats {
 
 // shared between server_context_impl and server_task_result_*
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
+struct server_prompt_cache_stats {
+    uint64_t evictions = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t restores = 0;
+    uint64_t restored_bytes = 0;
+    int64_t restore_time_us = 0;
+
+    static constexpr std::array<double, 10> restore_bounds = {0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 10};
+    std::array<uint64_t, restore_bounds.size()> restore_buckets = {};
+
+    void add_restore(size_t bytes, int64_t elapsed_us) {
+        ++restores;
+        restored_bytes += bytes;
+        restore_time_us += elapsed_us;
+        for (size_t i = 0; i < restore_bounds.size(); ++i) {
+            if (elapsed_us <= restore_bounds[i] * 1e6) {
+                ++restore_buckets[i];
+            }
+        }
+    }
+};
+
 struct server_metrics {
     int64_t t_start = 0;
 
@@ -792,6 +815,9 @@ struct server_metrics {
 
     // tokens reused from the cache need no decode, so they only have a count
     uint64_t n_prompt_cached = 0;
+    uint64_t n_prompt_restored = 0;
+    uint64_t n_idle_offloads = 0;
+    uint64_t n_pressure_offloads = 0;
 
     uint64_t n_tokens_max = 0;
 
