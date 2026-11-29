@@ -1592,7 +1592,10 @@ static llama_token dspark_draw(const llama_sampling_row & row, float inv_temp, f
 
 void common_dspark_depth::reset(int32_t n_max, int32_t n_min) {
     *this = {};
-    const int32_t hi = std::max<int32_t>(1, n_max);
+    if (n_max <= 0) {
+        return;
+    }
+    const int32_t hi = n_max;
     const int32_t lo = std::max<int32_t>(1, std::min<int32_t>(n_min, hi));
     for (int32_t d = hi; d >= lo; d -= 2) {
         rungs.push_back(d);
@@ -1649,17 +1652,9 @@ void common_dspark_depth::flush_ema() {
         const double mean_del = round_delivered_sum / (double) round_delivered_seqs;
         // decay per-rung yield only on observations of that rung so sparse probes accumulate cleanly
         const double w = std::min<double>(4.0, std::sqrt((double) round_delivered_seqs));
-        if (rung_weight[r] > 0.0) {
-            const uint64_t gap = round_serial > last_rung_round[r] ? round_serial - last_rung_round[r] : 0;
-            if (gap > (uint64_t) (4 * steady_period)) {
-                rung_delivered[r] = 0.0;
-                rung_weight[r] = 0.0;
-            } else if (gap > (uint64_t) (2 * steady_period) && rung_weight[r] > 3.0) {
-                // cap stale incumbent mass only after >32-round idle gap so regular 16/32-round probes accumulate freely
-                const double scale = 3.0 / rung_weight[r];
-                rung_delivered[r] *= scale;
-                rung_weight[r] = 3.0;
-            }
+        if (rung_weight[r] > 0.0 && round_serial > last_rung_round[r] + rung_yield_ttl) {
+            rung_delivered[r] = 0.0;
+            rung_weight[r] = 0.0;
         }
         rung_delivered[r] = ema_keep * rung_delivered[r] + w * mean_del;
         rung_weight[r]    = ema_keep * rung_weight[r]    + w;
@@ -1688,7 +1683,7 @@ double common_dspark_depth::rung_expected_tokens(int rung) const {
     }
     const double prior = expected_tokens(rungs[rung]);
     if (rung < (int) rung_weight.size() && rung_weight[rung] >= 2.5 &&
-            round_serial <= last_rung_round[rung] + (uint64_t) (4 * steady_period)) {
+            round_serial <= last_rung_round[rung] + rung_yield_ttl) {
         // trust low-variance survival prior unless >=3 rounds show a >2-sigma trimmed-block divergence
         const double w = rung_weight[rung];
         const double mean = rung_delivered[rung] / w;
@@ -1707,7 +1702,7 @@ double common_dspark_depth::median_time(int rung) const {
     if (rung < 0 || rung >= (int) n_samples.size() || n_samples[rung] < 2) {
         return 0.0;
     }
-    if (round_serial > last_sample_round[rung] + (uint64_t) (4 * steady_period)) {
+    if (round_serial > last_sample_round[rung] + timing_ttl) {
         return 0.0;
     }
     auto sorted = samples[rung];
@@ -1738,7 +1733,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
 
     if (rungs.empty()) {
         invalidate_round();
-        return 1;
+        return 0;
     }
     if (members.empty() || members.front() < 0 || !std::is_sorted(members.begin(), members.end()) ||
             std::adjacent_find(members.begin(), members.end()) != members.end()) {
@@ -1755,7 +1750,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
                 seen_shapes.push_back(shape);
             } else {
                 const int r = active_rung;
-                if (n_samples[r] > 0 && round_serial > last_sample_round[r] + (uint64_t) (4 * steady_period)) {
+                if (n_samples[r] > 0 && round_serial > last_sample_round[r] + timing_ttl) {
                     n_samples[r] = 0;
                     next_sample[r] = 0;
                 }
@@ -1771,9 +1766,10 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
     const size_t n_active = members.size();
     const int32_t hi = rungs.back();
     const int32_t n_total = std::max<int32_t>((int32_t) n_active, n_generating);
-    const int32_t budget_rows = moe_banks_max_rows - (n_total - (int32_t) n_active);
-    const int32_t row_cap = budget_rows > 0 ? budget_rows / (int32_t) n_active - 1 : 0;
-    const int32_t cap_d = std::min<int32_t>(hi, std::min<int32_t>(slot_n_max > 0 ? slot_n_max : hi, row_cap));
+    // server pads every generating slot up to n_draft_rows, so cap total rows = n_total * (d + 1) <= 256
+    const int32_t row_cap = moe_banks_max_rows / n_total - 1;
+    const int32_t slot_cap = slot_n_max < 0 ? hi : slot_n_max;
+    const int32_t cap_d = std::min<int32_t>(hi, std::min<int32_t>(slot_cap, row_cap));
     if (cap_d <= 0) {
         return 0;
     }
@@ -1815,6 +1811,15 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
 
     cur_rung = std::min(cur_rung, max_elig);
 
+    const auto leave_rung = [&](int old_r) {
+        if (old_r >= 0 && old_r < (int) rung_weight.size() && rung_weight[old_r] > 3.0) {
+            // trim departing incumbent mass so future recovery probes adapt without forgetting its mean
+            const double scale = 3.0 / rung_weight[old_r];
+            rung_delivered[old_r] *= scale;
+            rung_weight[old_r] = 3.0;
+        }
+    };
+
     bool switched = false;
     const double t_cur = median_time(cur_rung);
     if (t_cur > 0.0) {
@@ -1837,6 +1842,9 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
             }
         }
         if (best != cur_rung) {
+            if (best < cur_rung) {
+                leave_rung(cur_rung);
+            }
             cur_rung = best;
             rounds_since_probe = 0;
             switched = true;
@@ -1860,9 +1868,9 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
                 }
             }
         }
-        if (cur_rung < max_elig && (t_cur <= 0.0 || median_time(cur_rung + 1) <= 0.0) &&
+        if (cur_rung < max_elig && t_cur <= 0.0 &&
                 rung_weight[cur_rung + 1] >= 0.75 &&
-                round_serial <= last_rung_round[cur_rung + 1] + (uint64_t) (4 * steady_period)) {
+                round_serial <= last_rung_round[cur_rung + 1] + rung_yield_ttl) {
             const double s = cold_tps(cur_rung + 1);
             if (s > best_score) {
                 best_score = s;
@@ -1870,6 +1878,9 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
             }
         }
         if (best != cur_rung) {
+            if (best < cur_rung) {
+                leave_rung(cur_rung);
+            }
             cur_rung = best;
             rounds_since_probe = 0;
         }

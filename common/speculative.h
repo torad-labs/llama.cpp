@@ -63,6 +63,8 @@ struct common_dspark_depth {
     static constexpr int32_t long_ctx_threshold = 131072;
     static constexpr int32_t warmup_period = 8;
     static constexpr int32_t steady_period = 16;
+    static constexpr uint64_t timing_ttl = 6 * steady_period;
+    static constexpr uint64_t rung_yield_ttl = 8 * steady_period;
     static constexpr float ema_keep = 15.0f / 16.0f;
     static constexpr double hysteresis = 0.05;
     static constexpr double cold_drop_hysteresis = 0.10;

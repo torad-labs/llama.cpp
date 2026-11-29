@@ -2577,15 +2577,20 @@ static bool test_dspark_adaptive(llama_model *) {
         if (c.rungs != std::vector<int32_t>({ 1, 3 })) return fail("rung ladder (3,1)");
         c.reset(4, 4);
         if (c.rungs != std::vector<int32_t>({ 4 }) || !c.enabled()) return fail("single rung should keep row-cap active");
+        c.reset(0, 0);
+        if (c.enabled() || c.begin_round({ 0 }, 20000, 0, 10.0) != 0) return fail("n_max=0 must stay disabled and return 0");
     }
 
-    // 256-row MOE_EXPERT_BANKS cap (drafting + non-drafting generating slots, and single-rung depth 1)
+    // 256-row MOE_EXPERT_BANKS cap (drafting + server-padded generating slots, and single-rung depth 1)
     {
         common_dspark_depth c;
         c.reset(7, 1);
         std::vector<llama_seq_id> m36(36);
         std::iota(m36.begin(), m36.end(), 0);
         if (c.begin_round(m36, 20000, 7, 10.0) > 5) return fail("36 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m63(63);
+        std::iota(m63.begin(), m63.end(), 0);
+        if (c.begin_round(m63, 20000, 3, 15.0, 65) > 2) return fail("63 drafting + 2 excluded slots exceeded 256-row padded cap");
         std::vector<llama_seq_id> m64(64);
         std::iota(m64.begin(), m64.end(), 0);
         if (c.begin_round(m64, 20000, 7, 20.0) > 3) return fail("64 slots exceeded 256-row cap");
@@ -2593,6 +2598,7 @@ static bool test_dspark_adaptive(llama_model *) {
         std::iota(m128.begin(), m128.end(), 0);
         if (c.begin_round(m128, 20000, 7, 22.0) != 1) return fail("128 slots should cap at d=1 (256 rows)");
         if (c.begin_round(m128, 20000, 7, 23.0, 129) != 0) return fail("128 drafting + 1 anchor-only exceeded 256-row cap");
+        if (c.begin_round({ 0 }, 20000, 0, 23.5) != 0) return fail("slot_n_max=0 must return 0");
         std::vector<llama_seq_id> m129(129);
         std::iota(m129.begin(), m129.end(), 0);
         if (c.begin_round(m129, 20000, 7, 24.0) != 0) return fail("129 slots exceeded 256-row cap");
@@ -2859,14 +2865,27 @@ static bool test_dspark_adaptive(llama_model *) {
             c.observe_accept(0, d, d, d >= 3 ? d3_acc : 0, false, false);
             now += clean ? (d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0) : 300.0;
             d = c.begin_round(m, 20000, 7, now);
-            if (c.rungs[c.cur_rung] >= 3) {
+            if (c.rungs[c.cur_rung] == 3) {
                 promoted = true;
             } else if (promoted) {
-                return fail("3-of-4 mixed trimmed-block oscillated back to d=1 after promotion");
+                return fail("3-of-4 mixed trimmed-block changed rung after settling at d=3");
             }
         }
-        if (!promoted || c.rungs[c.cur_rung] < 3) {
+        if (!promoted || c.rungs[c.cur_rung] != 3) {
             return fail("3-of-4 mixed trimmed-block probes failed to promote d=3");
+        }
+        // Then make d=5 deliver 6 tokens/90ms (+53% over d=3's 3/69ms) under clean traffic: must promote d=5
+        if (d3_acc == 2) {
+            for (int r = 0; r < 600; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                const int32_t acc = d == 5 ? 5 : d == 3 ? 2 : 0;
+                c.observe_accept(0, d, d, acc, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : d == 5 ? 90.0 : 120.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 5) {
+                return fail("d=3 -> d=5 trimmed-block 6-tok/90ms transition failed to promote d=5");
+            }
         }
     }
 
