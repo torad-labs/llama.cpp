@@ -913,10 +913,7 @@ def test_young_branch_is_saved_when_every_slot_is_occupied(monkeypatch):
 def test_simultaneous_requests_read_the_shared_prefix_once(monkeypatch, cache_prompt, identical):
     replies = []
     for copy_prefix in (False, True):
-        if copy_prefix:
-            monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
-        else:
-            monkeypatch.delenv("LLAMA_SLOT_PREFIX_COPY", raising=False)
+        monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1" if copy_prefix else "0")
         server.no_cache_idle_slots = True
         server.n_slots = 4
         server.n_ctx = 8192
