@@ -5970,6 +5970,7 @@ private:
                         draft_params.drafting = true;
                         draft_params.n_max    = n_draft_max;
                         draft_params.n_remaining = slot.n_remaining();
+                        draft_params.n_generating = n_generating;
                         draft_params.pos0     = slot.prompt.tokens.pos_next();
                         draft_params.id_last  = slot.sampled;
                         draft_params.prompt   = &spec_prompt;

@@ -107,10 +107,11 @@ struct common_dspark_depth {
     int active_verify_count = 0;
 
     void reset(int32_t n_max, int32_t n_min);
-    bool enabled() const { return rungs.size() > 1; }
+    bool enabled() const { return !rungs.empty(); }
     void invalidate_round();
     void flush_ema();
-    int32_t begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max, double now);
+    int32_t begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max,
+            double now, int32_t n_generating = 0);
     void observe_verify(const std::vector<llama_seq_id> & row_seqs, bool has_embd);
     void observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_checked, int32_t n_accepted,
             bool is_replay = false, bool is_other = false);
@@ -251,6 +252,9 @@ struct common_speculative_draft_params {
 
     // tokens the request may still emit (-1 when unlimited), so adaptive drafters ignore unverified tail rows
     int32_t n_remaining = -1;
+
+    // total generating slots in this step (including non-drafting slots), for batch row budgeting
+    int32_t n_generating = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

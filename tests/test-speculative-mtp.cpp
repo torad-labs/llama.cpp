@@ -2576,10 +2576,10 @@ static bool test_dspark_adaptive(llama_model *) {
         c.reset(3, 1);
         if (c.rungs != std::vector<int32_t>({ 1, 3 })) return fail("rung ladder (3,1)");
         c.reset(4, 4);
-        if (c.rungs != std::vector<int32_t>({ 4 }) || c.enabled()) return fail("single rung should disable adaptive");
+        if (c.rungs != std::vector<int32_t>({ 4 }) || !c.enabled()) return fail("single rung should keep row-cap active");
     }
 
-    // 256-row MOE_EXPERT_BANKS cap and slot_n_max cap
+    // 256-row MOE_EXPERT_BANKS cap (drafting + non-drafting generating slots, and single-rung depth 1)
     {
         common_dspark_depth c;
         c.reset(7, 1);
@@ -2592,6 +2592,7 @@ static bool test_dspark_adaptive(llama_model *) {
         std::vector<llama_seq_id> m128(128);
         std::iota(m128.begin(), m128.end(), 0);
         if (c.begin_round(m128, 20000, 7, 22.0) != 1) return fail("128 slots should cap at d=1 (256 rows)");
+        if (c.begin_round(m128, 20000, 7, 23.0, 129) != 0) return fail("128 drafting + 1 anchor-only exceeded 256-row cap");
         std::vector<llama_seq_id> m129(129);
         std::iota(m129.begin(), m129.end(), 0);
         if (c.begin_round(m129, 20000, 7, 24.0) != 0) return fail("129 slots exceeded 256-row cap");
@@ -2599,6 +2600,10 @@ static bool test_dspark_adaptive(llama_model *) {
         std::iota(m256.begin(), m256.end(), 0);
         if (c.begin_round(m256, 20000, 7, 26.0) != 0) return fail("256 slots exceeded 256-row cap");
         if (c.begin_round({ 0, 1 }, 20000, 3, 30.0) > 3) return fail("slot_n_max cap ignored");
+        common_dspark_depth c1;
+        c1.reset(1, 1);
+        if (c1.begin_round(m128, 20000, 1, 10.0) != 1) return fail("single-rung d=1 at 128 slots");
+        if (c1.begin_round(m129, 20000, 1, 20.0) != 0) return fail("single-rung d=1 at 129 slots exceeded 256-row cap");
     }
 
     // First-sample cold CUDA graph discard and contamination rejection
@@ -2831,8 +2836,8 @@ static bool test_dspark_adaptive(llama_model *) {
         }
     }
 
-    // 3-of-4 mixed traffic with clean upward probes: sparse probe yield must accumulate and promote d=3
-    {
+    // 3-of-4 mixed traffic with clean upward probes: sparse probe yield must accumulate and hold d=3 without oscillating
+    for (int32_t d3_acc : { 3, 2 }) {
         common_dspark_depth c;
         c.reset(7, 1);
         const std::vector<llama_seq_id> m = { 0 };
@@ -2845,16 +2850,22 @@ static bool test_dspark_adaptive(llama_model *) {
             d = c.begin_round(m, 20000, 7, now);
         }
         if (c.rungs[c.cur_rung] != 1) return fail("3-of-4 mixed test did not settle at d=1");
-        for (int r = 0; r < 500; ++r) {
+        bool promoted = false;
+        for (int r = 0; r < 800; ++r) {
             auto rows = verify_rows(m, d);
             const bool clean = (d >= 3) || (r % 4 == 0);
             if (!clean) rows.push_back(99);
             c.observe_verify(rows, false);
-            c.observe_accept(0, d, d, d >= 3 ? d : 0, false, false);
+            c.observe_accept(0, d, d, d >= 3 ? d3_acc : 0, false, false);
             now += clean ? (d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0) : 300.0;
             d = c.begin_round(m, 20000, 7, now);
+            if (c.rungs[c.cur_rung] >= 3) {
+                promoted = true;
+            } else if (promoted) {
+                return fail("3-of-4 mixed trimmed-block oscillated back to d=1 after promotion");
+            }
         }
-        if (c.rungs[c.cur_rung] < 3) {
+        if (!promoted || c.rungs[c.cur_rung] < 3) {
             return fail("3-of-4 mixed trimmed-block probes failed to promote d=3");
         }
     }

@@ -1654,8 +1654,8 @@ void common_dspark_depth::flush_ema() {
             if (gap > (uint64_t) (4 * steady_period)) {
                 rung_delivered[r] = 0.0;
                 rung_weight[r] = 0.0;
-            } else if (gap >= (uint64_t) steady_period && rung_weight[r] > 3.0) {
-                // cap stale incumbent mass after idle gap so recovery probes adapt without starving sparse probes
+            } else if (gap > (uint64_t) (2 * steady_period) && rung_weight[r] > 3.0) {
+                // cap stale incumbent mass only after >32-round idle gap so regular 16/32-round probes accumulate freely
                 const double scale = 3.0 / rung_weight[r];
                 rung_delivered[r] *= scale;
                 rung_weight[r] = 3.0;
@@ -1692,10 +1692,11 @@ double common_dspark_depth::rung_expected_tokens(int rung) const {
         // trust low-variance survival prior unless >=3 rounds show a >2-sigma trimmed-block divergence
         const double w = rung_weight[rung];
         const double mean = rung_delivered[rung] / w;
-        const double two_sigma = std::min(3.2, 0.70 * (double) rungs[rung]);
-        const double excess = std::abs(mean - prior) - two_sigma / std::sqrt(w);
+        const double se = std::min(1.6, 0.35 * (double) rungs[rung]) / std::sqrt(w);
+        const double excess = std::abs(mean - prior) - 2.0 * se;
         if (excess > 0.0) {
-            const double prior_w = 4.0 / (1.0 + excess * excess);
+            const double z = excess / se;
+            const double prior_w = 4.0 / (1.0 + z * z);
             return (rung_delivered[rung] + prior_w * prior) / (w + prior_w);
         }
     }
@@ -1730,7 +1731,8 @@ bool common_dspark_depth::round_complete() const {
     return true;
 }
 
-int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max, double now) {
+int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max,
+        double now, int32_t n_generating) {
     flush_ema();
     ++round_serial;
 
@@ -1768,7 +1770,9 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
 
     const size_t n_active = members.size();
     const int32_t hi = rungs.back();
-    const int32_t row_cap = moe_banks_max_rows / (int32_t) n_active - 1;
+    const int32_t n_total = std::max<int32_t>((int32_t) n_active, n_generating);
+    const int32_t budget_rows = moe_banks_max_rows - (n_total - (int32_t) n_active);
+    const int32_t row_cap = budget_rows > 0 ? budget_rows / (int32_t) n_active - 1 : 0;
     const int32_t cap_d = std::min<int32_t>(hi, std::min<int32_t>(slot_n_max > 0 ? slot_n_max : hi, row_cap));
     if (cap_d <= 0) {
         return 0;
@@ -2331,11 +2335,13 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             std::vector<llama_seq_id> members;
             llama_pos max_pos = 0;
             int32_t slot_n_max = params.n_max;
+            int32_t n_generating = 0;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 const auto & dp = dparams[seq_id];
                 if (!dp.drafting) {
                     continue;
                 }
+                n_generating = std::max(n_generating, dp.n_generating);
                 const int32_t n = (int32_t) dp.pos0;
                 if (n <= 0) {
                     continue;
@@ -2355,7 +2361,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 }
             }
             if (!members.empty()) {
-                d_step = depth_ctrl.begin_round(members, max_pos, slot_n_max, mtp_now());
+                d_step = depth_ctrl.begin_round(members, max_pos, slot_n_max, mtp_now(), n_generating);
                 if (d_step <= 0) {
                     return;
                 }
