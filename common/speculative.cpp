@@ -1611,6 +1611,7 @@ void common_dspark_depth::reset(int32_t n_max, int32_t n_min) {
     samples.assign(rungs.size(), {});
     n_samples.assign(rungs.size(), 0);
     next_sample.assign(rungs.size(), 0);
+    last_sample_round.assign(rungs.size(), 0);
     cur_rung = (int) rungs.size() - 1;
 }
 
@@ -1644,10 +1645,12 @@ void common_dspark_depth::flush_ema() {
 
     if (round_delivered_seqs > 0 && round_delivered_rung >= 0 && round_delivered_rung < (int) rung_delivered.size()) {
         const double mean_del = round_delivered_sum / (double) round_delivered_seqs;
+        // scale per-round weight sublinearly with batch size so c=1 noise is damped while c>=16 adapts faster
+        const double w = std::min<double>(4.0, std::sqrt((double) round_delivered_seqs));
         for (size_t r = 0; r < rung_delivered.size(); ++r) {
             if ((int) r == round_delivered_rung) {
-                rung_delivered[r] = ema_keep * rung_delivered[r] + mean_del;
-                rung_weight[r]    = ema_keep * rung_weight[r]    + 1.0;
+                rung_delivered[r] = ema_keep * rung_delivered[r] + w * mean_del;
+                rung_weight[r]    = ema_keep * rung_weight[r]    + w;
             } else if (rung_weight[r] * ema_keep >= 0.25) {
                 rung_delivered[r] *= ema_keep;
                 rung_weight[r]    *= ema_keep;
@@ -1677,8 +1680,8 @@ double common_dspark_depth::rung_expected_tokens(int rung) const {
     }
     const double prior = expected_tokens(rungs[rung]);
     if (rung < (int) rung_weight.size() && rung_weight[rung] > 0.0) {
-        // Empirical Bayes shrinkage blends direct per-rung yield with low-variance survival prior
-        constexpr double prior_w = 2.0;
+        // Empirical Bayes shrinkage keeps single-stream probes low-variance while letting real trimmed-block gaps win
+        constexpr double prior_w = 8.0;
         return (rung_delivered[rung] + prior_w * prior) / (rung_weight[rung] + prior_w);
     }
     return prior;
@@ -1686,6 +1689,9 @@ double common_dspark_depth::rung_expected_tokens(int rung) const {
 
 double common_dspark_depth::median_time(int rung) const {
     if (rung < 0 || rung >= (int) n_samples.size() || n_samples[rung] < 2) {
+        return 0.0;
+    }
+    if (round_serial > last_sample_round[rung] + (uint64_t) (4 * steady_period)) {
         return 0.0;
     }
     auto sorted = samples[rung];
@@ -1711,6 +1717,7 @@ bool common_dspark_depth::round_complete() const {
 
 int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max, double now) {
     flush_ema();
+    ++round_serial;
 
     if (rungs.empty()) {
         invalidate_round();
@@ -1731,9 +1738,14 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
                 seen_shapes.push_back(shape);
             } else {
                 const int r = active_rung;
+                if (n_samples[r] > 0 && round_serial > last_sample_round[r] + (uint64_t) (4 * steady_period)) {
+                    n_samples[r] = 0;
+                    next_sample[r] = 0;
+                }
                 samples[r][next_sample[r]] = elapsed;
                 next_sample[r] = (next_sample[r] + 1) % history;
                 n_samples[r] = std::min(history, n_samples[r] + 1);
+                last_sample_round[r] = round_serial;
             }
         }
     }
@@ -1761,6 +1773,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
     if (n_shifted || ctx_bucket != timing_ctx_bucket) {
         std::fill(n_samples.begin(), n_samples.end(), 0);
         std::fill(next_sample.begin(), next_sample.end(), 0);
+        std::fill(last_sample_round.begin(), last_sample_round.end(), 0);
         timing_n_active = n_active;
         timing_ctx_bucket = ctx_bucket;
         rounds_in_regime = 0;
@@ -1808,7 +1821,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
         }
     }
 
-    // fallback rule before timing settles or under sustained mixed prefill+decode: handles collapse and upward recovery
+    // fallback rule before timing settles or after timing goes stale under mixed prefill+decode
     if (!switched && rounds_in_regime >= warmup_period) {
         const auto cold_tps = [&](int r) {
             return rung_expected_tokens(r) / (1.0 + cold_cost_per_token * rungs[r]);
@@ -1845,7 +1858,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
     bool needs_warmup = false;
     for (int delta : { -1, 1 }) {
         const int nbr = cur_rung + delta;
-        if (nbr >= 0 && nbr <= max_elig && n_samples[nbr] < 2) {
+        if (nbr >= 0 && nbr <= max_elig && median_time(nbr) <= 0.0) {
             needs_warmup = true;
         }
     }
@@ -1857,11 +1870,12 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
             if (nbr < 0 || nbr > max_elig) {
                 return false;
             }
-            if (nbr > cur_rung && n_samples[nbr] >= 2) {
+            if (nbr > cur_rung && median_time(nbr) > 0.0) {
                 const int32_t tail = rungs[cur_rung] - 1;
                 if (tail >= 0 && tail < (int32_t) trials.size() && trials[tail] >= 4.0f &&
                         (double) hits[tail] / (double) trials[tail] < upward_tail_min_p) {
-                    return false;
+                    // slow upward probes on dead tail, but never starve trimmed-block recovery
+                    return rounds_since_probe >= 2 * steady_period;
                 }
             }
             return true;
@@ -1870,7 +1884,7 @@ int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & membe
         const int order[2] = { cur_rung + probe_dir, cur_rung - probe_dir };
         if (needs_warmup) {
             for (int nbr : order) {
-                if (can_probe(nbr) && n_samples[nbr] < 2) {
+                if (can_probe(nbr) && median_time(nbr) <= 0.0) {
                     pick = nbr;
                     break;
                 }
@@ -1996,6 +2010,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<int32_t> last_drafted;
     std::vector<int32_t> last_checked;
     std::vector<int32_t> verify_passes;
+    std::vector<int32_t> verified_rows;
     std::vector<llama_seq_id> verify_row_seqs;
 
     // Inkling sampled drafting: the k candidates a row is drawn from (0: greedy), a generator a sequence and the seed it was
@@ -2061,6 +2076,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 last_drafted.assign(n_seq, 0);
                 last_checked.assign(n_seq, 0);
                 verify_passes.assign(n_seq, 0);
+                verified_rows.assign(n_seq, 0);
                 if (adaptive) {
                     LOG_INF("%s: - Inkling2 DSpark adaptive depth enabled (%zu rungs, %d..%d)\n",
                             __func__, depth_ctrl.rungs.size(), depth_ctrl.rungs.front(), depth_ctrl.rungs.back());
@@ -2119,6 +2135,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 last_drafted[seq_id] = 0;
                 last_checked[seq_id] = 0;
                 verify_passes[seq_id] = 0;
+                verified_rows[seq_id] = 0;
             }
             depth_ctrl.invalidate_round();
         }
@@ -2132,6 +2149,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 last_drafted[seq_id] = 0;
                 last_checked[seq_id] = 0;
                 verify_passes[seq_id] = 0;
+                verified_rows[seq_id] = 0;
             }
             depth_ctrl.invalidate_round();
         }
@@ -2141,17 +2159,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     bool process(const common_batch & batch_in) override {
         if (adaptive && batch_in.size() > 0) {
             verify_row_seqs.resize((size_t) batch_in.size());
-            std::vector<uint8_t> seen(n_seq, 0);
+            std::vector<int32_t> row_counts(n_seq, 0);
             for (int32_t k = 0; k < batch_in.size(); ++k) {
                 const llama_seq_id sid = batch_in.tokens[k].seq_id;
                 verify_row_seqs[k] = sid;
                 if (batch_in.has_token() && sid >= 0 && (size_t) sid < last_drafted.size() && last_drafted[sid] > 0) {
-                    seen[sid] = 1;
+                    row_counts[sid]++;
                 }
             }
-            for (size_t sid = 0; sid < seen.size(); ++sid) {
-                if (seen[sid]) {
+            for (size_t sid = 0; sid < row_counts.size(); ++sid) {
+                if (row_counts[sid] > 0) {
                     verify_passes[sid]++;
+                    verified_rows[sid] = row_counts[sid];
                 }
             }
             depth_ctrl.observe_verify(verify_row_seqs, batch_in.has_embd());
@@ -2167,11 +2186,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         if (adaptive && seq_id >= 0 && (size_t) seq_id < last_drafted.size()) {
             const int32_t drafted = last_drafted[seq_id];
             const int32_t checked = last_checked[seq_id];
+            const int32_t actual_drafted = verified_rows[seq_id] > 0 ? verified_rows[seq_id] - 1 : 0;
             const bool is_replay = verify_passes[seq_id] != 1;
             last_drafted[seq_id] = 0;
             last_checked[seq_id] = 0;
             verify_passes[seq_id] = 0;
-            depth_ctrl.observe_accept(seq_id, drafted, checked, (int32_t) n_accepted, is_replay, is_other);
+            verified_rows[seq_id] = 0;
+            const int32_t eff_checked = std::min(checked, actual_drafted);
+            const int32_t eff_drafted = actual_drafted == drafted ? drafted : std::max(drafted, actual_drafted);
+            depth_ctrl.observe_accept(seq_id, eff_drafted, eff_checked, (int32_t) n_accepted, is_replay, is_other);
         }
     }
 
@@ -2303,6 +2326,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 if (context_pos[context_row] != pos) {
                     continue;
                 }
+                if (dp.n_max >= 0 && dp.n_max < params.n_min) {
+                    continue;
+                }
                 members.push_back(seq_id);
                 max_pos = std::max(max_pos, dp.pos0);
                 if (dp.n_max >= std::max<int32_t>(1, params.n_min)) {
@@ -2333,6 +2359,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 const llama_pos pos = n - 1;
                 context_row = size_t(seq_id)*context_rows + size_t(pos)%context_rows;
                 if (context_pos[context_row] != pos) {
+                    continue;
+                }
+                if (adaptive && dp.n_max >= 0 && dp.n_max < params.n_min) {
                     continue;
                 }
             }
@@ -2448,9 +2477,18 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 }
             }
             if (adaptive) {
+                int32_t checked = (int32_t) common_speculative_n_check(result.size(), dp.n_remaining);
+                const llama_vocab * vocab_tgt = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+                for (int32_t j = 0; j < checked; ++j) {
+                    if (llama_vocab_is_eog(vocab_tgt, result[j])) {
+                        checked = j;
+                        break;
+                    }
+                }
                 last_drafted[seq_id] = (int32_t) result.size();
-                last_checked[seq_id] = (int32_t) common_speculative_n_check(result.size(), dp.n_remaining);
+                last_checked[seq_id] = checked;
                 verify_passes[seq_id] = 0;
+                verified_rows[seq_id] = 0;
             }
         }
     }

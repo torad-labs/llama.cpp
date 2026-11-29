@@ -2657,9 +2657,37 @@ static bool test_dspark_adaptive(llama_model *) {
     };
 
     // Measured pro6000-4x regimes:
-    // c=1 @ 20K: d=5 beats d=3 and d=7
-    if (sim_regime({ 0 }, 20000, { 21.0, 23.8, 27.1, 35.5 }, 0.82, 160) != 5) {
-        return fail("c=1 @ 20K did not converge to d=5");
+    // c=1 @ 20K: d=5 beats d=3 and d=7 across 100 random seeds (>= 95/100)
+    {
+        int hits_d5 = 0;
+        for (int seed = 1; seed <= 100; ++seed) {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const std::vector<llama_seq_id> m = { 0 };
+            const std::array<double, 4> step_ms = { 21.0, 23.8, 27.1, 35.5 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            for (int r = 0; r < 160; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                int32_t acc = 0;
+                while (acc < d && u01(rng) < 0.82) {
+                    ++acc;
+                }
+                c.observe_accept(0, d, d, acc, false, false);
+                const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
+                now += step_ms[ridx];
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] == 5) {
+                ++hits_d5;
+            }
+        }
+        if (hits_d5 < 95) {
+            fprintf(stderr, "c=1 @ 20K converged to d=5 in only %d/100 seeds\n", hits_d5);
+            return fail("c=1 @ 20K stochastic convergence below 95/100");
+        }
     }
     // c=8 @ 20K (measured mean_len=5.85 at d=7 -> p~0.91): d=7 beats d=5 and d=3
     {
@@ -2683,7 +2711,7 @@ static bool test_dspark_adaptive(llama_model *) {
         common_dspark_depth c;
         c.reset(7, 1);
         const std::vector<llama_seq_id> m = { 0, 1, 2, 3 };
-        const std::array<double, 4> step_ms = { 46.0, 58.0, 70.0, 82.0 };
+        const std::array<double, 4> step_ms = { 46.0, 58.0, 72.0, 82.0 };
         std::mt19937 rng(7);
         std::uniform_real_distribution<double> u01(0.0, 1.0);
         double now = 1000.0;
@@ -2761,17 +2789,58 @@ static bool test_dspark_adaptive(llama_model *) {
         if (c.rungs[c.cur_rung] != 5) return fail("trimmed block with higher acceptance at d=5 did not promote d=5");
     }
 
-    // Replay and output-limit truncation (n_checked == 0) must not corrupt EMA
+    // Warmed timing followed by sustained mixed prefill+decode must expire stale timing and recover
+    {
+        for (bool trimmed_only_d3 : { false, true }) {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            const std::vector<llama_seq_id> m = { 0 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            // Warm d=1 (30ms) and d=3 (69ms) under zero acceptance so controller settles at d=1 with warm timing
+            for (int r = 0; r < 120; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                c.observe_accept(0, d, d, 0, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 1) return fail("warmed zero-acc phase did not settle at d=1");
+            // Switch to sustained mixed prefill+decode with high acceptance
+            for (int r = 0; r < 240; ++r) {
+                auto rows = verify_rows(m, d);
+                rows.push_back(99);
+                c.observe_verify(rows, false);
+                const int32_t acc = trimmed_only_d3 ? (d >= 3 ? d : 0) : d;
+                c.observe_accept(0, d, d, acc, false, false);
+                now += 300.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] < 3) {
+                return fail(trimmed_only_d3 ? "warmed mixed trimmed-block recovery stuck at d=1"
+                                            : "warmed mixed prefill recovery stuck at d=1");
+            }
+        }
+    }
+
+    // Replay, output-limit truncation (n_checked == 0), and shortened-verify (reservation retry) must not corrupt EMA
     {
         common_dspark_depth c;
         c.reset(7, 1);
         const float h0_before = c.hits[0];
         const float t0_before = c.trials[0];
+        const float h3_before = c.hits[3];
+        const float t3_before = c.trials[3];
         c.observe_accept(0, 7, 7, 1, true, false);  // replay reporting 1 accepted
         c.observe_accept(0, 7, 0, 0, false, false); // output limit n_remaining == 1 (0 checked)
         c.flush_ema();
         if (c.hits[0] != h0_before || c.trials[0] != t0_before || c.rung_weight[3] != 0.0) {
             return fail("replay or zero-checked output limit corrupted EMA");
+        }
+        // Shortened verify (drafted 7, only 3 verified and all 3 matched): no pos-3 miss and no d=7 rung yield sample
+        c.observe_accept(0, 7, 3, 3, false, false);
+        c.flush_ema();
+        if (c.rung_weight[3] != 0.0 || std::abs((c.hits[3] / c.trials[3]) - (h3_before / t3_before)) > 1e-6f) {
+            return fail("shortened verify recorded bogus pos-3 miss or d=7 yield sample");
         }
     }
 

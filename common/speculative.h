@@ -86,10 +86,12 @@ struct common_dspark_depth {
     std::vector<std::array<double, history>> samples;
     std::vector<int> n_samples;
     std::vector<int> next_sample;
+    std::vector<uint64_t> last_sample_round;
     std::vector<std::pair<size_t, int>> seen_shapes;
 
     int cur_rung = 0;
     int probe_dir = -1;
+    uint64_t round_serial = 0;
     int32_t rounds_in_regime = 0;
     int32_t rounds_since_probe = 0;
     size_t timing_n_active = 0;

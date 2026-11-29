@@ -1850,6 +1850,9 @@ private:
         const bool spec_dspark = std::find(params_base.speculative.types.begin(),
                                            params_base.speculative.types.end(),
                                            COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end();
+        const bool spec_dflash = std::find(params_base.speculative.types.begin(),
+                                           params_base.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
         // the MTP head's options are read only where it drafts: without draft-mtp no draft context is built and the
@@ -1861,7 +1864,7 @@ private:
                           "--spec-draft-mtp-adaptive need the MTP head drafting (--spec-type draft-mtp)\n");
             return false;
         }
-        if (!spec_dspark && draft_opts.dspark_adaptive && !(has_draft && params_base.speculative.types.empty())) {
+        if (!spec_dspark && !spec_dflash && draft_opts.dspark_adaptive && !(has_draft && params_base.speculative.types.empty())) {
             SRV_ERR("%s", "--spec-draft-dspark-adaptive needs DSpark drafting (--spec-type draft-dspark)\n");
             return false;
         }
