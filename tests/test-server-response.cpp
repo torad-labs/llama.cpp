@@ -328,12 +328,63 @@ bool test_prompt_budget() {
     return true;
 }
 
+// Deferred task ordering: re-deferred waiters keep ascending id order, named-slot waiters
+// do not block unnamed waiters for other slots, and min_task_id advances within one wakeup pass.
+bool test_deferred_queue_wakeup() {
+    server_queue q;
+    std::vector<int> processed;
+    q.on_new_task([&](server_task && task, bool) {
+        processed.push_back(task.id);
+        return true;
+    });
+    q.on_update_slots([]() {});
+
+    auto make_task = [](int id, int id_slot) {
+        server_task t(SERVER_TASK_TYPE_COMPLETION);
+        t.id = id;
+        t.id_slot = id_slot;
+        return t;
+    };
+
+    // Defer out of order: named slot 5 (id=10), unnamed (id=30), unnamed (id=20).
+    q.defer(make_task(10, 5));
+    q.defer(make_task(30, -1));
+    q.defer(make_task(20, -1));
+
+    // Slot 7 ready: skips named slot 5, pops oldest unnamed (id=20).
+    if (!q.pop_deferred_task(7, -1)) {
+        return fail("expected unnamed waiter for slot 7");
+    }
+    // Simulate id=20 re-deferring and advancing min_task_id=20 for slot 7 -> pops id=30.
+    q.defer(make_task(20, -1));
+    if (!q.pop_deferred_task(7, 20)) {
+        return fail("expected next unnamed waiter after min_task_id=20");
+    }
+    // No unnamed waiter past id=30.
+    if (q.pop_deferred_task(7, 30)) {
+        return fail("unexpected waiter popped past id=30");
+    }
+    // Slot 5 ready: pops named slot 5 waiter (id=10), leaving id=20 deferred.
+    if (!q.pop_deferred_task(5, -1)) {
+        return fail("expected named waiter for slot 5");
+    }
+    if (q.queue_tasks_deferred_size() != 1) {
+        return fail("expected exactly one deferred waiter remaining");
+    }
+    // Next ready slot pops re-deferred id=20.
+    if (!q.pop_deferred_task(9, -1) || q.queue_tasks_deferred_size() != 0) {
+        return fail("re-deferred waiter was lost");
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
     bool ok = true;
     ok = test_prompt_admission_fairness() && ok;
     ok = test_prompt_budget() && ok;
+    ok = test_deferred_queue_wakeup() && ok;
     ok = test_reader_of_several_tasks() && ok;
     ok = test_dropped_results() && ok;
     ok = test_broadcast() && ok;

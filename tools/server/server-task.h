@@ -173,6 +173,7 @@ struct server_task {
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)
+    int64_t t_enqueue = 0; // host us when posted to server_queue
 
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
@@ -873,13 +874,15 @@ private:
         const llama_context * ctx_tgt;
         const llama_context * ctx_dft;
         int32_t id_slot;
+        uint64_t save_gen;
         int64_t t_start;
         int64_t t_placed;
         size_t n_copies;
         server_prompt_cache_state state;
     };
     std::list<saving_state> saving;
-    bool saved = false;
+    uint64_t next_save_gen = 1;
+    std::vector<std::pair<int32_t, uint64_t>> saved_completions;
     // A slot whose copied snapshot the limits took out of the cache again, with its tokens: the task that comes back for the slot gets that result, not another copy.
     std::map<int32_t, std::pair<size_t, server_prompt_cache_result>> saving_refused;
 
@@ -929,11 +932,26 @@ public:
     // The copies that are done: a restored snapshot is freed, a saved one joins the cache, where protect stays. wait: every copy is waited for first, as before the contexts are freed.
     void reap(bool wait = false, const server_prompt_cache_state * protect = nullptr);
 
+    // Wait for at most one in-flight save to finish if none are ready yet, then reap completed copies.
+    void reap_one(const server_prompt_cache_state * protect = nullptr);
+
     // a save still copies
     bool is_saving() const { return !saving.empty(); }
 
+    // this slot currently has an in-flight async save
+    bool is_saving_slot(int32_t id_slot) const;
+
+    // exact state (tokens, lora, pos_min, checkpoints) is already stored in the cache
+    bool is_cached(const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
+
+    // this slot's most recent async save was refused by cache limits and is ready to report
+    bool has_save_refusal(int32_t id_slot, size_t n_tokens) const;
+
+    // completed (id_slot, save_gen) entries since the last call
+    std::vector<std::pair<int32_t, uint64_t>> take_saved_slots();
+
     // a save's copy was done since the last call: a task deferred for its slot can be taken up again
-    bool take_saved() { return std::exchange(saved, false); }
+    bool take_saved() { return !take_saved_slots().empty(); }
 
     // LLAMA_PROMPT_CACHE_DIR, at a stop: every snapshot is written to a file of its own in dir, oldest first, and leaves
     // the cache. id is of the models the snapshots are states of: open() takes the files written with the same one.

@@ -218,10 +218,51 @@ static bool test_store_open() {
 static bool test_store_open() { return true; }
 #endif
 
+static bool test_is_cached_checkpoints() {
+    server_prompt_cache cache(0, 0);
+    server_prompt_cache_state st;
+    st.pos_min = 0;
+    st.prompt.tokens.push_back(11);
+    st.prompt.tokens.push_back(22);
+    st.data->main.resize(64);
+    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+    ckpt->n_tokens = 2;
+    ckpt->pos_min = 0;
+    ckpt->pos_max = 1;
+    st.prompt.checkpoints.push_back(ckpt);
+    server_prompt_cache_test_access::insert(cache, std::move(st));
+
+    server_prompt query;
+    query.tokens.push_back(11);
+    query.tokens.push_back(22);
+    query.checkpoints.push_back(ckpt);
+    if (!cache.is_cached(query, 0, nullptr)) {
+        fprintf(stderr, "FAIL: exact cached state with matching checkpoint was not detected\n");
+        return false;
+    }
+    // Missing draft bytes must fail when ctx_dft is non-null.
+    if (cache.is_cached(query, 0, reinterpret_cast<const llama_context *>(1))) {
+        fprintf(stderr, "FAIL: state without draft data matched non-null ctx_dft\n");
+        return false;
+    }
+    // Extra uncovered checkpoint must not match.
+    auto ckpt2 = std::make_shared<common_prompt_checkpoint>();
+    ckpt2->n_tokens = 1;
+    ckpt2->pos_min = 0;
+    ckpt2->pos_max = 0;
+    query.checkpoints.push_back(ckpt2);
+    if (cache.is_cached(query, 0, nullptr)) {
+        fprintf(stderr, "FAIL: uncovered checkpoint falsely matched cached state\n");
+        return false;
+    }
+    return true;
+}
+
 int main() {
     if (!test_update_eviction_accounting()) { return 5; }
     if (!test_idle_refusal_invalidation()) { return 6; }
     if (!test_store_open()) { return 7; }
+    if (!test_is_cached_checkpoints()) { return 8; }
 
     server_slot_stats stats;
     // Nine delivered decode tokens over three verification rounds. The first

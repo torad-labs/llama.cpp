@@ -1802,6 +1802,49 @@ static size_t state_copies(const llama_context * ctx_tgt, const llama_context * 
 }
 
 // LLAMA_STATE_SAVE_ASYNC=1: a slot's state saved for a task that can come back for the slot returns once its layout is written, and a thread of the context copies its rows to the snapshot while the other slots decode (llama_state_seq_get_data_async)
+bool server_prompt_cache::is_saving_slot(int32_t id_slot) const {
+    return std::any_of(saving.begin(), saving.end(),
+        [id_slot](const saving_state & cur) { return cur.id_slot == id_slot; });
+}
+
+bool server_prompt_cache::has_save_refusal(int32_t id_slot, size_t n_tokens) const {
+    const auto it = saving_refused.find(id_slot);
+    return it != saving_refused.end() && it->second.first == n_tokens;
+}
+
+std::vector<std::pair<int32_t, uint64_t>> server_prompt_cache::take_saved_slots() {
+    std::vector<std::pair<int32_t, uint64_t>> out;
+    out.swap(saved_completions);
+    return out;
+}
+
+bool server_prompt_cache::is_cached(const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const {
+    if (prompt.tokens.empty() || pos_min < 0) {
+        return false;
+    }
+    // A longer recurrent snapshot need not be able to roll back to this prompt.
+    // Only deduplicate an exact state with at least the same checkpoint coverage.
+    for (const auto & state : states) {
+        if (state.data->main.empty() || (ctx_dft && state.data->drft.empty()) ||
+                state.prompt.tokens.size() != prompt.tokens.size() || !are_lora_equal(state.prompt.lora, prompt.lora) ||
+                state.prompt.tokens.get_common_prefix(prompt.tokens) != prompt.tokens.size() || state.pos_min > pos_min) {
+            continue;
+        }
+        bool covered = true;
+        for (const auto & checkpoint : prompt.checkpoints) {
+            covered = covered && std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
+                [&](const std::shared_ptr<const common_prompt_checkpoint> & saved) {
+                    return saved->n_tokens == checkpoint->n_tokens && saved->pos_min == checkpoint->pos_min &&
+                           saved->pos_max == checkpoint->pos_max;
+                });
+        }
+        if (covered) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool state_save_async() {
     static const bool async = ggml_env_switch("LLAMA_STATE_SAVE_ASYNC");
     return async;
@@ -1845,25 +1888,8 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
     }
 
     const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot);
-    // A longer recurrent snapshot need not be able to roll back to this prompt.
-    // Only deduplicate an exact state with at least the same checkpoint coverage.
-    for (const auto & state : states) {
-        if (state.data->main.empty() || (ctx_dft && state.data->drft.empty()) ||
-                state.prompt.tokens.size() != prompt.tokens.size() || !are_lora_equal(state.prompt.lora, prompt.lora) ||
-                state.prompt.tokens.get_common_prefix(prompt.tokens) != prompt.tokens.size() || state.pos_min > pos_min) {
-            continue;
-        }
-        bool covered = true;
-        for (const auto & checkpoint : prompt.checkpoints) {
-            covered = covered && std::any_of(state.prompt.checkpoints.begin(), state.prompt.checkpoints.end(),
-                [&](const std::shared_ptr<const common_prompt_checkpoint> & saved) {
-                    return saved->n_tokens == checkpoint->n_tokens && saved->pos_min == checkpoint->pos_min &&
-                           saved->pos_max == checkpoint->pos_max;
-                });
-        }
-        if (covered) {
-            return server_prompt_cache_result::already_cached;
-        }
+    if (is_cached(prompt, pos_min, ctx_dft)) {
+        return server_prompt_cache_result::already_cached;
     }
 
     try {
@@ -1949,8 +1975,8 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
                 return server_prompt_cache_result::failed;
             }
             SRV_TRC("cache_save reason=saving slot=%d tokens=%d bytes=%zu\n", id_slot, prompt.n_tokens(), size_new);
-            saving.push_back({ ctx_tgt, ctx_dft, id_slot, t_start, ggml_time_us() - t_start, state_copies(ctx_tgt, ctx_dft),
-                    std::move(pending) });
+            saving.push_back({ ctx_tgt, ctx_dft, id_slot, next_save_gen++, t_start, ggml_time_us() - t_start,
+                    state_copies(ctx_tgt, ctx_dft), std::move(pending) });
             return server_prompt_cache_result::saving;
         }
         if (llama_state_seq_get_data_ext(ctx_tgt, pending.data->main.data(), size_tgt, id_slot,
@@ -2169,9 +2195,10 @@ void server_prompt_cache::reap(bool wait, const server_prompt_cache_state * prot
             ++it;
             continue;
         }
-        const int32_t id_slot = it->id_slot;
-        const double  t_copy  = (ggml_time_us() - it->t_start) / 1000.0;
-        const double  t_here  = it->t_placed / 1000.0;
+        const int32_t  id_slot  = it->id_slot;
+        const uint64_t save_gen = it->save_gen;
+        const double   t_copy   = (ggml_time_us() - it->t_start) / 1000.0;
+        const double   t_here   = it->t_placed / 1000.0;
         // the room for this one was made before its copy. The state its save protected may have left the cache since: the one kept here is the one this call's caller holds
         const size_t n_tokens = it->state.prompt.tokens.size();
         const auto result = publish(std::move(it->state), protect, id_slot, it->n_copies);
@@ -2180,9 +2207,22 @@ void server_prompt_cache::reap(bool wait, const server_prompt_cache_state * prot
         }
         SRV_INF("slot %d saved to the prompt cache %.2f ms after the save started, %.2f ms of them on the server's thread, result=%s\n",
                 id_slot, t_copy, t_here, server_prompt_cache_result_name(result));
-        saved = true;
+        saved_completions.emplace_back(id_slot, save_gen);
         it = saving.erase(it);
     }
+}
+
+void server_prompt_cache::reap_one(const server_prompt_cache_state * protect) {
+    reap(false, protect);
+    if (!saved_completions.empty() || saving.empty()) {
+        return;
+    }
+    const auto & oldest = saving.front();
+    llama_state_seq_async_wait(oldest.ctx_tgt, oldest.id_slot);
+    if (oldest.ctx_dft) {
+        llama_state_seq_async_wait(oldest.ctx_dft, oldest.id_slot);
+    }
+    reap(false, protect);
 }
 
 void server_prompt_cache::update(const server_prompt_cache_state * protect) {

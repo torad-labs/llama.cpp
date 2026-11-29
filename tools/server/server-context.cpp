@@ -1608,6 +1608,10 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    // slots that recently finished saving or released and can wake deferred tasks
+    std::deque<int> ready_wake_slots;
+    int ready_wake_slot = -1;
+    int ready_wake_min_id = -1;
 
     // LLAMA_PROMPT_CACHE_DIR: a directory of these models' own in it, where a stop leaves the prompt cache and the next start takes it from
     std::string prompt_cache_dir;
@@ -2301,7 +2305,7 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
-                queue_tasks.pop_deferred_task(id_slot);
+                wake_deferred_for_slot(id_slot);
             };
 
             slot.callback_on_reset = [this](const server_slot & slot) {
@@ -2597,14 +2601,121 @@ private:
         }
     }
 
+    bool is_slot_saving(int32_t id_slot) const {
+        return prompt_cache && prompt_cache->is_saving_slot(id_slot);
+    }
+
+    bool is_slot_ready(int id_slot) {
+        const server_slot * s = get_slot_by_id(id_slot);
+        return s && !s->is_processing() && !is_slot_saving(id_slot);
+    }
+
+    bool is_slot_already_saved(const server_slot & slot) const {
+        if (!prompt_cache || slot.prompt.tokens.empty()) {
+            return true;
+        }
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        return prompt_cache->is_cached(slot.prompt, pos_min, ctx_dft) ||
+               prompt_cache->has_save_refusal(slot.id, slot.prompt.tokens.size());
+    }
+
+    bool advance_ready_wake(bool start_slot) {
+        while (true) {
+            if (ready_wake_slot < 0) {
+                if (ready_wake_slots.empty()) {
+                    return false;
+                }
+                ready_wake_slot = ready_wake_slots.front();
+                ready_wake_slots.pop_front();
+                ready_wake_min_id = -1;
+                start_slot = true;
+            }
+            if (!is_slot_ready(ready_wake_slot)) {
+                ready_wake_slot = -1;
+                ready_wake_min_id = -1;
+                continue;
+            }
+            if (queue_tasks.pop_deferred_task(ready_wake_slot, start_slot ? -1 : ready_wake_min_id)) {
+                return true;
+            }
+            ready_wake_slot = -1;
+            ready_wake_min_id = -1;
+        }
+    }
+
+    void wake_deferred_for_slot(int id_slot) {
+        if (id_slot < 0 || queue_tasks.queue_tasks_deferred_size() == 0) {
+            return;
+        }
+        if (ready_wake_slot != id_slot &&
+                std::find(ready_wake_slots.begin(), ready_wake_slots.end(), id_slot) == ready_wake_slots.end()) {
+            ready_wake_slots.push_back(id_slot);
+        }
+        if (ready_wake_slot < 0) {
+            advance_ready_wake(true);
+        }
+    }
+
+    void wake_deferred_from_prompt_cache() {
+        if (!prompt_cache) {
+            return;
+        }
+        const auto completed = prompt_cache->take_saved_slots();
+        for (const auto & entry : completed) {
+            wake_deferred_for_slot(entry.first);
+        }
+    }
+
+    void on_task_deferred(int id_task) {
+        if (ready_wake_slot < 0) {
+            return;
+        }
+        if (!is_slot_ready(ready_wake_slot)) {
+            ready_wake_slot = -1;
+            ready_wake_min_id = -1;
+            advance_ready_wake(true);
+            return;
+        }
+        if (id_task > ready_wake_min_id) {
+            ready_wake_min_id = id_task;
+            advance_ready_wake(false);
+        }
+    }
+
+    void on_slot_launched(int id_slot) {
+        if (ready_wake_slot == id_slot || (ready_wake_slot >= 0 && !is_slot_ready(ready_wake_slot))) {
+            ready_wake_slot = -1;
+            ready_wake_min_id = -1;
+        }
+        if (ready_wake_slot < 0 && !ready_wake_slots.empty()) {
+            advance_ready_wake(true);
+            return;
+        }
+        // If no save is active and deferred tasks remain, let the next ready slot start progress.
+        if (ready_wake_slot < 0 && prompt_cache && !prompt_cache->is_saving() &&
+                queue_tasks.queue_tasks_deferred_size() > 0) {
+            for (const auto & s : slots) {
+                if (is_slot_ready(s.id)) {
+                    wake_deferred_for_slot(s.id);
+                    break;
+                }
+            }
+        }
+    }
+
     server_slot * get_available_slot(const server_task & task, bool & saved_prompt) {
         server_slot * ret = nullptr;
 
         // before a slot is matched by what it holds
         drop_lost_slots();
+        if (prompt_cache) {
+            prompt_cache->reap(false);
+            wake_deferred_from_prompt_cache();
+        }
 
         bool update_cache = false;
         std::optional<size_t> resident_reuse;
+        size_t best_saving_reuse = 0;
         // the idle slot an empty slot starts as a copy of, and the tokens the request reuses of it [LLAMA_SLOT_PREFIX_COPY]
         const server_slot * donor = nullptr;
         size_t donor_reuse = 0;
@@ -2612,14 +2723,18 @@ private:
         id_slot_copied = -1;
         // the adapters the task runs with: a state made with others is not reused for it
         const auto task_lora = get_task_lora(task);
+        const bool named = task.id_slot != -1;
 
         // if a specific slot is requested, use it (still goes through cache update logic below)
-        if (task.id_slot != -1) {
+        if (named) {
             ret = get_slot_by_id(task.id_slot);
             if (ret) {
                 // a busy slot is returned untouched, the caller defers the task
                 if (ret->is_processing()) {
                     return ret;
+                }
+                if (is_slot_saving(ret->id)) {
+                    return nullptr;
                 }
 
                 SLT_INF(*ret, "selected slot by id (%d)\n", task.id_slot);
@@ -2631,9 +2746,8 @@ private:
 
         // find the slot that has at least n% prompt similarity
         if (slot_prompt_similarity != 0.0f) {
-            const bool named = task.id_slot != -1;
             float f_sim_best = 0;
-            // the idle slots that hold a prompt, each with the tokens the request can reuse from it
+            // the ready idle slots that hold a prompt, each with the tokens the request can reuse from it
             std::vector<std::pair<server_slot *, size_t>> held;
             bool has_empty = false;
             const server_slot * passed = nullptr;
@@ -2652,10 +2766,13 @@ private:
                 }
 
                 const auto & tokens = slot.prompt.tokens;
+                const bool saving_now = is_slot_saving(slot.id);
 
                 // skip the slot if it does not contains cached tokens
                 if (tokens.empty()) {
-                    has_empty = true;
+                    if (!saving_now) {
+                        has_empty = true;
+                    }
                     SLT_TRC(slot, "%s", " - skipping, slot is empty\n");
                     continue;
                 }
@@ -2670,6 +2787,12 @@ private:
                 }
                 const size_t reusable = lora_clash ? 0 : server_prompt_cache::reusable_prefix(slot.prompt, task.tokens,
                         llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), n_swa_reuse, lcp_len);
+                if (saving_now) {
+                    best_saving_reuse = std::max(best_saving_reuse, reusable);
+                    SLT_TRC(slot, " - skipping, async save in flight (reusable=%zu)\n", reusable);
+                    continue;
+                }
+
                 const float f_sim_cur = task.tokens.empty() ? 0.0f : float(reusable) / task.tokens.size();
 
                 SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu, lcp=%zu) > %.3f\n",
@@ -2727,11 +2850,18 @@ private:
                 }
                 const size_t margin = task.tokens.size() / 4;
                 const int64_t t_now = ggml_time_us();
+                const bool save_busy = prompt_cache && prompt_cache->is_saving();
+                bool best_cached = false;
                 for (const auto & cur : held) {
                     // A separate donor keeps the reusable prefix, so the cheapest victim need not hold it.
-                    if ((donor || cur.second + margin >= reuse_best) && (ret == nullptr || cur.first->is_victim_before(*ret, t_now))) {
+                    if (!(donor || cur.second + margin >= reuse_best)) {
+                        continue;
+                    }
+                    const bool cur_cached = save_busy && is_slot_already_saved(*cur.first);
+                    if (ret == nullptr || (cur_cached != best_cached ? cur_cached : cur.first->is_victim_before(*ret, t_now))) {
                         ret = cur.first;
                         resident_reuse = cur.second;
+                        best_cached = cur_cached;
                     }
                 }
                 if (donor && donor != ret) {
@@ -2794,10 +2924,26 @@ private:
             const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), ret->id);
             auto * incoming = task.params.cache_prompt ?
                 prompt_cache->find_best(ret->prompt, task.tokens, pos_min, n_swa_reuse, resident_reuse, &task_lora) : nullptr;
+            if (!named && task.params.cache_prompt && best_saving_reuse > 0 && !task.tokens.empty()) {
+                const size_t best_ready_reuse = incoming ?
+                    server_prompt_cache::reusable_prefix(incoming->prompt, task.tokens, incoming->pos_min, n_swa_reuse) :
+                    resident_reuse.value_or(0);
+                const size_t margin = task.tokens.size() / 4;
+                if (best_saving_reuse > best_ready_reuse + margin &&
+                        float(best_saving_reuse) / task.tokens.size() > slot_prompt_similarity) {
+                    SLT_TRC(*ret, "deferring task=%d for saving prefix (%zu vs ready %zu)\n",
+                            task.id, best_saving_reuse, best_ready_reuse);
+                    return nullptr;
+                }
+            }
             if (incoming) {
                 donor = nullptr;
             }
             if (update_cache || incoming) {
+                if (!named && prompt_cache->is_saving() && !is_slot_already_saved(*ret)) {
+                    SLT_TRC(*ret, "cache_exchange task=%d save=deferred_busy incoming=%d\n", task.id, incoming != nullptr);
+                    return nullptr;
+                }
                 SRV_TRC("%s", "updating prompt cache\n");
                 const int64_t t_start = ggml_time_us();
                 const auto saved = ret->prompt_save(*prompt_cache, incoming, true, /*async =*/ true);
@@ -2969,9 +3115,17 @@ private:
         }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && !slot.prompt.tokens.empty() &&
+            if (!slot.is_processing() && !is_slot_saving(slot.id) && !slot.prompt.tokens.empty() &&
                     (!victim || slot.t_last_used < victim->t_last_used)) {
                 victim = &slot;
+            }
+        }
+        if (!victim) {
+            for (auto & slot : slots) {
+                if (!slot.is_processing() && !slot.prompt.tokens.empty() &&
+                        (!victim || slot.t_last_used < victim->t_last_used)) {
+                    victim = &slot;
+                }
             }
         }
         if (!victim) {
@@ -3216,6 +3370,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.stats.update_launched(slot.task->t_enqueue);
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -4127,19 +4282,27 @@ private:
         return true;
     }
 
-    // idle slots that lose the least by being reused: empty slots first, then the ones whose conversation costs the least to cut (server_slot::is_victim_before)
+    // idle slots that lose the least by being reused: empty slots first, then already-cached slots while saving, then lowest victim cost
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && slot.id != exclude_id_slot) {
+            if (!slot.is_processing() && !is_slot_saving(slot.id) && slot.id != exclude_id_slot) {
                 free_slots.push_back(&slot);
             }
         }
 
         const int64_t t_now = ggml_time_us();
-        std::stable_sort(free_slots.begin(), free_slots.end(), [t_now](const server_slot * a, const server_slot * b) {
+        const bool save_busy = prompt_cache && prompt_cache->is_saving();
+        std::stable_sort(free_slots.begin(), free_slots.end(), [this, t_now, save_busy](const server_slot * a, const server_slot * b) {
             if ((a->prompt.n_tokens() == 0) != (b->prompt.n_tokens() == 0)) {
                 return a->prompt.n_tokens() == 0;
+            }
+            if (save_busy) {
+                const bool a_saved = is_slot_already_saved(*a);
+                const bool b_saved = is_slot_already_saved(*b);
+                if (a_saved != b_saved) {
+                    return a_saved;
+                }
             }
             return a->is_victim_before(*b, t_now);
         });
@@ -4609,6 +4772,7 @@ private:
                         // if no slot is available, we defer this task for processing later
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
+                        on_task_deferred(id_task);
                         break;
                     }
 
@@ -4616,6 +4780,7 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
                         queue_tasks.defer(std::move(task));
+                        on_task_deferred(id_task);
                         break;
                     }
 
@@ -4626,6 +4791,7 @@ private:
                         if (child_slots.size() < n_child_tasks) {
                             SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
                             queue_tasks.defer(std::move(task));
+                            on_task_deferred(id_task);
                             break;
                         }
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -4640,13 +4806,15 @@ private:
                         break; // drop the task
                     }
 
+                    on_slot_launched(slot->id);
+
                     if (!slot->task->is_parent()) {
                         share_active_prefix(*slot, saved_prompt);
                     }
 
                     if (params_base.cache_idle_slots) {
                         for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
+                            if (!slot.is_processing() && !is_slot_saving(slot.id)) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                                 // wait as prompt_save does: the cache shares the checkpoints, and one can still be copying
@@ -5067,6 +5235,121 @@ private:
     };
 #endif
 
+    // 0 = no outputs, 1 = last token output only, 2 = all tokens output, -1 = other
+    int prompt_run_output_kind(int32_t start, int32_t stop) const {
+        const int32_t width = stop - start;
+        if (width <= 0) {
+            return -1;
+        }
+        int32_t n_out = 0;
+        for (int32_t i = start; i < stop; ++i) {
+            n_out += batch.tokens[i].output ? 1 : 0;
+        }
+        if (n_out == 0) {
+            return 0;
+        }
+        if (n_out == 1 && batch.tokens[stop - 1].output) {
+            return 1;
+        }
+        if (n_out == width) {
+            return 2;
+        }
+        return -1;
+    }
+
+    // Group independent ready splittable text prompt chunks by (width, output layout) while preserving
+    // first-appearance group order and within-group fair order.
+    void group_prompt_chunks(int32_t off_start, int32_t off_end) {
+        if (params_base.n_prompt_chunk <= 0 || batch.has_embd() || off_end - off_start <= 1) {
+            return;
+        }
+
+        struct run_info {
+            int32_t start;
+            int32_t stop;
+            int32_t id_slot;
+            int32_t width;
+            int     out_kind;
+            bool    eligible;
+        };
+
+        std::vector<run_info> runs;
+        for (int32_t i = off_start; i < off_end;) {
+            const int32_t id_slot = batch.tokens[i].id_slot;
+            const bool is_prompt  = batch.tokens[i].is_prompt;
+            int32_t j = i + 1;
+            while (j < off_end && batch.tokens[j].is_prompt == is_prompt && batch.tokens[j].id_slot == id_slot) {
+                ++j;
+            }
+            const int out_kind = is_prompt ? prompt_run_output_kind(i, j) : -1;
+            bool eligible = is_prompt && out_kind >= 0 && id_slot >= 0 && (size_t) id_slot < slots.size();
+            if (eligible) {
+                const auto & slot = slots[id_slot];
+                eligible = slot.can_split() && slot.task &&
+                    !slot.task->is_parent() && !slot.task->is_child() &&
+                    slot.task->decision.order.empty() &&
+                    slot.task->decision.group.empty() &&
+                    slot.task->decision.label_pos.empty() &&
+                    slot.spec_i_batch.empty();
+            }
+            for (int32_t k = i; eligible && k < j; ++k) {
+                eligible = batch.tokens[k].i_embd < 0;
+            }
+            runs.push_back({ i, j, id_slot, j - i, out_kind, eligible });
+            i = j;
+        }
+
+        for (size_t r0 = 0; r0 < runs.size();) {
+            if (!runs[r0].eligible) {
+                ++r0;
+                continue;
+            }
+            size_t r1 = r0 + 1;
+            std::set<int32_t> seen_slots = { runs[r0].id_slot };
+            while (r1 < runs.size() && runs[r1].eligible && seen_slots.insert(runs[r1].id_slot).second) {
+                ++r1;
+            }
+            if (r1 - r0 >= 2) {
+                std::map<std::pair<int32_t, int>, size_t> first_pos;
+                std::vector<size_t> order;
+                order.reserve(r1 - r0);
+                for (size_t r = r0; r < r1; ++r) {
+                    first_pos.emplace(std::make_pair(runs[r].width, runs[r].out_kind), r);
+                    order.push_back(r);
+                }
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    return first_pos[{ runs[a].width, runs[a].out_kind }] <
+                           first_pos[{ runs[b].width, runs[b].out_kind }];
+                });
+                bool changed = false;
+                for (size_t k = 0; k < order.size(); ++k) {
+                    if (order[k] != r0 + k) {
+                        changed = true;
+                        break;
+                    }
+                }
+                if (changed) {
+                    const int32_t seg_start = runs[r0].start;
+                    const int32_t seg_end   = runs[r1 - 1].stop;
+                    std::vector<server_batch::token> tmp;
+                    tmp.reserve(seg_end - seg_start);
+                    int32_t dst = seg_start;
+                    for (size_t r : order) {
+                        const auto & run = runs[r];
+                        auto & slot = slots[run.id_slot];
+                        if (slot.i_batch >= run.start && slot.i_batch < run.stop) {
+                            slot.i_batch = dst + (slot.i_batch - run.start);
+                        }
+                        tmp.insert(tmp.end(), batch.tokens.begin() + run.start, batch.tokens.begin() + run.stop);
+                        dst += run.width;
+                    }
+                    std::copy(tmp.begin(), tmp.end(), batch.tokens.begin() + seg_start);
+                }
+            }
+            r0 = r1;
+        }
+    }
+
     int32_t prepare_batch_view(int32_t off, int32_t n_max) {
         int32_t end = std::min(batch.size(), off + n_max);
         if (params_base.n_prompt_chunk > 0) {
@@ -5079,7 +5362,7 @@ private:
             }
             if (is_prompt && slots[batch.tokens[off].id_slot].can_split()) {
                 // Do not spread a physical batch across every pending sequence. Keep whole,
-                // equally sized prompt chunks together; a short tail gets its own view.
+                // equally sized prompt chunks with matching output layout together; a short tail gets its own view.
                 const int32_t ubatch = llama_n_ubatch(ctx_tgt);
                 const int32_t chunk = std::min(params_base.n_prompt_chunk, ubatch);
                 end = std::min(end, off + ubatch / chunk * chunk);
@@ -5087,14 +5370,16 @@ private:
                 while (first_end < end && batch.tokens[first_end].id_slot == batch.tokens[off].id_slot) {
                     ++first_end;
                 }
-                const int32_t width = first_end - off;
+                const int32_t width    = first_end - off;
+                const int     out_kind = prompt_run_output_kind(off, first_end);
                 for (int32_t i = first_end; i < end;) {
                     int32_t next = i + 1;
                     while (next < batch.size() && batch.tokens[next].is_prompt &&
                             batch.tokens[next].id_slot == batch.tokens[i].id_slot) {
                         ++next;
                     }
-                    if (next > end || next - i != width) {
+                    if (next > end || next - i != width ||
+                            out_kind < 0 || prompt_run_output_kind(i, next) != out_kind) {
                         end = i;
                         break;
                     }
@@ -5241,12 +5526,16 @@ private:
             }
 
             if (prompt_cache) {
-                // with no slot to step, a save that still copies is waited for here: nothing else would take its task up again
-                prompt_cache->reap(/*wait =*/ all_idle && prompt_cache->is_saving());
-                // a task deferred until a slot's state was in the cache (get_available_slot) is among the deferred ones
-                if (prompt_cache->take_saved()) {
-                    queue_tasks.pop_deferred_tasks();
+                common_decode_trace::range trace_reap([&] {
+                    return "stage=idle_reap iteration=" + std::to_string(trace_id);
+                });
+                // with no slot to step, wait for one save completion so deferred tasks can resume
+                if (all_idle && prompt_cache->is_saving()) {
+                    prompt_cache->reap_one();
+                } else {
+                    prompt_cache->reap(false);
                 }
+                wake_deferred_from_prompt_cache();
             }
 
             if (all_idle) {
@@ -5276,7 +5565,10 @@ private:
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
-            pre_decode();
+            common_decode_trace::range trace_pre([&] {
+                return "stage=pre_decode iteration=" + std::to_string(trace_id);
+            });
+            pre_decode(trace_id);
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
             abort_all_slots("pre_decode() failed: " + std::string(e.what()));
@@ -5307,6 +5599,9 @@ private:
         if (batch.size() == 0) {
             for (const auto & slot : slots) {
                 if (slot.is_processing() && slot.copy_pending()) {
+                    common_decode_trace::range trace_copy([&] {
+                        return "stage=copy_wait iteration=" + std::to_string(trace_id);
+                    });
                     slot.copy_wait();
                     break;
                 }
@@ -5338,6 +5633,10 @@ private:
             const int32_t n_tokens = prepare_batch_view(off, n_batch);
             try {
                 scoped_timer t(t_decode, n_decode);
+                common_decode_trace::range trace_dec([&] {
+                    return "stage=decode iteration=" + std::to_string(trace_id) +
+                            " rows=" + std::to_string(n_tokens);
+                });
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
@@ -5364,6 +5663,10 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                common_decode_trace::range trace_post([&] {
+                    return "stage=post_decode iteration=" + std::to_string(trace_id) +
+                            " rows=" + std::to_string(n_tokens);
+                });
                 post_decode(n_tokens, off, trace_id);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
@@ -5463,7 +5766,7 @@ private:
         });
     }
 
-    void pre_decode() {
+    void pre_decode(uint64_t trace_id) {
         resume_prefix_waiters();
 
         // apply context-shift if needed
@@ -5635,12 +5938,21 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                common_decode_trace::range trace_draft([&] {
+                    return "stage=spec_draft iteration=" + std::to_string(trace_id) +
+                            " rows=" + std::to_string(drafting.size());
+                });
                 common_speculative_draft(spec.get());
             });
         }
 
         // make checkpoints if needed
-        iterate(drafting, [&](server_slot & slot) {
+        if (!drafting.empty()) {
+            common_decode_trace::range trace_dckpt([&] {
+                return "stage=spec_draft_ckpt iteration=" + std::to_string(trace_id) +
+                        " rows=" + std::to_string(drafting.size());
+            });
+            iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
@@ -5689,7 +6001,8 @@ private:
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
-        });
+            });
+        }
 
         // update the batch with the sampled/drafted tokens. The memory splits a batch into ubatches of equal rows per
         // sequence and keeps a sequence's rollback rows together, and every ubatch is a whole forward pass: 23 slots
@@ -5733,6 +6046,9 @@ private:
 
         // next, batch any pending prompts without exceeding n_batch
         if (params_base.cont_batching || batch.size() == 0) {
+            common_decode_trace::range trace_prompt([&] {
+                return "stage=prompt_setup iteration=" + std::to_string(trace_id);
+            });
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
             std::vector<server_slot *> prompting;
@@ -6090,6 +6406,9 @@ private:
 
                                         // restore the context checkpoint: every slot waits while it is copied to the devices,
                                         // and the line below says how long that took
+                                        common_decode_trace::range trace_restore([&] {
+                                            return "stage=ckpt_restore iteration=" + std::to_string(trace_id);
+                                        });
                                         slot.checkpoints_wait();
                                         const int64_t t_restore = ggml_time_us();
 
@@ -6498,6 +6817,9 @@ private:
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
                     //       yet processed and therefore it is not part of the checkpoint.
                     if (do_checkpoint) {
+                        common_decode_trace::range trace_ckpt([&] {
+                            return "stage=ckpt_create iteration=" + std::to_string(trace_id);
+                        });
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max, is_requested);
 
                         slot.checkpoint_near_end = slot.checkpoint_near_end || near_end_any;
@@ -6509,6 +6831,7 @@ private:
                 }
             };
             iterate(prompting, read_prompt);
+            group_prompt_chunks(n_generated, batch.size());
 
             // A parent that reached the end of its shared prefix has just started its children (SLOT_STATE_STARTED
             // above). They were not among the slots that read, and read their own prompts in this batch too, as
@@ -6757,6 +7080,10 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                common_decode_trace::range trace_spec([&] {
+                    return "stage=spec_process iteration=" + std::to_string(trace_id) +
+                            " rows=" + std::to_string(batch.view.size());
+                });
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -7207,6 +7534,9 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
+                        common_decode_trace::range trace_srestore([&] {
+                            return "stage=spec_ckpt_restore iteration=" + std::to_string(trace_id);
+                        });
                         GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
@@ -7311,6 +7641,9 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                common_decode_trace::range trace_flush([&] {
+                    return "stage=spec_flush iteration=" + std::to_string(trace_id);
+                });
                 ok = common_speculative_flush(spec.get());
             });
             if (!ok) {

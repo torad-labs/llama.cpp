@@ -158,6 +158,11 @@ json server_slot_stats::to_json() const {
         {"predicted_per_second",   n_gen_tps()},
     };
 
+    if (t_launched > 0) {
+        base["queue_ms"]      = t_queue_ms();
+        base["start_wait_ms"] = t_start_wait_ms();
+    }
+
     if (n_draft_tokens > 0 || n_draft_verif_attempts > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;

@@ -668,11 +668,17 @@ struct server_slot_stats {
 
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
+    int64_t t_queued      = 0;
+    int64_t t_launched    = 0;
     int64_t t_start       = 0;
     int64_t t_prompt_last = 0;
     int64_t t_gen_last    = 0;
 
-    // can only move one direction: start -> prompt -> gen
+    // can only move one direction: queued -> launched -> start -> prompt -> gen
+    void update_launched(int64_t t_enqueue_us) {
+        t_queued   = t_enqueue_us;
+        t_launched = ggml_time_us();
+    }
     void update_prompt_start() {
         GGML_ASSERT(t_start == 0);
         t_start = ggml_time_us();
@@ -690,6 +696,18 @@ struct server_slot_stats {
     }
 
     // these are time durations
+    double t_queue_ms() const {
+        if (t_queued <= 0 || t_launched <= 0 || t_launched < t_queued) {
+            return 0.0;
+        }
+        return (t_launched - t_queued) / 1000.0;
+    }
+    double t_start_wait_ms() const {
+        if (t_launched <= 0 || t_start <= 0 || t_start < t_launched) {
+            return 0.0;
+        }
+        return (t_start - t_launched) / 1000.0;
+    }
     int64_t t_elapsed_us() const {
         return ggml_time_us() - t_start;
     }

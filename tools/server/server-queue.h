@@ -66,8 +66,8 @@ public:
     int get_new_id();
 
     // Call when the state of one slot is changed, it will move one task from deferred to main queue
-    // prioritize tasks that use the specified slot (otherwise, pop the first deferred task)
-    void pop_deferred_task(int id_slot);
+    // prioritize tasks that use the specified slot (otherwise, pop the oldest unnamed deferred task with id > min_task_id)
+    bool pop_deferred_task(int id_slot, int min_task_id = -1);
 
     // Call when what a deferred task waited for may hold for any of them: every deferred task goes back to the main
     // queue, in the order they were deferred, and is deferred again if it still cannot run
