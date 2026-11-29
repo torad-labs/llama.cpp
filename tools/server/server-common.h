@@ -763,6 +763,7 @@ struct server_slot_stats {
 // unlike server_slot_stats, server_metrics is server-global and cumulative, not tied to a slot
 struct server_prompt_cache_stats {
     uint64_t evictions = 0;
+    uint64_t pin_hits = 0;
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t restores = 0;

@@ -21,6 +21,14 @@ struct server_prompt_cache_test_access {
     static void erase_front(server_prompt_cache & cache) { cache.erase_state(cache.states.begin()); }
     static void insert(server_prompt_cache & cache, server_prompt_cache_state && state) { cache.insert_state(std::move(state)); }
     static const std::list<server_prompt_cache_state> & states(const server_prompt_cache & cache) { return cache.states; }
+    static bool publish(server_prompt_cache & cache, llama_token token, uint64_t pin_id,
+            const server_prompt_cache_state * protect = nullptr) {
+        server_prompt_cache_state state;
+        state.prompt.tokens.push_back(token);
+        state.data->main.resize(100);
+        state.pin_id = pin_id;
+        return cache.publish(std::move(state), protect, -1, 0, 0) == server_prompt_cache_result::saved;
+    }
     static server_prompt_cache_refusal refusal(const server_prompt_cache & cache, server_prompt_cache_result result) {
         return { &cache, cache.revision, cache.limit_size, cache.limit_tokens, result };
     }
@@ -77,6 +85,33 @@ static bool test_prompt_cache_lru() {
     }
     server_prompt_cache_test_access::erase_front(cache);
     return cache.stats.evictions == 1;
+}
+
+static bool test_prefix_pins_survive_ordinary_evictions() {
+    using access = server_prompt_cache_test_access;
+    for (const bool bytes : {true, false}) {
+        server_prompt_cache cache(0, 0, 2);
+        cache.limit_size = bytes ? 400 : 0;
+        cache.limit_tokens = bytes ? 0 : 4;
+        if (!access::publish(cache, 1, 11) || !access::publish(cache, 2, 22) ||
+                !access::publish(cache, 1, 0) || !access::publish(cache, 3, 0) ||
+                !access::publish(cache, 4, 0)) {
+            return false;
+        }
+        if (cache.n_pins() != 2 || cache.pin_bytes() != 200 || cache.size() != 400 ||
+                cache.n_tokens() != 4 || cache.stats.evictions != 1 || !cache.find_pin(11) || !cache.find_pin(22)) {
+            fprintf(stderr, "FAIL: ordinary saves replaced a pin or bypassed the cache budget\n");
+            return false;
+        }
+        const auto * protect = &access::front(cache);
+        if (!access::publish(cache, 5, 33, protect) || cache.n_pins() != 2 ||
+                !cache.find_pin(11) || cache.find_pin(22) || !cache.find_pin(33) ||
+                cache.stats.evictions != 1 || !cache.drop_pin(33) || cache.pin_bytes() != 100) {
+            fprintf(stderr, "FAIL: pin limit did not replace the oldest unprotected pin\n");
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool test_idle_refusal_invalidation() {
@@ -293,6 +328,7 @@ int main() {
     if (!test_store_open()) { return 7; }
     if (!test_is_cached_checkpoints()) { return 8; }
     if (!test_prompt_cache_lru()) { return 9; }
+    if (!test_prefix_pins_survive_ordinary_evictions()) { return 10; }
 
     server_slot_stats stats;
     // Nine delivered decode tokens over three verification rounds. The first

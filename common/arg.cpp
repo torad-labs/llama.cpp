@@ -1715,6 +1715,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prefix-cache-pins"}, "N",
+        string_format("keep up to N shared prefixes in the host prompt cache (requires --kv-unified and --cache-ram; default: %d, 0 = off)",
+            params.prefix_cache_pins),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("prefix-cache-pins must be non-negative");
+            }
+            params.prefix_cache_pins = value;
+        }
+    ).set_env("LLAMA_ARG_PREFIX_CACHE_PINS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-idle-offload"}, "SECONDS",
         string_format("move an idle slot to the host prompt cache after SECONDS (requires --kv-unified and --cache-ram; default: %d, 0 = off)",
             params.slot_idle_offload),

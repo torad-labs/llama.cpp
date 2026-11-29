@@ -1088,3 +1088,150 @@ def test_idle_offload_inkling_dspark_continuation(tmp_path, monkeypatch):
     restored = complete(extension)
     assert restored["tokens"] == expected["tokens"]
     assert restored["timings"]["cache_n"] == expected["timings"]["cache_n"] >= len(tokens)
+
+
+PIN_PATH = "/prefix-cache"
+PIN_KEY = {"Authorization": "Bearer test-prefix-cache"}
+PIN_TOKENS = [3 + (17 * i) % 80 for i in range(300)]
+PIN_SUFFIX = [14, 51, 27]
+
+
+def _pin_server(monkeypatch, limit):
+    if limit:
+        monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE_PINS", str(limit))
+    else:
+        monkeypatch.delenv("LLAMA_ARG_PREFIX_CACHE_PINS", raising=False)
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    server.n_ctx = 2048
+    server.n_threads = 2
+    server.no_cache_idle_slots = True
+    server.api_key = "test-prefix-cache"
+    server.server_metrics = True
+
+
+def _pins():
+    res = server.make_request("GET", PIN_PATH, headers=PIN_KEY)
+    assert res.status_code == 200
+    return res.body["pins"]
+
+
+def _set_pin(tokens):
+    res = server.make_request("POST", PIN_PATH, data={"tokens": tokens}, headers=PIN_KEY)
+    assert res.status_code == 200
+    return res.body
+
+
+def _pin_turn(tokens, **options):
+    res = server.make_request("POST", "/completion", headers=PIN_KEY, data={
+        "prompt": tokens, "cache_prompt": True, "n_predict": 4, "return_tokens": True, **options,
+    })
+    assert res.status_code == 200
+    return res.body
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+def test_prefix_pin_detected_on_donor_copy(monkeypatch, limit):
+    _pin_server(monkeypatch, limit)
+    server.start()
+    log = LogReader(server.log_path)
+    _pin_turn(PIN_TOKENS + [81, 82])
+    second = _pin_turn(PIN_TOKENS + PIN_SUFFIX)
+    assert second["timings"]["cache_n"] == len(PIN_TOKENS)
+    if limit:
+        assert "prefix_pin action=create" in log.wait_for("prefix_pin action=create")
+        assert [pin["tokens"] for pin in _pins()] == [len(PIN_TOKENS)]
+    else:
+        assert "prefix_pin action=" not in log.drain()
+        assert server.make_request("GET", PIN_PATH, headers=PIN_KEY).status_code == 501
+
+
+def test_prefix_pin_detected_on_live_copy(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    server.n_batch = server.n_ubatch = 64
+    server.start()
+    replies = _pin_turn([PIN_TOKENS + [81, 82], PIN_TOKENS + PIN_SUFFIX])
+    assert sorted(reply["timings"]["cache_n"] for reply in replies) == [0, len(PIN_TOKENS)]
+    assert [pin["tokens"] for pin in _pins()] == [len(PIN_TOKENS)]
+
+
+def test_prefix_pin_detected_survives_offload_and_cache_churn(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    server.cache_ram = 1
+    server.start()
+    expected = _pin_turn(PIN_TOKENS + PIN_SUFFIX, cache_prompt=False)
+    server.stop()
+
+    server.slot_idle_offload = 1
+    server.start()
+    log = LogReader(server.log_path)
+    _pin_turn(PIN_TOKENS + [81, 82])
+    _pin_turn(PIN_TOKENS + [83, 84])
+    events = log.wait_for("slot_offload slot=1")
+    assert "slot_offload slot=0" in events
+    assert "reason=idle" in events
+    for i in range(2):
+        _pin_turn([90 + i] * 400, id_slot=0)
+        assert "slot_offload slot=0" in log.wait_for("slot_offload slot=0")
+    stats = server.make_request("GET", "/metrics", headers=PIN_KEY).body
+    assert "llamacpp:prompt_cache_pins 1\n" in stats
+    assert re.search(r"llamacpp:prompt_cache_evictions_total [1-9]\d*", stats)
+    assert re.search(r"llamacpp:prompt_cache_pin_bytes [1-9]\d*", stats)
+
+    restored = _pin_turn(PIN_TOKENS + PIN_SUFFIX)
+    assert restored["timings"]["prompt_n"] == len(PIN_SUFFIX)
+    assert restored["tokens"] == expected["tokens"]
+    assert "llamacpp:prompt_cache_pin_hits_total 1\n" in server.make_request("GET", "/metrics", headers=PIN_KEY).body
+
+
+def test_prefix_pin_parallel_requests_share_restored_cells(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    monkeypatch.setenv("LLAMA_KV_CACHE_DEBUG", "1")
+    server.n_slots = 3
+    server.slot_idle_offload = 1
+    server.start()
+    _set_pin(PIN_TOKENS)
+    log = LogReader(server.log_path)
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+
+    tails = [[81, 82], [83, 84], [85, 86]]
+    results = _pin_turn([PIN_TOKENS + tail for tail in tails], n_predict=8, ignore_eos=True)
+    assert [res["timings"]["prompt_n"] for res in results] == [len(tail) for tail in tails]
+    events = log.drain()
+    cells = [int(n) for n in re.findall(r"find_slot: stream\[0\].*used =\s*(\d+)", events)]
+    assert cells and max(cells) <= len(PIN_TOKENS) + sum(map(len, tails)) + 3 * 8
+    assert events.count("prefix_pin action=hit") == 1
+
+
+def test_prefix_pin_runtime_set_delete_and_limit(tmp_path, monkeypatch):
+    import inkling_fixture as fx
+
+    _pin_server(monkeypatch, 1)
+    server.slot_idle_offload = 1
+    server.model_hf_file = server.model_hf_repo = None
+    server.model_file = fx.write_model(str(tmp_path))
+    server.model_draft = str(tmp_path / "draft.gguf")
+    fx.write_dspark_draft(server.model_draft, server.model_file)
+    server.spec_type = "draft-dspark"
+    server.spec_draft_n_max = 3
+    server.n_ctx = 512
+    server.n_slots = 1
+    prefix = PIN_TOKENS[:96]
+    server.start()
+    expected = _pin_turn(prefix + PIN_SUFFIX, cache_prompt=False, ignore_eos=True)
+    server.stop()
+    server.start()
+
+    log = LogReader(server.log_path)
+    assert server.make_request("POST", PIN_PATH, data={"tokens": prefix}).status_code == 401
+    pin = _set_pin(prefix)
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+    restored = _pin_turn(prefix + PIN_SUFFIX, ignore_eos=True)
+    assert restored["timings"]["prompt_n"] == len(PIN_SUFFIX)
+    assert restored["tokens"] == expected["tokens"]
+    assert "prefix_pin action=hit" in log.wait_for("prefix_pin action=hit")
+
+    newer = _set_pin([77] * 80)
+    assert newer["id"] != pin["id"]
+    assert [entry["id"] for entry in _pins()] == [newer["id"]]
+    assert server.make_request("DELETE", f"{PIN_PATH}/{newer['id']}", headers=PIN_KEY).status_code == 200
+    assert _pins() == []

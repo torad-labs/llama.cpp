@@ -34,6 +34,9 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_PREFIX_PIN_CREATE,
+    SERVER_TASK_TYPE_PREFIX_PIN_LIST,
+    SERVER_TASK_TYPE_PREFIX_PIN_DROP,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -169,6 +172,7 @@ struct task_result_state {
 };
 
 struct server_task {
+    uint64_t prefix_pin_id = 0;
     int id = -1; // to be filled by server_queue
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
@@ -632,6 +636,8 @@ struct server_task_result_metrics : server_task_result {
     int n_slots_offloaded = 0;
     size_t prompt_cache_bytes = 0;
     size_t prompt_cache_entries = 0;
+    size_t prompt_cache_pins = 0;
+    size_t prompt_cache_pin_bytes = 0;
     server_prompt_cache_stats prompt_cache_stats;
 
     server_metrics metrics;
@@ -644,6 +650,12 @@ struct server_task_result_metrics : server_task_result {
         double value; // prometheus values are always float64
     };
     std::string to_metrics();
+};
+
+struct server_task_result_prefix_pin : server_task_result {
+    json data;
+
+    json to_json() override { return data; }
 };
 
 // used by /slots API
@@ -802,7 +814,7 @@ struct server_prompt_data {
     }
 };
 
-enum class server_prompt_cache_reason { exchange, idle, pressure };
+enum class server_prompt_cache_reason { exchange, idle, pressure, pin };
 
 const char * server_prompt_cache_reason_name(server_prompt_cache_reason reason);
 
@@ -827,6 +839,11 @@ struct server_prompt_cache_state {
 
         return res;
     }
+
+    uint64_t pin_id = 0;
+    uint64_t pin_hits = 0;
+
+    json pin_json() const;
 
     void freeze_size() {
         cached_size = size();
@@ -869,7 +886,7 @@ struct server_prompt_cache_refusal {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, size_t pin_limit = 0) : pin_limit(pin_limit) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
@@ -881,6 +898,15 @@ private:
     size_t total_bytes = 0;
     size_t total_tokens = 0;
     uint64_t revision = 0;
+    const size_t pin_limit;
+    uint64_t next_pin_id = 1;
+    size_t total_pins = 0;
+    size_t total_pin_bytes = 0;
+    size_t total_pin_tokens = 0;
+
+    using state_iterator = std::list<server_prompt_cache_state>::iterator;
+    state_iterator oldest_pin(const server_prompt_cache_state * protect);
+    void drop_pin(state_iterator it, const char * reason);
 
     // A snapshot a context still copies from (LLAMA_STATE_RESTORE_ASYNC): the copy reads its bytes, so they stay until reap() finds it done, also when the snapshot has left the cache.
     struct restoring_state {
@@ -935,6 +961,13 @@ public:
     size_t n_tokens() const;
     size_t n_entries() const { return states.size(); }
     bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const;
+
+    size_t n_pins() const { return total_pins; }
+    size_t pin_bytes() const { return total_pin_bytes; }
+    server_prompt_cache_state * find_pin(uint64_t id);
+    server_prompt_cache_state * find_pin(const server_prompt & prompt);
+    json list_pins() const;
+    bool drop_pin(uint64_t id);
 
     server_prompt_cache_stats stats;
 
