@@ -104,6 +104,9 @@ struct llama_memory_context_i {
     // return false on failure
     virtual bool apply() = 0;
 
+    // invalidate speculative state published by apply() when the ubatch fails to compute
+    virtual void on_fail() {}
+
     // get the current ubatch
     virtual const llama_ubatch & get_ubatch() const = 0;
 

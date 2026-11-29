@@ -290,6 +290,12 @@ bool llama_memory_hybrid_iswa_context::apply() {
     return res;
 }
 
+void llama_memory_hybrid_iswa_context::on_fail() {
+    if (ctx_recr) {
+        ctx_recr->on_fail();
+    }
+}
+
 llama_memory_status llama_memory_hybrid_iswa_context::get_status() const {
     return status;
 }

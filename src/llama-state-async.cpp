@@ -456,6 +456,10 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
         return state_seq_get_data(seq_id, dst, size, flags);
     }
 
+    if (memory_update(false)) {
+        synchronize();
+    }
+
     llama_io_write_listed io(dst, size);
     state_seq_copies = 0;
     try {
@@ -522,6 +526,17 @@ size_t llama_context::state_seq_set_data_async(llama_seq_id seq_id, const uint8_
 
 size_t llama_context::state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, int32_t & row) {
     row = -1;
+
+    try {
+        check_state_loop_count();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+
+    if (memory_update(false)) {
+        synchronize();
+    }
 
     llama_memory_recurrent * mem = nullptr;
     if (memory && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && !(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)) {

@@ -253,8 +253,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
+    // Skip the indexer section whenever legacy partial mode skipped attention so both stay in sync.
+    const bool write_attn = !(ggml_env_switch("LLAMA_KV_PARTIAL_STATE_LEGACY") &&
+            (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
-    if (mem_idx) {
+    if (write_attn && mem_idx) {
         mem_idx->state_write(io, seq_id, flags);
     }
 }
@@ -287,8 +290,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         get_mem_recr()->state_read(io, seq_id, flags);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
-        if (mem_idx) {
-            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, read_attn ? &sinfos_attn : nullptr);
+        if (read_attn && mem_idx) {
+            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
                 mem_idx_stale_set(seq_id, 0);

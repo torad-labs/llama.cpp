@@ -3946,6 +3946,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            // Invalidate rollback depth published for the failed ubatch before cleanup.
+            mctx->on_fail();
+
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3953,9 +3956,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
 
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                const auto & seq_id = ubatch.seq_id[i][0];
+                for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                    const auto seq_id = ubatch.seq_id[i][j];
 
-                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+                }
             }
 
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3965,7 +3970,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
 
-                memory->seq_rm(s, pos_min[s], -1);
+                if (!memory->seq_rm(s, pos_min[s], -1)) {
+                    // Partial removal refused (e.g. recurrent rollback depth is 0); drop the
+                    // full sequence so unprocessed tokens are never left marked live.
+                    LLAMA_LOG_WARN("%s: partial removal failed for seq_id = %d, removing full sequence\n", __func__, s);
+                    GGML_ASSERT(memory->seq_rm(s, -1, -1));
+                }
             }
 
             switch (status) {
@@ -5937,6 +5947,9 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+    if (memory_update(false)) {
+        synchronize();
+    }
     llama_io_write_host io(dst, size);
     try {
         return state_write_data(io);
@@ -5973,6 +5986,9 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    if (memory_update(false)) {
+        synchronize();
+    }
     std::unique_ptr<llama_io_write_i> io;
     llama_io_write_host * io_host = nullptr;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
@@ -6083,6 +6099,9 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (memory_update(false)) {
+        synchronize();
+    }
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -6154,6 +6173,9 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    if (memory_update(false)) {
+        synchronize();
+    }
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);
@@ -6256,6 +6278,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     check_state_loop_count();
+
+    if (memory_update(false)) {
+        synchronize();
+    }
 
     // the cells removed here are those a save or a restore of the sequence may still copy
     state_async_wait(seq_id);

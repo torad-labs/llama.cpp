@@ -1,3 +1,4 @@
+#include "llama-io.h"
 #include "llama-kv-cache.h"
 #include "llama-model.h"
 #include "models/models.h"
@@ -5,9 +6,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -449,6 +452,65 @@ int main() {
             kv.clear(false);
             GGML_ASSERT(kv.get_n_kv(slot) == 65536);
         }
+    }
+
+    // Restoring an empty per-sequence plain-KV snapshot onto a live sequence must clear its old KV.
+    {
+        struct kv_io_buf : llama_io_write_i, llama_io_read_i {
+            std::vector<uint8_t> bytes;
+            size_t offset = 0;
+            void write(const void * src, size_t size) override {
+                const auto * p = static_cast<const uint8_t *>(src);
+                bytes.insert(bytes.end(), p, p + size);
+                offset += size;
+            }
+            void write_tensor(ggml_tensor * tensor, size_t at, size_t size) override {
+                const size_t start = bytes.size();
+                bytes.resize(start + size);
+                ggml_backend_tensor_get(tensor, bytes.data() + start, at, size);
+                offset += size;
+            }
+            void read(void * dst, size_t size) override {
+                if (offset > bytes.size() || size > bytes.size() - offset) { throw std::runtime_error("short kv state"); }
+                std::memcpy(dst, bytes.data() + offset, size);
+                offset += size;
+            }
+            void read_tensor(ggml_tensor * tensor, size_t at, size_t size) override {
+                if (offset > bytes.size() || size > bytes.size() - offset) { throw std::runtime_error("short kv tensor"); }
+                ggml_backend_tensor_set(tensor, bytes.data() + offset, at, size);
+                offset += size;
+            }
+            size_t n_bytes() override { return offset; }
+        };
+
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 1);
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true, 64, 4,
+                0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        llama_seq_id s0 = 0;
+        llama_seq_id * s0_ptr = &s0;
+        llama_pos pos0 = 0;
+        int32_t n_id0 = 1;
+        llama_ubatch ub = {};
+        ub.n_tokens = ub.n_seqs = ub.n_seqs_unq = 1;
+        ub.n_seq_tokens = ub.n_pos = 1;
+        ub.pos = &pos0;
+        ub.n_seq_id = &n_id0;
+        ub.seq_id = &s0_ptr;
+        ub.seq_id_unq = &s0;
+        llama_kv_cache::slot_info slot{};
+        slot.strm = {0};
+        slot.idxs = {{0}};
+        kv.apply_ubatch(slot, ub);
+        GGML_ASSERT(kv.seq_pos_max(0) == 0);
+
+        kv_io_buf empty_snap;
+        kv.state_write(empty_snap, /*seq_id =*/ 1, 0);
+        empty_snap.offset = 0;
+        kv.state_read(empty_snap, /*seq_id =*/ 0, 0);
+        GGML_ASSERT(empty_snap.offset == empty_snap.bytes.size());
+        GGML_ASSERT(kv.seq_pos_max(0) == -1);
     }
 
     llama_backend_free();

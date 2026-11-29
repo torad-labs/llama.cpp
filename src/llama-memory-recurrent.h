@@ -106,6 +106,10 @@ public:
     // earlier batches are kept in no slot, so seq_rm refuses a rollback past this reach instead of reading one
     std::vector<uint32_t> rs_reach;
 
+    // per-seq token positions for snapshots 0..rs_reach[seq] (latest token first), so repeated or gapped positions
+    // select the right rollback plane by token count rather than arithmetic position delta
+    std::vector<std::vector<llama_pos>> rs_pos;
+
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
     uint32_t n_devices() const { return n_seq_devices; }
     bool is_fixed_rows() const { return fixed_rows || n_seq_devices > 1; }
@@ -138,6 +142,9 @@ public:
 
     // moves the states find_slot left to move, and leaves the batch's cells as the decode's graph expects them
     void relocate_states(uint32_t n_seqs);
+
+    // preserves rollback planes when nonfixed non-relocate placement displaces an inactive sequence
+    void relocate_displaced_rollback(uint32_t n_seqs);
 
     // A move find_slot left to relocate_states is owed until it is made. One that was never made (until e7598775e a
     // state restore's placement left one, and the next find_slot cleared the flag without a word) leaves cells that
@@ -249,6 +256,7 @@ public:
 
     bool next()  override;
     bool apply() override;
+    void on_fail() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;

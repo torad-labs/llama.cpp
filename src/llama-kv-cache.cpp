@@ -4731,6 +4731,10 @@ const slot_info_vec_t *   sinfos_in) {
     // clear() resets all streams at once, so doing it per stream below would keep only the last one
     if (seq_id == -1) {
         clear(true);
+    } else {
+        // An empty per-sequence snapshot writes cell_count == 0 for every stream and skips
+        // state_read_meta(), so clear the destination sequence before the loop.
+        seq_rm(seq_id, -1, -1);
     }
 
     for (uint32_t s = 0; s < n_stream; ++s) {

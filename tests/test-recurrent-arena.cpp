@@ -327,6 +327,216 @@ static bool test_fixed_rows(const llama_model & model) {
     return true;
 }
 
+static bool test_audit_regressions(const llama_model & model) {
+    fixed_rows_env env;
+    env.set("0");
+    const auto fail = [](const char * what) {
+        fprintf(stderr, "FAIL: recurrent audit regression: %s\n", what);
+        return false;
+    };
+
+    llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+    const auto make_ubatch = [&](const std::vector<std::vector<llama_seq_id>> & seqs, const std::vector<std::vector<llama_pos>> & poses) {
+        const uint32_t n_seqs = (uint32_t) seqs.size();
+        const uint32_t n_tok  = (uint32_t) poses[0].size();
+        auto b = balloc.ubatch_reserve(n_tok, n_seqs);
+        b.data->seq_id_data.clear();
+        b.data->seq_id_unq.clear();
+        std::vector<size_t> off(n_seqs);
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            off[s] = b.data->seq_id_data.size();
+            for (auto id : seqs[s]) {
+                b.data->seq_id_data.push_back(id);
+                b.data->seq_id_unq.push_back(id);
+            }
+        }
+        std::sort(b.data->seq_id_unq.begin(), b.data->seq_id_unq.end());
+        b.data->seq_id_unq.erase(std::unique(b.data->seq_id_unq.begin(), b.data->seq_id_unq.end()), b.data->seq_id_unq.end());
+        b.n_seqs_unq = (uint32_t) b.data->seq_id_unq.size();
+        b.seq_id_unq = b.data->seq_id_unq.data();
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            for (uint32_t t = 0; t < n_tok; ++t) {
+                const uint32_t idx = s * n_tok + t;
+                b.pos[idx]      = poses[s][t];
+                b.n_seq_id[idx] = (int32_t) seqs[s].size();
+                b.seq_id[idx]   = b.data->seq_id_data.data() + off[s];
+            }
+        }
+        return b;
+    };
+
+    const auto dump_plane = [&](llama_memory_recurrent & mem, uint32_t cell, uint32_t plane) {
+        std::vector<float> out;
+        for (const auto & layers : {mem.r_l, mem.s_l}) {
+            for (auto * tensor : layers) {
+                if (!tensor) { continue; }
+                const size_t base = out.size();
+                out.resize(base + tensor->ne[0]);
+                ggml_backend_tensor_get(tensor, out.data() + base, mem.state_row(cell, plane)*tensor->nb[1], tensor->nb[1]);
+            }
+        }
+        return out;
+    };
+
+    const auto fill_planes = [&](llama_memory_recurrent & mem, uint32_t cell, float tag) {
+        for (const auto & layers : {mem.r_l, mem.s_l}) {
+            for (auto * tensor : layers) {
+                if (!tensor) { continue; }
+                for (uint32_t p = 0; p <= mem.n_rs_seq; ++p) {
+                    std::vector<float> vals(tensor->ne[0], tag + (float) p);
+                    ggml_backend_tensor_set(tensor, vals.data(), mem.state_row(cell, p)*tensor->nb[1], tensor->nb[1]);
+                }
+            }
+        }
+    };
+
+    // 1. Wildcard seq_rm(-1, -1, -1) succeeds and clears all cells/tails; partial wildcard fails.
+    {
+        llama_memory_recurrent mem(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 2, {});
+        llama_memory_recurrent_context ctx(&mem, {make_ubatch({{0}, {1}}, {{0, 1}, {0, 1}})});
+        if (!ctx.apply() || mem.used != 2) { return fail("wildcard setup"); }
+        if (mem.seq_rm(-1, 1, -1)) { return fail("partial wildcard seq_rm must fail"); }
+        if (!mem.seq_rm(-1, -1, -1) || mem.used != 0 || mem.seq_pos_max(0) != -1 || mem.seq_pos_max(1) != -1 ||
+                mem.cells[0].tail != -1 || mem.cells[1].tail != -1) {
+            return fail("wildcard whole-cache seq_rm(-1, -1, -1) did not clear all sequences");
+        }
+    }
+
+    // 2. Nonfixed seq_cp honors [p0, p1) and leaves dst untouched on empty or out-of-range intervals.
+    {
+        llama_memory_recurrent mem(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 2, {});
+        llama_memory_recurrent_context ctx(&mem, {make_ubatch({{0}, {1}}, {{0, 1, 2}, {0}})});
+        if (!ctx.apply()) { return fail("seq_cp range setup"); }
+        const int32_t dst_tail = mem.cells[1].tail;
+        mem.seq_cp(0, 1, 5, 5);
+        if (mem.cells[1].tail != dst_tail || mem.seq_pos_max(1) != 0) {
+            return fail("nonfixed seq_cp with empty interval detached dst");
+        }
+        mem.seq_cp(0, 1, 0, 2);
+        if (mem.cells[1].tail != dst_tail || mem.seq_pos_max(1) != 0) {
+            return fail("nonfixed seq_cp with out-of-range interval detached dst");
+        }
+        mem.seq_cp(0, 1, 0, 3);
+        if (mem.cells[1].tail != mem.cells[0].tail || mem.seq_pos_max(1) != 2) {
+            return fail("nonfixed seq_cp with matching range did not attach dst");
+        }
+    }
+
+    // 3. Shared-token decode resets rs_idx for ALL owners of a shared cell.
+    {
+        llama_memory_recurrent mem(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 3, {});
+        llama_memory_recurrent_context pre(&mem, {make_ubatch({{0}}, {{0, 1, 2, 3}})});
+        if (!pre.apply()) { return fail("shared rollback setup"); }
+        if (!mem.seq_rm(0, 2, -1) || mem.rs_idx[0] != 2) { return fail("shared rollback arm"); }
+        mem.seq_cp(0, 1, -1, -1);
+        if (mem.rs_idx[0] != 2 || mem.rs_idx[1] != 2) { return fail("seq_cp rollback propagation"); }
+        llama_memory_recurrent_context shared(&mem, {make_ubatch({{0, 1}}, {{2}})});
+        if (!shared.apply()) { return fail("shared token apply"); }
+        (void) shared.s_copy(0);
+        if (mem.rs_idx[0] != 0 || mem.rs_idx[1] != 0) {
+            return fail("shared-token s_copy left secondary owner on stale rollback plane");
+        }
+        state_buffer wire;
+        mem.state_write(wire);
+        if (wire.bytes.empty()) { return fail("shared-token state_write failed"); }
+    }
+
+    // 4. Restoring nonfixed shared-cell snapshot into fixed rows via deferred reader populates all owners.
+    {
+        struct deferred_reader : llama_io_read_i {
+            const std::vector<uint8_t> & bytes;
+            size_t offset = 0;
+            struct pending { ggml_tensor * t; size_t off; size_t sz; size_t dst_off; };
+            std::vector<pending> queued;
+            explicit deferred_reader(const std::vector<uint8_t> & b) : bytes(b) {}
+            ~deferred_reader() override {
+                for (const auto & q : queued) {
+                    ggml_backend_tensor_set(q.t, bytes.data() + q.off, q.dst_off, q.sz);
+                }
+            }
+            void read(void * dst, size_t size) override {
+                if (offset > bytes.size() || size > bytes.size() - offset) { throw std::runtime_error("short deferred"); }
+                std::memcpy(dst, bytes.data() + offset, size);
+                offset += size;
+            }
+            void read_tensor(ggml_tensor * tensor, size_t at, size_t size) override {
+                if (offset > bytes.size() || size > bytes.size() - offset) { throw std::runtime_error("short deferred tensor"); }
+                queued.push_back({ tensor, offset, size, at });
+                offset += size;
+            }
+            size_t n_bytes() override { return offset; }
+        };
+
+        llama_memory_recurrent legacy(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 2, {});
+        llama_memory_recurrent_context pre(&legacy, {make_ubatch({{2}}, {{0, 1}})});
+        if (!pre.apply()) { return fail("deferred restore setup"); }
+        fill_planes(legacy, legacy.cells[2].tail, 33.0f);
+        legacy.seq_cp(2, 0, -1, -1);
+        const auto expected = dump_plane(legacy, legacy.cells[2].tail, 0);
+        state_buffer wire;
+        legacy.state_write(wire);
+
+        env.set("1");
+        llama_memory_recurrent fixed(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 2, {});
+        {
+            deferred_reader reader(wire.bytes);
+            fixed.state_read(reader);
+        }
+        if (dump_plane(fixed, fixed.cells[0].tail, 0) != expected || dump_plane(fixed, fixed.cells[2].tail, 0) != expected) {
+            return fail("deferred restore of shared cell into fixed rows cleared secondary owner");
+        }
+        env.set("0");
+    }
+
+    // 5. Repeated and gapped positions select the exact token-count rollback plane.
+    {
+        llama_memory_recurrent mem(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 3, {});
+        llama_memory_recurrent_context rep(&mem, {make_ubatch({{0}}, {{0, 1, 2, 2}})});
+        if (!rep.apply()) { return fail("repeated pos apply"); }
+        if (!mem.seq_rm(0, 2, -1) || mem.rs_idx[0] != 2 || mem.seq_pos_max(0) != 1) {
+            return fail("repeated positions selected wrong rollback plane");
+        }
+        llama_memory_recurrent_context gap(&mem, {make_ubatch({{1}}, {{0, 1, 5}})});
+        if (!gap.apply()) { return fail("gapped pos apply"); }
+        if (!mem.seq_rm(1, 3, -1) || mem.rs_idx[1] != 1 || mem.seq_pos_max(1) != 1) {
+            return fail("gapped positions selected wrong rollback plane");
+        }
+        llama_memory_recurrent_context flat(&mem, {make_ubatch({{2}}, {{2, 2, 2, 2}})});
+        if (!flat.apply()) { return fail("all-repeated pos apply"); }
+        if (mem.seq_rm(2, 2, -1)) {
+            return fail("all-repeated positions must refuse rollback when no earlier pos exists");
+        }
+    }
+
+    // 6. Nonfixed non-relocate row swap displacing an inactive sequence preserves its rollback planes.
+    {
+        llama_memory_recurrent mem(model, false, GGML_TYPE_F32, GGML_TYPE_F32, false, 4, 4, 2, {});
+        // Place seqs 0 (cell 0), 1 (cell 1), 2 (cell 2) with 3 tokens each so rs_reach == 2.
+        llama_memory_recurrent_context init(&mem, {make_ubatch({{0}, {1}, {2}}, {{0, 1, 2}, {0, 1, 2}, {0, 1, 2}})});
+        if (!init.apply()) { return fail("displaced rollback init"); }
+        fill_planes(mem, mem.cells[0].tail, 10.0f);
+        fill_planes(mem, mem.cells[1].tail, 20.0f);
+        fill_planes(mem, mem.cells[2].tail, 30.0f);
+        const auto seq1_plane0 = dump_plane(mem, mem.cells[1].tail, 0);
+        const auto seq1_plane1 = dump_plane(mem, mem.cells[1].tail, 1);
+        const auto seq1_plane2 = dump_plane(mem, mem.cells[1].tail, 2);
+
+        // Active seqs 0 and 2 sandwich inactive seq 1 -> swaps seq 1 to cell 2.
+        llama_memory_recurrent_context step(&mem, {make_ubatch({{0}, {2}}, {{3}, {3}})});
+        if (!step.apply()) { return fail("displaced rollback step"); }
+        const uint32_t c1 = mem.cells[1].tail;
+        if (dump_plane(mem, c1, 0) != seq1_plane0 || dump_plane(mem, c1, 1) != seq1_plane1 ||
+                dump_plane(mem, c1, 2) != seq1_plane2) {
+            return fail("non-relocate row swap lost rollback planes of displaced inactive seq");
+        }
+        if (!mem.seq_rm(1, 1, -1) || mem.rs_idx[1] != 2 || dump_plane(mem, mem.cells[1].tail, mem.rs_idx[1]) != seq1_plane2) {
+            return fail("rollback of displaced inactive seq read wrong snapshot");
+        }
+    }
+
+    return true;
+}
+
 int main() {
     if (!test_window_properties()) { return 5; }
 #ifdef _WIN32
@@ -346,6 +556,7 @@ int main() {
     h.ssm_d_conv = 4;
     if (!test_owed_moves(*model)) { return 6; }
     if (!test_fixed_rows(*model)) { return 7; }
+    if (!test_audit_regressions(*model)) { return 8; }
     std::mt19937 rng(530);
     for (const uint32_t slots : {1u, 3u}) {
         for (const uint32_t snapshots : {0u, 1u, 8u}) {
