@@ -367,6 +367,8 @@ public:
         return size_read;
     }
 
+    bool defers_tensors() const override { return true; }
+
     std::vector<llama_state_async::copy> copies;
 
 private:
@@ -429,6 +431,8 @@ public:
     size_t n_bytes() override {
         return size_written;
     }
+
+    bool defers_tensors() const override { return true; }
 
     std::vector<llama_state_async::copy> copies;
 

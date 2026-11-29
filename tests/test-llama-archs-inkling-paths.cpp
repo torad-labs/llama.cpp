@@ -78,6 +78,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -598,6 +600,120 @@ std::map<std::string, std::pair<shape, path_case>> cases(size_t seed) {
     return ret;
 }
 
+int test_hot_roundtrip(size_t seed, ggml_backend_dev_t dev, const feature & f) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    served_heads(gguf.get());
+    gguf_set_val_u32(gguf.get(), llama_arch_kv_name(LLM_ARCH_INKLING2, LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), 32);
+    const bool on_host = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f, on_host ? std::vector<ggml_backend_dev_t>{} :
+            std::vector<ggml_backend_dev_t>{dev});
+    feature fixture = f;
+    const auto configure = f.configure;
+    fixture.configure = [=](llama_context_params & params, bool legacy) {
+        configure(params, legacy);
+        setenv("LLAMA_INKLING2_KV_MIXED_HOT", "64", 1);
+        params.type_k_swa = params.type_v_swa = GGML_TYPE_Q8_0;
+    };
+    nodes_seen seen;
+    seen.f = &fixture;
+    seen.on_host = on_host;
+    auto ctx = make_context(model.get(), {3, true, 1024}, seen, false);
+    auto * mem = llama_get_memory(ctx.get());
+    constexpr int prompt = 128, hot_extent = 64;
+    const auto continuation = get_tokens(4, 128, seed + 1);
+    const auto step = [&](llama_seq_id seq) {
+        std::vector<float> logits;
+        for (size_t i = 0; i < continuation.size(); ++i) {
+            decode(ctx.get(), {{continuation[i], prompt + int32_t(i), seq}}, logits);
+        }
+        return logits;
+    };
+    const auto churn = [&] {
+        std::vector<float> ignored;
+        for (int32_t pos = 0; pos < 4*hot_extent; pos += hot_extent) {
+            decode(ctx.get(), span(get_tokens(hot_extent, 128, seed + pos + 2), pos, 2), ignored, std::vector<size_t>{});
+        }
+    };
+
+    std::vector<float> ignored;
+    decode(ctx.get(), span(get_tokens(prompt, 128, seed), 0, 0), ignored, std::vector<size_t>{});
+    std::vector<uint8_t> saved(llama_state_seq_get_size(ctx.get(), 0)), async(saved.size());
+    if (saved.empty() || llama_state_seq_get_data(ctx.get(), saved.data(), saved.size(), 0) != saved.size()) {
+        return 1;
+    }
+    const auto path = std::filesystem::temp_directory_path() / ("inkling-hot-state-" + std::to_string(std::random_device{}()));
+    const size_t file_size = llama_state_seq_save_file(ctx.get(), path.string().c_str(), 0, nullptr, 0);
+    std::vector<uint8_t> file(file_size);
+    {
+        std::ifstream in(path, std::ios::binary);
+        in.read(reinterpret_cast<char *>(file.data()), file.size());
+        if (!in) {
+            return 1;
+        }
+    }
+    std::filesystem::remove(path);
+    uint32_t version = 0, streams = 0;
+    constexpr size_t file_header = 3*sizeof(uint32_t);
+    constexpr size_t ram_header = sizeof(uint32_t) + sizeof(llama_seq_id);
+    if (file.size() < file_header + sizeof(streams)) {
+        return 1;
+    }
+    memcpy(&version, file.data() + sizeof(uint32_t), sizeof(version));
+    memcpy(&streams, file.data() + file_header, sizeof(streams));
+    std::vector<uint8_t> legacy(saved.begin(), saved.begin() + ram_header);
+    legacy.insert(legacy.end(), file.begin() + file_header, file.end());
+    llama_state_seq_size info;
+    if (version != 4 || streams != 1 || !llama_state_seq_size_info(ctx.get(), &info) ||
+            info.swa_window != 32 || info.swa_bytes_per_cell == 0 || info.fixed_bytes_per_seq == 0 ||
+            info.global_bytes_per_cell == 0 || info.hot_bytes_per_pair == 0 ||
+            saved.size() != legacy.size() + 2*sizeof(uint32_t) + hot_extent*(sizeof(uint32_t) + info.hot_bytes_per_pair)) {
+        fprintf(stderr, "inkling2: unexpected state sizes (%zu new, %zu legacy)\n", saved.size(), legacy.size());
+        return 1;
+    }
+    const auto expected = step(0);
+    if (!llama_memory_seq_rm(mem, 0, -1, -1)) {
+        return 1;
+    }
+
+    llama_memory_clear(mem, true);
+    decode(ctx.get(), span(get_tokens(prompt, 128, seed), 0, 0), ignored, std::vector<size_t>{});
+    if (llama_state_seq_get_data_async(ctx.get(), async.data(), async.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != async.size()) {
+        return 1;
+    }
+    churn();
+    llama_state_seq_async_wait(ctx.get(), 0);
+    if (async != saved || !llama_memory_seq_rm(mem, 0, -1, -1) || !llama_memory_seq_rm(mem, 2, -1, -1)) {
+        fprintf(stderr, "inkling2: async snapshot changed during churn\n");
+        return 1;
+    }
+
+    for (const bool use_async : { false, true }) {
+        churn();
+        const size_t restored = use_async ?
+            llama_state_seq_set_data_async(ctx.get(), async.data(), async.size(), 1, LLAMA_STATE_SEQ_FLAGS_NONE) :
+            llama_state_seq_set_data(ctx.get(), saved.data(), saved.size(), 1);
+        if (restored != saved.size()) {
+            return 1;
+        }
+        const auto actual = step(1);
+        if (actual.size() != expected.size() || memcmp(actual.data(), expected.data(), expected.size()*sizeof(float)) != 0) {
+            fprintf(stderr, "inkling2: %s hot roundtrip logits differ (NMSE %g)\n", use_async ? "async" : "sync", nmse(expected, actual));
+            return 1;
+        }
+        if (!llama_memory_seq_rm(mem, 1, -1, -1) || !llama_memory_seq_rm(mem, 2, -1, -1)) {
+            return 1;
+        }
+    }
+    if (llama_state_seq_set_data(ctx.get(), legacy.data(), legacy.size(), 1) != legacy.size()) {
+        fprintf(stderr, "inkling2: incompatible legacy snapshot\n");
+        return 1;
+    }
+
+    fprintf(stderr, "inkling2: hot roundtrip %zu B vs %zu B legacy (+%.1f B/token at %d tokens), logits identical\n",
+            saved.size(), legacy.size(), double(saved.size() - legacy.size()) / prompt, prompt);
+    return seen.ran["hot F16 mixed KV"] > 0 && seen.off_device == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t dev) {
@@ -607,6 +723,9 @@ int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t 
     const auto all = cases(seed);
     const auto it = all.find(name);
     const auto fit = features().find(fname);
+    if (name == "hot-roundtrip" && fname.compare(0, 8, "kv-mixed") == 0 && fit != features().end()) {
+        return test_hot_roundtrip(seed, dev, fit->second);
+    }
     if (it == all.end() || fit == features().end()) {
         fprintf(stderr, "inkling2 path: no feature or case in %s\n", path.c_str());
         return 1;

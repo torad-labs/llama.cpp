@@ -159,6 +159,11 @@ void llama_kv_runs::write_active(const llama_kv_cells & cells, const llama_ubatc
     const uint32_t n_rows = ubatch.n_tokens;
     const std::vector<llama_kv_run> * lists[32] = {};
     uint32_t first[32] = {};
+    const bool trim_window = n_swa > 0 && swa_type == LLAMA_SWA_TYPE_STANDARD;
+    llama_pos min_query[32];
+    if (trim_window) {
+        std::fill_n(min_query, 32, INT32_MAX);
+    }
 
     // Shared list: stride-1 runs held whole by at least two distinct sequences (skipped on SWA).
     using key = std::tuple<uint32_t, llama_pos, uint32_t>;
@@ -167,6 +172,9 @@ void llama_kv_runs::write_active(const llama_kv_cells & cells, const llama_ubatc
         const llama_seq_id seq = ubatch.seq_id[r][0];
         const uint32_t idx = ubatch.seq_idx[seq];
         GGML_ASSERT(idx < 32);
+        if (trim_window) {
+            min_query[idx] = std::min(min_query[idx], ubatch.pos[r]);
+        }
         if (lists[idx]) {
             continue;
         }
@@ -222,12 +230,29 @@ void llama_kv_runs::write_active(const llama_kv_cells & cells, const llama_ubatc
             std::copy_n(data + 4*n_entries*src, 4*active_counts[r], row);
             continue;
         }
+        const auto * runs = lists[idx];
+        std::vector<llama_kv_run> visible;
+        if (trim_window) {
+            // Do not let expired rows change the CUDA reduction tiles for the same logical window.
+            const llama_pos pmin = std::max<llama_pos>(0, min_query[idx] - (llama_pos) n_swa + 1);
+            for (auto b : *runs) {
+                const uint32_t skip = (uint32_t) std::max<llama_pos>(0, pmin - b.pos);
+                if (skip < b.len) {
+                    b.cell += skip*b.stride;
+                    b.pos  += skip;
+                    b.len  -= skip;
+                    visible.push_back(b);
+                }
+            }
+            std::sort(visible.begin(), visible.end(), [](const auto & a, const auto & b) { return a.pos < b.pos; });
+            runs = &visible;
+        }
         int32_t n = 0, at = 0, n_shared = 0;
         for (const bool in_list : {true, false}) {
             if (in_list && held.empty()) {
                 continue;
             }
-            for (const auto & b : *lists[idx]) {
+            for (const auto & b : *runs) {
                 if ((b.stride == 1 && held.count({b.cell, b.pos, b.len})) != in_list) {
                     continue;
                 }

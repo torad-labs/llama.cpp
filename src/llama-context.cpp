@@ -13,6 +13,7 @@
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -5530,6 +5531,16 @@ public:
         buf_size -= size;
     }
 
+    void read_tensor_immediate(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (size > buf_size) {
+            throw std::runtime_error("unexpectedly reached end of buffer");
+        }
+        ggml_backend_tensor_set(tensor, ptr, offset, size);
+        ptr += size;
+        size_read += size;
+        buf_size -= size;
+    }
+
     void discard() override {
         rinfos.clear();
     }
@@ -6187,7 +6198,7 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
 
     // save the context state using stream saving
     llama_io_write_file io(&file);
-    state_seq_write_data(io, seq_id, 0);
+    state_seq_write_data(io, seq_id, 0, /*host_blob=*/ false);
 
     const size_t res = file.tell();
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
@@ -6258,7 +6269,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     return io.n_bytes();
 }
 
-size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags, bool host_blob) {
     check_state_loop_count();
 
     // the rows written are those a restore of the sequence may still copy
@@ -6270,6 +6281,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     }
 
     if (memory) {
+        io.seq_hot = host_blob && flags == LLAMA_STATE_SEQ_FLAGS_NONE;
         memory->state_write(io, seq_id, flags);
     }
 
@@ -7439,6 +7451,39 @@ bool llama_state_save_file(llama_context * ctx, const char * path_session, const
         LLAMA_LOG_ERROR("%s: error saving session file: %s\n", __func__, err.what());
         return false;
     }
+}
+
+bool llama_state_seq_size_info(const llama_context * ctx, llama_state_seq_size * info) {
+    *info = {};
+    const auto add_iswa = [&](const llama_kv_cache_iswa & cache) {
+        cache.get_base()->add_state_seq_size(*info);
+        cache.get_swa()->add_state_seq_size(*info);
+    };
+    const auto * memory = ctx->get_memory();
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(memory)) {
+        kv->add_state_seq_size(*info);
+    } else if (const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory)) {
+        add_iswa(*iswa);
+    } else if (const auto * hybrid_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory)) {
+        add_iswa(*hybrid_iswa->get_mem_attn());
+        info->fixed_bytes_per_seq = hybrid_iswa->get_mem_recr()->state_seq_row_bytes();
+    } else if (const auto * hybrid = dynamic_cast<const llama_memory_hybrid *>(memory)) {
+        hybrid->get_mem_attn()->add_state_seq_size(*info);
+        if (const auto * idx = hybrid->get_mem_idx()) {
+            idx->add_state_seq_size(*info);
+        }
+        if (const auto * hybrid_idx = dynamic_cast<const llama_memory_hybrid_idx *>(hybrid)) {
+            if (const auto * idx = hybrid_idx->get_mem_idx()) {
+                idx->add_state_seq_size(*info);
+            }
+        }
+        info->fixed_bytes_per_seq = hybrid->get_mem_recr()->state_seq_row_bytes();
+    } else if (const auto * recurrent = dynamic_cast<const llama_memory_recurrent *>(memory)) {
+        info->fixed_bytes_per_seq = recurrent->state_seq_row_bytes();
+    } else {
+        return false;
+    }
+    return true;
 }
 
 size_t llama_state_seq_get_size(llama_context * ctx, llama_seq_id seq_id) {

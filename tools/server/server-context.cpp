@@ -2075,6 +2075,28 @@ private:
             load_progress_callback(1.0f, &load_progress_spec);
         }
 
+        {
+            constexpr uint32_t reference = 32768;
+            const auto estimate = [=](const llama_context * ctx) -> std::string {
+                if (!ctx) {
+                    return "none";
+                }
+                llama_state_seq_size info;
+                if (!llama_state_seq_size_info(ctx, &info)) {
+                    return "unavailable";
+                }
+                const size_t swa = info.swa_bytes_per_cell * info.swa_window;
+                const size_t hot = info.hot_bytes_per_pair * std::min(reference, info.hot_pairs_per_stream);
+                const size_t swa_at_reference = info.swa_bytes_per_cell * std::min(reference, info.swa_window);
+                const double effective = info.global_bytes_per_cell + (hot + swa_at_reference + info.fixed_bytes_per_seq) / double(reference);
+                return string_format("global %zu B/cell, hot %zu B/pair (up to %u pairs), SWA %zu B/cell (%zu B for %u cells), fixed %zu B/seq, %.1f B/token",
+                        info.global_bytes_per_cell, info.hot_bytes_per_pair, info.hot_pairs_per_stream,
+                        info.swa_bytes_per_cell, swa, info.swa_window, info.fixed_bytes_per_seq, effective);
+            };
+            SRV_INF("host snapshot payload estimate at %u tokens (hot capacity bound): target [%s], draft [%s]\n",
+                    reference, estimate(ctx_tgt).c_str(), estimate(ctx_dft).c_str());
+        }
+
         if (has_mmproj) {
             if (callback_state) {
                 callback_state(SERVER_STATE_LOADING, {{"stage", "mmproj_model"}});

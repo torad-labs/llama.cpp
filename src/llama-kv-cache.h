@@ -200,6 +200,7 @@ public:
     uint32_t get_n_stream() const;
     uint32_t get_n_devices() const;
     llama_swa_type get_swa_type() const { return swa_type; }
+    void add_state_seq_size(llama_state_seq_size & info) const;
 
     bool get_has_shift() const;
 
@@ -494,6 +495,8 @@ private:
     bool kv_mixed_is_near(uint32_t strm, uint32_t cell) const;
     void kv_mixed_mark_dirty(uint32_t strm, uint32_t cell) const;
     void kv_mixed_unlink(uint32_t strm, const uint32_t * idxs, size_t n);
+    uint32_t kv_mixed_reserve(uint32_t strm);
+    void kv_mixed_link(uint32_t strm, uint32_t cell, uint32_t slot);
     void kv_mixed_reset_stream(uint32_t strm);
     void kv_mixed_reset();
 
@@ -574,11 +577,13 @@ private:
     };
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const;
+    void state_write_hot(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_read_hot(llama_io_read_i & io, uint32_t strm, const slot_info & sinfo);
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
-    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+    bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, llama_seq_id seq_id);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
