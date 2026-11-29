@@ -7441,6 +7441,7 @@ private:
 
         // speculative decoding - main model sample and accept
         auto verified = verify_cpu_batch(off, n_batch_tokens, trace_id);
+        std::vector<server_slot *> spec_slots_to_release;
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
                     slot.spec_draft.empty() || slot.spec_i_batch.empty() || !is_inside_view(slot.spec_i_batch.front())) {
@@ -7625,21 +7626,6 @@ private:
 
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", ids.back(), ids.size(), n_draft);
 
-            auto trim_slot_mem = [&]() -> bool {
-                const llama_pos p0 = slot.prompt.tokens.pos_next();
-                llama_state_seq_async_wait(slot.ctx_tgt, slot.id);
-                if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1)) {
-                    return false;
-                }
-                if (slot.ctx_dft) {
-                    llama_state_seq_async_wait(slot.ctx_dft, slot.id);
-                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, p0, -1)) {
-                        return false;
-                    }
-                }
-                return true;
-            };
-
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -7663,22 +7649,8 @@ private:
                 }
 
                 if (!process_token(result, slot)) {
-                    if (!trim_slot_mem()) {
-                        const auto & ckpt = slot.spec_ckpt;
-                        if (ckpt.n_tokens > 0 && ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
-                            if (slot.ctx_dft) {
-                                GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                            }
-                            slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
-                            slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        } else {
-                            slot.prompt_clear();
-                        }
-                    }
-                    slot.print_timings();
-                    send_final_response(slot);
-                    slot.release();
-
+                    // Defer trim and release until after common_speculative_flush so MTP deferred catch-up writes ctx_dft first.
+                    spec_slots_to_release.push_back(&slot);
                     return;
                 }
 
@@ -7706,6 +7678,39 @@ private:
                 SRV_ERR("%s", "failed to flush deferred speculative catch-up\n");
                 throw std::runtime_error("failed to flush deferred speculative catch-up");
             }
+        }
+
+        for (server_slot * slot_ptr : spec_slots_to_release) {
+            server_slot & slot = *slot_ptr;
+            auto trim_slot_mem = [&]() -> bool {
+                const llama_pos p0 = slot.prompt.tokens.pos_next();
+                llama_state_seq_async_wait(slot.ctx_tgt, slot.id);
+                if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_tgt), slot.id, p0, -1)) {
+                    return false;
+                }
+                if (slot.ctx_dft) {
+                    llama_state_seq_async_wait(slot.ctx_dft, slot.id);
+                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, p0, -1)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            if (!trim_slot_mem()) {
+                const auto & ckpt = slot.spec_ckpt;
+                if (ckpt.n_tokens > 0 && ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                    if (slot.ctx_dft) {
+                        GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    }
+                    slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                    slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                } else {
+                    slot.prompt_clear();
+                }
+            }
+            slot.print_timings();
+            send_final_response(slot);
+            slot.release();
         }
     }
 
