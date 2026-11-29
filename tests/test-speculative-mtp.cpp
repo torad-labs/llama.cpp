@@ -2868,8 +2868,23 @@ static bool test_dspark_adaptive(llama_model *) {
                 return fail("cleanly-timed incumbent blocked upward promotion when upward probes were mixed");
             }
         }
-        // Mixed n-gram + DSpark traffic where server pads DSpark d=3 probe to 7 rows (with extra pad hit)
+        // Mixed n-gram + DSpark traffic where server pads DSpark d=3 probe to 8 rows (with extra pad hit)
         {
+            // Direct unit check on the production verified-row accounting helper
+            common_dspark_depth v;
+            v.reset(7, 1);
+            v.observe_accept_verified(0, /*drafted=*/ 3, /*checked=*/ 3, /*verified_rows=*/ 8, /*verify_passes=*/ 1, /*n_accepted=*/ 4, false);
+            v.flush_ema();
+            if (std::abs(v.rung_weight[1] - 1.0) > 1e-9 || std::abs(v.rung_delivered[1] - 4.0) > 1e-9) {
+                return fail("observe_accept_verified did not record exact 4.0 yield for server-padded d=3 probe");
+            }
+            // Shortened verify (drafted 7, only 4 rows = 3 draft rows verified): must not record d=7 yield
+            v.observe_accept_verified(0, /*drafted=*/ 7, /*checked=*/ 7, /*verified_rows=*/ 4, /*verify_passes=*/ 1, /*n_accepted=*/ 3, false);
+            v.flush_ema();
+            if (v.rung_weight[3] != 0.0) {
+                return fail("observe_accept_verified recorded bogus d=7 yield on shortened verification");
+            }
+
             common_dspark_depth c;
             c.reset(7, 1);
             const std::vector<llama_seq_id> m = { 0 };
@@ -2877,7 +2892,7 @@ static bool test_dspark_adaptive(llama_model *) {
             int32_t d = c.begin_round(m, 20000, 7, now);
             for (int r = 0; r < 120; ++r) {
                 c.observe_verify(verify_rows(m, d), false);
-                c.observe_accept(0, d, d, 0, false, false);
+                c.observe_accept_verified(0, d, d, d + 1, 1, 0, false);
                 now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
                 d = c.begin_round(m, 20000, 7, now);
             }
@@ -2889,11 +2904,11 @@ static bool test_dspark_adaptive(llama_model *) {
                     rows.insert(rows.end(), 8, 0);
                     rows.insert(rows.end(), 8, 1);
                     c.observe_verify(rows, false);
-                    c.observe_accept(0, d, d, d + 1, false, false);
+                    c.observe_accept_verified(0, d, d, 8, 1, d + 1, false);
                     now += 90.0;
                 } else {
                     c.observe_verify(verify_rows(m, d), false);
-                    c.observe_accept(0, d, d, 0, false, false);
+                    c.observe_accept_verified(0, d, d, d + 1, 1, 0, false);
                     now += 30.0;
                 }
                 d = c.begin_round(m, 20000, 7, now);

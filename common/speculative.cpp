@@ -256,6 +256,9 @@ struct common_speculative_impl {
 
     // true when draft() step 0 already wrote exact KV at pos0 for seq_id and caller should keep it
     virtual bool keep_draft_step0(llama_seq_id /*seq_id*/, llama_pos /*pos0*/) const { return false; }
+
+    // true when this impl drives an active Inkling DSpark adaptive depth controller
+    virtual bool is_dspark_adaptive() const { return false; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -2032,6 +2035,15 @@ void common_dspark_depth::observe_accept(llama_seq_id seq_id, int32_t n_drafted,
     active_accepted[idx] = n_accepted;
 }
 
+void common_dspark_depth::observe_accept_verified(llama_seq_id seq_id, int32_t drafted, int32_t checked,
+        int32_t verified_rows, int32_t verify_passes, int32_t n_accepted, bool is_other) {
+    const int32_t actual_drafted = verified_rows > 0 ? verified_rows - 1 : 0;
+    const bool is_replay = verify_passes != 1;
+    // server padding adds rows past drafted; keep real drafted count for yield while clamping checked prefix
+    const int32_t eff_checked = std::min(checked, actual_drafted);
+    observe_accept(seq_id, drafted, eff_checked, n_accepted, is_replay, is_other);
+}
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -2148,6 +2160,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                     llama_set_seq_candidates(this->params.ctx_dft, seq_id, true);
                 }
             }
+        } else if (this->params.dspark_adaptive) {
+            throw std::runtime_error("--spec-draft-dspark-adaptive requires an Inkling DSpark draft model");
         }
     }
 
@@ -2224,19 +2238,19 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         return ok;
     }
 
+    bool is_dspark_adaptive() const override { return adaptive; }
+
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (adaptive && seq_id >= 0 && (size_t) seq_id < last_drafted.size()) {
             const int32_t drafted = last_drafted[seq_id];
             const int32_t checked = last_checked[seq_id];
-            const int32_t actual_drafted = verified_rows[seq_id] > 0 ? verified_rows[seq_id] - 1 : 0;
-            const bool is_replay = verify_passes[seq_id] != 1;
+            const int32_t rows    = verified_rows[seq_id];
+            const int32_t passes  = verify_passes[seq_id];
             last_drafted[seq_id] = 0;
             last_checked[seq_id] = 0;
             verify_passes[seq_id] = 0;
             verified_rows[seq_id] = 0;
-            // server padding adds rows past drafted; keep real drafted count for yield while clamping checked prefix
-            const int32_t eff_checked = std::min(checked, actual_drafted);
-            depth_ctrl.observe_accept(seq_id, drafted, eff_checked, (int32_t) n_accepted, is_replay, is_other);
+            depth_ctrl.observe_accept_verified(seq_id, drafted, checked, rows, passes, (int32_t) n_accepted, is_other);
         }
     }
 
@@ -5377,6 +5391,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                             common_speculative_type_to_str(config.type).c_str(), common_speculative_type_to_str(type_model).c_str()));
                 }
 
+                if (config.params.draft.dspark_adaptive && type_model != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) {
+                    throw std::runtime_error("--spec-draft-dspark-adaptive requires a DSpark draft model");
+                }
+
                 switch (type_model) {
                     case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_dspark>(config.params, n_seq));
@@ -5582,6 +5600,20 @@ bool common_speculative_keep_draft_step0(const common_speculative * spec, llama_
 
     for (const auto & impl : spec->impls) {
         if (impl->keep_draft_step0(seq_id, pos0)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool common_speculative_dspark_adaptive(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->is_dspark_adaptive()) {
             return true;
         }
     }

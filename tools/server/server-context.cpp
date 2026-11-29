@@ -5395,7 +5395,7 @@ private:
 
     int32_t prepare_batch_view(int32_t off, int32_t n_max) {
         int32_t end = std::min(batch.size(), off + n_max);
-        if (params_base.n_prompt_chunk > 0) {
+        if (params_base.n_prompt_chunk > 0 || (spec && common_speculative_dspark_adaptive(spec.get()) && !batch.tokens[off].is_prompt)) {
             const bool is_prompt = batch.tokens[off].is_prompt;
             for (int32_t i = off + 1; i < end; ++i) {
                 if (batch.tokens[i].is_prompt != is_prompt) {
@@ -5898,7 +5898,7 @@ private:
         const int32_t n_generating = std::count_if(slots.begin(), slots.end(), [](const server_slot & slot) {
             return slot.state == SLOT_STATE_GENERATING;
         });
-        const int32_t batch_row_cap = params_base.speculative.draft.dspark_adaptive
+        const int32_t batch_row_cap = spec && common_speculative_dspark_adaptive(spec.get())
             ? std::min<int32_t>(batch.n_tokens_alloc, common_dspark_depth::moe_banks_max_rows)
             : batch.n_tokens_alloc;
         const int32_t n_draft_per_slot = std::max(0, batch_row_cap / std::max(1, n_generating) - 1);

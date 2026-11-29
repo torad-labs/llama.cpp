@@ -118,6 +118,8 @@ struct common_dspark_depth {
     void observe_verify(const std::vector<llama_seq_id> & row_seqs, bool has_embd);
     void observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_checked, int32_t n_accepted,
             bool is_replay = false, bool is_other = false);
+    void observe_accept_verified(llama_seq_id seq_id, int32_t drafted, int32_t checked,
+            int32_t verified_rows, int32_t verify_passes, int32_t n_accepted, bool is_other = false);
     double expected_tokens(int32_t d) const;
     double rung_expected_tokens(int rung) const;
     double median_time(int rung) const;
@@ -276,6 +278,9 @@ bool common_speculative_flush(common_speculative * spec);
 
 // true when the drafter already populated ctx_dft at pos0 during draft step 0 and wants it kept
 bool common_speculative_keep_draft_step0(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos0);
+
+// true when an Inkling DSpark adaptive depth controller is active
+bool common_speculative_dspark_adaptive(const common_speculative * spec);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
