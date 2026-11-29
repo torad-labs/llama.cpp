@@ -35,7 +35,7 @@ from typing import Any
 
 
 # Weighting for Inkling 2 Small verification + steady decode mix:
-# 45 Q4_K layers + 3 Q5_K layers, emphasizing 92-row DSpark depth-3 and 23-row decode.
+# 45 Q4_K layers + 3 Q5_K layers, covering 23-row decode, 92-row depth-3, and 184-row depth-7 verify.
 MOE_ROW_WEIGHTS = {
     ("rotated-q4k-banks", 23, "uniform"): 1.0,
     ("rotated-q4k-banks", 23, "clustered"): 1.5,
@@ -43,12 +43,16 @@ MOE_ROW_WEIGHTS = {
     ("rotated-q4k-banks", 46, "clustered"): 1.5,
     ("rotated-q4k-banks", 92, "uniform"): 2.0,
     ("rotated-q4k-banks", 92, "clustered"): 3.0,
+    ("rotated-q4k-banks", 184, "uniform"): 1.5,
+    ("rotated-q4k-banks", 184, "clustered"): 2.5,
     ("rotated-q5k-banks", 23, "uniform"): 0.10,
     ("rotated-q5k-banks", 23, "clustered"): 0.15,
     ("rotated-q5k-banks", 46, "uniform"): 0.10,
     ("rotated-q5k-banks", 46, "clustered"): 0.15,
     ("rotated-q5k-banks", 92, "uniform"): 0.20,
     ("rotated-q5k-banks", 92, "clustered"): 0.30,
+    ("rotated-q5k-banks", 184, "uniform"): 0.15,
+    ("rotated-q5k-banks", 184, "clustered"): 0.25,
 }
 
 # Relative share of Inkling 2 Small decode step GPU time (from PRO 6000 nsys trace).

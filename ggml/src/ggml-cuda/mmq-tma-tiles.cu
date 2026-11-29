@@ -1489,17 +1489,18 @@ static __global__ void mmq_tma_quantize_tokens_d4(
 }
 
 // Build one expert-keyed routing and slice list for both base and strided bonus banks.
+template <int WORDS>
 static __global__ void mmq_tma_banks_build_work(
-        const int32_t * GGML_CUDA_RESTRICT ids,
-        mmq_tma_bank_group * GGML_CUDA_RESTRICT groups,
-        int32_t * GGML_CUDA_RESTRICT slices,
-        int32_t * GGML_CUDA_RESTRICT base_slot_map,
-        int32_t * GGML_CUDA_RESTRICT bonus_slot_map,
-        int32_t * GGML_CUDA_RESTRICT meta_counts,
+        const int32_t * ids,
+        mmq_tma_bank_group * groups,
+        int32_t * slices,
+        int32_t * base_slot_map,
+        int32_t * bonus_slot_map,
+        int32_t * meta_counts,
         const int n_entries, const uint3 n_used_fd, const int64_t ids_stride,
         const int n_experts, const int32_t bonus_first, const int32_t bonus_count,
         const int32_t bonus_stride, const int base_slices, const int npairs_max) {
-    constexpr int WORDS       = 4;
+    static_assert(MMQ_TMA_MAX_TOKENS <= 256, "mmq_tma_bank_group packs token indices as uint8_t");
     constexpr int MAX_EXPERTS = 512;
 
     __shared__ uint32_t tokens[MAX_EXPERTS * WORDS];
@@ -2951,10 +2952,17 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
     const uint3 n_used_fd = init_fastdiv_values((uint32_t) n_used);
     {
         const ggml_cuda_kernel_launch_params p_work(dim3(1, 1, 1), dim3((unsigned) work_threads, 1, 1), 0, stream);
-        ggml_cuda_kernel_launch(mmq_tma_banks_build_work, p_work,
-            (const int32_t *) ids->data, groups.get(), slices.get(), base_slot_map, bonus_slot_map, meta_counts,
-            (int) n_entries, n_used_fd, (int64_t) (ids->nb[1]/sizeof(int32_t)),
-            (int) n_experts, bonus_first, bonus_count, bonus_stride, base_slices, npairs_max);
+        if (n_tokens <= 128) {
+            ggml_cuda_kernel_launch(mmq_tma_banks_build_work<4>, p_work,
+                (const int32_t *) ids->data, groups.get(), slices.get(), base_slot_map, bonus_slot_map, meta_counts,
+                (int) n_entries, n_used_fd, (int64_t) (ids->nb[1]/sizeof(int32_t)),
+                (int) n_experts, bonus_first, bonus_count, bonus_stride, base_slices, npairs_max);
+        } else {
+            ggml_cuda_kernel_launch(mmq_tma_banks_build_work<8>, p_work,
+                (const int32_t *) ids->data, groups.get(), slices.get(), base_slot_map, bonus_slot_map, meta_counts,
+                (int) n_entries, n_used_fd, (int64_t) (ids->nb[1]/sizeof(int32_t)),
+                (int) n_experts, bonus_first, bonus_count, bonus_stride, base_slices, npairs_max);
+        }
     }
 
     // 2. Quantize cur once per token; its pdl_sync -> pdl_lc barrier publishes slices/groups before gate/up pre-wait warm.

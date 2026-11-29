@@ -896,8 +896,10 @@ static bool run_rot_expert_banks(ggml_backend_t cuda, ggml_backend_t cpu, int n_
         { true,  23, 1, 1, true,  "banks q5_K n=23  mixed     r1" },
         { false, 46, 2, 1, false, "banks q4_K n=46  mixed     r2" },
         { true,  46, 3, 1, false, "banks q5_K n=46  mixed     r3" },
-        { false, 92, 0, 1, true,  "banks q4_K n=92  mixed     r0" },
-        { true,  92, 1, 1, false, "banks q5_K n=92  mixed     r1" },
+        { false,  92, 0, 1, true,  "banks q4_K n=92  mixed     r0" },
+        { true,   92, 1, 1, false, "banks q5_K n=92  mixed     r1" },
+        { false, 184, 2, 1, true,  "banks q4_K n=184 mixed     r2" },
+        { true,  184, 3, 1, false, "banks q5_K n=184 mixed     r3" },
     };
 
     bool all_ok = true;

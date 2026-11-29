@@ -213,7 +213,7 @@ static layer build(const model_weights & W, int64_t n_tokens, bool computed_cur,
     L.weights = ggml_scale(ctx, w, 8.0f);
 
     auto * input = ggml_reshape_3d(ctx, L.cur, n_embd, 1, n_tokens);
-    if (gate_bonus && !ggml_env_switch("LLAMA_INKLING2_MOE_BANKS_LEGACY") && n_tokens >= 1 && n_tokens <= 128) {
+    if (gate_bonus && !ggml_env_switch("LLAMA_INKLING2_MOE_BANKS_LEGACY") && n_tokens >= 1 && n_tokens <= 256) {
         L.out = ggml_moe_expert_banks(ctx, W.gate_up, gate_bonus,
             use_q5_down ? W.down_q5 : W.down, down_bonus, input, L.ids, L.weights, situ_beta, situ_lb);
         ggml_moe_expert_banks_set_bonus_range(L.out, rank, 4);
@@ -540,11 +540,12 @@ static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bo
         {23,  false, {}}, {23,  true, {}},
         {46,  false, {}}, {46,  true, {}},
         {92,  false, {}}, {92,  true, {}},
+        {184, false, {}}, {184, true, {}},
         {512, false, {}}, {512, true, {}},
     };
     std::mt19937 rng(294);
     for (auto & s : work) {
-        if (no_prefill && s.rows > 128) {
+        if (no_prefill && s.rows > 256) {
             continue;
         }
         for (int i = 0; i < trials; ++i) {
@@ -601,7 +602,7 @@ static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bo
         }
         // Reuse the synthetic weight arena; each rank runs alone on CUDA0.
         for (auto & s : work) {
-            if ((no_prefill || use_q5) && s.rows > 128) {
+            if ((no_prefill || use_q5) && s.rows > 256) {
                 continue;
             }
             std::vector<float> input;
@@ -637,14 +638,14 @@ static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bo
     unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
     printf("layout rows routes draws mean_max_us mean_rank_us rank0_us rank1_us rank2_us rank3_us\n");
     for (const auto & s : work) {
-        if (no_prefill && s.rows > 128) {
+        if (no_prefill && s.rows > 256) {
             continue;
         }
         for (int mode = 0; mode < 5; ++mode) {
             if (banks_only && mode != 2 && mode != 4) {
                 continue;
             }
-            if (mode >= 3 && s.rows > 128) {
+            if (mode >= 3 && s.rows > 256) {
                 continue;
             }
             double max_sum = 0, avg_sum = 0, rank_sum[4] = {};

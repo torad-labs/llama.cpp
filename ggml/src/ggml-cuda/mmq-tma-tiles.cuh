@@ -19,7 +19,7 @@
 
 struct ggml_backend_cuda_context;
 
-constexpr int MMQ_TMA_MAX_TOKENS = 128;
+constexpr int MMQ_TMA_MAX_TOKENS = 256;
 int ggml_cuda_mmq_tma_max_tokens();
 
 // GGML_CUDA_MMQ_TMA=1 opts in; the kernel declines outside Blackwell sm_120 and the few-row MMQ's own gate.

@@ -971,7 +971,7 @@ void quantize_mmq_few_id_q8_1_cuda(
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream,
         int * npairs_out) {
     GGML_ASSERT(ne00 % QK_K == 0);
-    GGML_ASSERT(n_tokens <= 128);
+    GGML_ASSERT(n_tokens <= 256);
 
     if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4 && ds_layout != MMQ_Q8_1_DS_LAYOUT_DS4) {
         GGML_ABORT("fatal error");
@@ -979,7 +979,7 @@ void quantize_mmq_few_id_q8_1_cuda(
     if (ne00 == 0 || n_tokens == 0 || n_expert_used == 0) {
         GGML_ABORT("invalid configuration");
     }
-    const int words = n_tokens <= 32 ? 1 : 4;
+    const int words = n_tokens <= 32 ? 1 : (n_tokens <= 128 ? 4 : 8);
     const size_t nbytes_shared = ((words + 1)*n_experts + 1)*sizeof(int);
     GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
 
@@ -988,8 +988,10 @@ void quantize_mmq_few_id_q8_1_cuda(
     const ggml_cuda_kernel_launch_params pairs_params(dim3(1), dim3(256), nbytes_shared, stream);
     if (words == 1) {
         ggml_cuda_kernel_launch(quantize_mmq_few_id_pairs<1>, pairs_params, ids, pairs, nentries, (int) n_experts, routes, si1, (int) npairs_max, npairs_out);
-    } else {
+    } else if (words == 4) {
         ggml_cuda_kernel_launch(quantize_mmq_few_id_pairs<4>, pairs_params, ids, pairs, nentries, (int) n_experts, routes, si1, (int) npairs_max, npairs_out);
+    } else {
+        ggml_cuda_kernel_launch(quantize_mmq_few_id_pairs<8>, pairs_params, ids, pairs, nentries, (int) n_experts, routes, si1, (int) npairs_max, npairs_out);
     }
 
     if (npairs_max == 0) {
