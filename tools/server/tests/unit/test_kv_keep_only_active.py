@@ -1002,15 +1002,16 @@ def test_idle_offload_skips_slots_with_active_sharers(monkeypatch):
     server.n_threads = 1
     server.start()
     log = LogReader(server.log_path)
-    prefix = SHARED_PREFIX * 5
+    prefix = SHARED_PREFIX * 3
+    long_branch = server.make_request("POST", "/tokenize", data={"content": prefix + TAIL_C * 5, "add_special": True})
+    assert long_branch.status_code == 200
     first = _one_token(prefix + TAIL_A)
     first_id = first.body["id_slot"]
     deadline = time.monotonic() + 1
     log.drain()
-    time.sleep(0.8)
-    # The sharer starts before the deadline and reads a long suffix before finishing.
-    second = _idle_offload_turn(prefix + TAIL_C * 28, n_predict=2048, ignore_eos=True,
-                                id_slot=-1)
+    time.sleep(0.75)
+    # The sharer starts before the deadline and reads a long suffix within the model's 2048-token context.
+    second = _idle_offload_turn(long_branch.body["tokens"][:1900], n_predict=96, ignore_eos=True, id_slot=-1)
     assert time.monotonic() > deadline
     second_id = second["id_slot"]
     events = log.wait_for(f"slot_offload slot={first_id}")
