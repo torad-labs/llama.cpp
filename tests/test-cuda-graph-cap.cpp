@@ -336,7 +336,7 @@ int main(int argc, char ** argv) {
     const bool no_mem_stats = argc > 1 && strcmp(argv[1], "no-mem-stats") == 0;
 
     if (idle) {
-        set_env("GGML_CUDA_GRAPH_IDLE_MS", nullptr);
+        set_env("GGML_CUDA_GRAPH_IDLE_MS", "10000");
         return test_graph_lifetime() ? 0 : 1;
     }
     if (no_idle) {

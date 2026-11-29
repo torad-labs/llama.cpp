@@ -2668,7 +2668,7 @@ static bool test_glm_tok_embd_on_device(const size_t seed, const std::vector<ggm
         llama_split_mode split_mode, const std::vector<float> & tensor_split) {
     auto gguf = get_gguf_ctx(LLM_ARCH_GLM5NEXT, true, true);
 
-    set_env("LLAMA_TOK_EMBD_GPU", nullptr);
+    set_env("LLAMA_TOK_EMBD_GPU", "0");
     auto host = get_model_and_ctx(gguf.get(), nullptr, seed, devs, split_mode, false, tensor_split, true);
     set_env("LLAMA_TOK_EMBD_GPU", "1");
     auto device = get_model_and_ctx(gguf.get(), nullptr, seed, devs, split_mode, false, tensor_split, true);

@@ -324,22 +324,18 @@ def make_plan(args):
     kept = args.kept_graphs if args.kept_graphs is not None else 32 if slot_context is not None else 128
     env.update({"LLAMA_GRAPH_ANY_SEQS": "1", "LLAMA_GRAPH_SLOTS": str(kept), "GGML_META_CAPTURE_GRAPHS": str(kept + 4),
                 "GGML_CUDA_GRAPH_NODES": "262144", "GGML_CUDA_GRAPH_IDLE_MS": "600000"})
-    if args.prompt_kept or (devices == 4 and not args.no_prompt_kept):
-        env["LLAMA_GRAPH_PROMPT_KEPT"] = "1"
+    env["LLAMA_GRAPH_PROMPT_KEPT"] = "1" if (args.prompt_kept or (devices == 4 and not args.no_prompt_kept)) else "0"
     if devices == 2:
         env["LLAMA_GRAPH_DEVICE_RESERVE_MIB"] = "1024"
     if not args.dflash and args.mtp_depth != "off":
         env["LLAMA_SPEC_COUPLED"] = "1"
     if slot_context is not None:
         env["LLAMA_KV_SEQ_CELLS"] = str(slot_context)
-    if args.restore_async or not args.restore_sync:
-        env["LLAMA_STATE_RESTORE_ASYNC"] = "1"
-    if args.save_async or not args.save_sync:
-        env["LLAMA_STATE_SAVE_ASYNC"] = "1"
+    env["LLAMA_STATE_RESTORE_ASYNC"] = "1" if (args.restore_async or not args.restore_sync) else "0"
+    env["LLAMA_STATE_SAVE_ASYNC"] = "1" if (args.save_async or not args.save_sync) else "0"
     if args.state_copy_legacy:
         env["GGML_TENSOR_N_STAGE_LEGACY"] = "1"
-    if args.prefix_copy or (devices == 4 and not args.no_prefix_copy):
-        env["LLAMA_SLOT_PREFIX_COPY"] = "1"
+    env["LLAMA_SLOT_PREFIX_COPY"] = "1" if (args.prefix_copy or (devices == 4 and not args.no_prefix_copy)) else "0"
     if args.shared_cells_legacy:
         env["LLAMA_KPOOL_SHARED_CELLS_LEGACY"] = "1"
     if args.victim_lru_legacy:
@@ -354,6 +350,8 @@ def make_plan(args):
         env["LLAMA_RS_STAGE_ROWS"] = str(checkpoint_rows)
         if "GGML_META_CAPTURE_GRAPHS" in env and checkpoint_rows > 0:
             env["GGML_META_CAPTURE_GRAPHS"] = str(int(env["GGML_META_CAPTURE_GRAPHS"]) + checkpoint_rows)
+    elif devices == 2:
+        env["LLAMA_RS_STAGE_ROWS"] = "0"
     if args.prompt_shapes is not None:
         env["LLAMA_PROMPT_SHAPES"] = "1"
         if args.prompt_shapes != 32:
@@ -370,8 +368,10 @@ def make_plan(args):
         fixed_rows = "fused"
     if fixed_rows and fixed_rows != "off":
         env["LLAMA_RS_FIXED_ROWS"] = "1"
-        if fixed_rows != "unfused":
-            env["GGML_CUDA_SSM_CONV_ROWS"] = "1"
+        env["GGML_CUDA_SSM_CONV_ROWS"] = "0" if fixed_rows == "unfused" else "1"
+    else:
+        env["LLAMA_RS_FIXED_ROWS"] = "0"
+        env["GGML_CUDA_SSM_CONV_ROWS"] = "0"
     sample_threads = args.sample_threads
     if sample_threads is None and devices == 4:
         sample_threads = min(slots, 64)

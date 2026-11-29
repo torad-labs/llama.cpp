@@ -448,6 +448,14 @@ static bool check_split_capture(std::vector<ggml_backend_dev_t> gpus, int n_frag
 }
 
 int main(int argc, char ** argv) {
+    // tests below expect 4-slot LRU eviction unless caller overrides GGML_META_CAPTURE_GRAPHS
+    if (getenv("GGML_META_CAPTURE_GRAPHS") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("GGML_META_CAPTURE_GRAPHS", "4");
+#else
+        setenv("GGML_META_CAPTURE_GRAPHS", "4", 1);
+#endif
+    }
     const bool transition = argc == 2 && strcmp(argv[1], "--split-transition") == 0;
     const bool stress = argc == 2 && strcmp(argv[1], "--split-stress") == 0;
     const bool split_only = argc == 2 && strcmp(argv[1], "--split-capture") == 0;

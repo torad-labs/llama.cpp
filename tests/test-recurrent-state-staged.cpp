@@ -107,7 +107,7 @@ static bool check(llama_model * model, uint32_t n_rs_seq, bool spare) {
 
     char rows[16];
     snprintf(rows, sizeof(rows), "%d", n_stage);
-    set_env("LLAMA_RS_STAGE_ROWS", spare ? rows : nullptr);
+    set_env("LLAMA_RS_STAGE_ROWS", spare ? rows : "0");
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (ctx == nullptr) {
         fprintf(stderr, "%s: failed to create the context\n", what);

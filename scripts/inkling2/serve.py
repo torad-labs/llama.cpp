@@ -384,7 +384,6 @@ def make_plan(args):
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3",
         # A session ends at slot-context tokens, and the graph reserved at load is sized for sessions that long
         "LLAMA_KV_SEQ_CELLS": str(slot_context),
-        "LLAMA_TOK_EMBD_GPU": "1",
         "LD_LIBRARY_PATH": str(server.parent),
     }
     slot_save_path = args.slot_save_path
@@ -413,18 +412,19 @@ def make_plan(args):
             slot_save_path = bundle_dir
     if slot_save_path:
         argv += ["--slot-save-path", str(slot_save_path.resolve())]
-    if args.prefix_copy:
-        env["LLAMA_SLOT_PREFIX_COPY"] = "1"
-    if args.cache_ram != 0 and args.save_async:
-        env["LLAMA_STATE_SAVE_ASYNC"] = "1"
-    if args.cache_ram != 0 and args.restore_async:
-        env["LLAMA_STATE_RESTORE_ASYNC"] = "1"
     def set_default_on(key, enabled, flag):
         if enabled:
             if flag in args.explicit:
                 env.pop(key, None)
         else:
             env[key] = "0"
+
+    set_default_on("LLAMA_SLOT_PREFIX_COPY", args.prefix_copy, "prefix_copy")
+    if args.cache_ram != 0:
+        if not args.save_async:
+            env["LLAMA_STATE_SAVE_ASYNC"] = "0"
+        if not args.restore_async:
+            env["LLAMA_STATE_RESTORE_ASYNC"] = "0"
 
     set_default_on("LLAMA_INKLING2_BUCKET_PREFILL_KV", args.bucket_prefill_kv, "bucket_prefill_kv")
     if args.stable_prefill:
@@ -458,14 +458,24 @@ def make_plan(args):
         env.pop("LLAMA_INKLING2_KV_MIXED_HOT", None)
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
-        env.update({"LLAMA_GRAPH_SLOTS": str(args.keep_graphs),
-                    "GGML_META_CAPTURE_GRAPHS": str(args.keep_graphs + prompt_headroom + args.checkpoint_rows),
-                    "LLAMA_RS_FIXED_ROWS": "1", "LLAMA_GRAPH_ANY_SEQS": "1",
-                    "GGML_CUDA_GRAPH_NODES": "262144", "GGML_CUDA_GRAPH_IDLE_MS": "600000"})
-        if args.keep_prompt_graphs:
-            env["LLAMA_GRAPH_PROMPT_KEPT"] = "1"
-    if args.checkpoint_rows > 0:
+        meta_graphs = args.keep_graphs + prompt_headroom + args.checkpoint_rows
+        if args.keep_graphs != 32:
+            env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
+        elif "keep_graphs" in args.explicit:
+            env.pop("LLAMA_GRAPH_SLOTS", None)
+        if meta_graphs != 46:
+            env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
+        elif "keep_graphs" in args.explicit:
+            env.pop("GGML_META_CAPTURE_GRAPHS", None)
+        set_default_on("LLAMA_GRAPH_PROMPT_KEPT", args.keep_prompt_graphs, "keep_prompt_graphs")
+    else:
+        env.update({"LLAMA_GRAPH_SLOTS": "3", "GGML_META_CAPTURE_GRAPHS": "4",
+                    "LLAMA_RS_FIXED_ROWS": "0", "LLAMA_GRAPH_ANY_SEQS": "0",
+                    "LLAMA_GRAPH_PROMPT_KEPT": "0"})
+    if args.checkpoint_rows != 2:
         env["LLAMA_RS_STAGE_ROWS"] = str(args.checkpoint_rows)
+    elif "checkpoint_rows" in args.explicit:
+        env.pop("LLAMA_RS_STAGE_ROWS", None)
     if args.checkpoint_ram > 0:
         env["LLAMA_CHECKPOINT_RAM_MIB"] = str(args.checkpoint_ram)
     if args.prompt_shapes:
@@ -474,8 +484,10 @@ def make_plan(args):
             env["LLAMA_PROMPT_SHAPE_SMALL"] = str(args.prompt_shapes)
         if args.prompt_shape_rows is not None:
             env["LLAMA_PROMPT_SHAPE_ROWS"] = str(args.prompt_shape_rows)
-    if args.expert_row_limit is not None:
+    if args.expert_row_limit is not None and args.expert_row_limit != 23:
         env["GGML_CUDA_MMVQ_KQUANT_MMID_MAX"] = str(args.expert_row_limit)
+    elif "expert_row_limit" in args.explicit:
+        env.pop("GGML_CUDA_MMVQ_KQUANT_MMID_MAX", None)
     if args.expert_layout != "auto":
         env["LLAMA_INKLING2_EXPERT_LAYOUT"] = args.expert_layout
     else:

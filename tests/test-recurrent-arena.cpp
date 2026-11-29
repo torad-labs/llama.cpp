@@ -334,9 +334,8 @@ int main() {
 #else
     setenv("GGML_CUDA_GDN_STATE_ARENA", "1", 1);
 #endif
-    // the cases test the contiguous layout unless they set the switch themselves (test_fixed_rows), whatever the
-    // caller's environment holds: a suite run with LLAMA_RS_FIXED_ROWS=1 exported must not fail test_owed_moves
-    fixed_rows_env::set(nullptr);
+    // the cases test the contiguous layout unless they set the switch themselves (test_fixed_rows)
+    fixed_rows_env::set("0");
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_GLM5NEXT, llama_model_default_params()));
     auto & h = model->hparams;
     h.n_layer_all = 5;

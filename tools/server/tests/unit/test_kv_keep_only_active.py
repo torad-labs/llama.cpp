@@ -141,11 +141,8 @@ def test_clear_and_restore_named_slot():
 def test_clear_and_restore_async(monkeypatch):
     global server
     replies = []
-    for switch in (None, "1"):
-        if switch is None:
-            monkeypatch.delenv("LLAMA_STATE_RESTORE_ASYNC", raising=False)
-        else:
-            monkeypatch.setenv("LLAMA_STATE_RESTORE_ASYNC", switch)
+    for switch in ("0", "1"):
+        monkeypatch.setenv("LLAMA_STATE_RESTORE_ASYNC", switch)
         server.start()
         log = LogReader(server.log_path)
 
@@ -197,11 +194,8 @@ OTHER_PROMPT = (
 def test_exchange_save_async(monkeypatch):
     global server
     replies = []
-    for switch in (None, "1"):
-        if switch is None:
-            monkeypatch.delenv("LLAMA_STATE_SAVE_ASYNC", raising=False)
-        else:
-            monkeypatch.setenv("LLAMA_STATE_SAVE_ASYNC", switch)
+    for switch in ("0", "1"):
+        monkeypatch.setenv("LLAMA_STATE_SAVE_ASYNC", switch)
         server.n_slots = 1
         server.start()
         log = LogReader(server.log_path)
@@ -719,11 +713,8 @@ def _reply(prompt):
 # Both conversations then continue in their slots, and every reply is the one the server gives without the copy.
 def test_shared_prefix_is_copied_to_the_empty_slot(monkeypatch):
     replies = []
-    for switch in (None, "1"):
-        if switch is None:
-            monkeypatch.delenv("LLAMA_SLOT_PREFIX_COPY", raising=False)
-        else:
-            monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", switch)
+    for switch in ("0", "1"):
+        monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", switch)
         log = _shared_prefix_server(3)
         n_shared = len(server.make_request("POST", "/tokenize", data={"content": SHARED_PREFIX}).body["tokens"])
         first = _reply(SHARED_PREFIX + TAIL_A)
@@ -768,10 +759,7 @@ def test_young_branches_keep_separate_slots(monkeypatch):
 
 @pytest.mark.parametrize("copy_prefix", [False, True])
 def test_editing_the_last_prompt_keeps_its_prefix(monkeypatch, copy_prefix):
-    if copy_prefix:
-        monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
-    else:
-        monkeypatch.delenv("LLAMA_SLOT_PREFIX_COPY", raising=False)
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1" if copy_prefix else "0")
     log = _shared_prefix_server(2)
     prefix = SHARED_PREFIX * 6
     first = _reply(prefix + " The red bird sings.")
@@ -785,9 +773,8 @@ def test_editing_the_last_prompt_keeps_its_prefix(monkeypatch, copy_prefix):
 @pytest.mark.parametrize("async_state", [False, True])
 def test_prefix_donor_does_not_choose_the_victim(monkeypatch, async_state):
     monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
-    if async_state:
-        monkeypatch.setenv("LLAMA_STATE_SAVE_ASYNC", "1")
-        monkeypatch.setenv("LLAMA_STATE_RESTORE_ASYNC", "1")
+    monkeypatch.setenv("LLAMA_STATE_SAVE_ASYNC", "1" if async_state else "0")
+    monkeypatch.setenv("LLAMA_STATE_RESTORE_ASYNC", "1" if async_state else "0")
     log = _shared_prefix_server(3)
     prefix = SHARED_PREFIX * 4
     prompts = [prefix + TAIL_A * 2, prefix + TAIL_C, "Once upon a time there was a small cat."]
@@ -919,11 +906,8 @@ def test_cancelled_prefix_source_releases_its_waiter(monkeypatch):
 # The request below repeats the first conversation's tail a few tokens later, which is what cache reuse shifts, and the first conversation then replies as it does without the copy.
 def test_copied_prefix_is_not_shifted(monkeypatch):
     replies = []
-    for switch in (None, "1"):
-        if switch is None:
-            monkeypatch.delenv("LLAMA_SLOT_PREFIX_COPY", raising=False)
-        else:
-            monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", switch)
+    for switch in ("0", "1"):
+        monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", switch)
         log = _shared_prefix_server(3)
         first = _reply(SHARED_PREFIX + TAIL_A)
         log.drain()

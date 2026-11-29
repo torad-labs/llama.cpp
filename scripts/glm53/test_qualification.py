@@ -388,9 +388,12 @@ class ServingRecipeTest(unittest.TestCase):
             "GGML_CUDA_F32_FEW": "0",
             "LLAMA_GRAPH_ANY_SEQS": "1", "LLAMA_GRAPH_SLOTS": "32",
             "GGML_META_CAPTURE_GRAPHS": "36", "GGML_CUDA_GRAPH_NODES": "262144",
-            "GGML_CUDA_GRAPH_IDLE_MS": "600000", "LLAMA_GRAPH_DEVICE_RESERVE_MIB": "1024",
+            "GGML_CUDA_GRAPH_IDLE_MS": "600000", "LLAMA_GRAPH_PROMPT_KEPT": "0",
+            "LLAMA_GRAPH_DEVICE_RESERVE_MIB": "1024",
             "LLAMA_SPEC_COUPLED": "1", "LLAMA_KV_SEQ_CELLS": "307200",
             "LLAMA_STATE_SAVE_ASYNC": "1", "LLAMA_STATE_RESTORE_ASYNC": "1",
+            "LLAMA_SLOT_PREFIX_COPY": "0", "LLAMA_RS_STAGE_ROWS": "0",
+            "LLAMA_RS_FIXED_ROWS": "0", "GGML_CUDA_SSM_CONV_ROWS": "0",
             "LD_LIBRARY_PATH": str(self.serve.ROOT / "build/bin")})
         self.assertNotIn("--glm53-profile", argv)
 
@@ -496,11 +499,11 @@ class ServingRecipeTest(unittest.TestCase):
                 (["--session-step", "0"], {"LLAMA_KV_PAD_SHARED"}, {}, argv0),
                 (["--session-step", "131072"], set(), {"LLAMA_KV_PAD_SHARED": "131072"}, argv0),
                 (["--prompt-step-ms", "0"], set(), {}, argv0[:step_ms] + argv0[step_ms + 2:]),
-                (["--no-prompt-kept"], {"LLAMA_GRAPH_PROMPT_KEPT"}, {}, argv0),
+                (["--no-prompt-kept"], set(), {"LLAMA_GRAPH_PROMPT_KEPT": "0"}, argv0),
                 (["--checkpoint-rows", "0"], set(), {"LLAMA_RS_STAGE_ROWS": "0", "GGML_META_CAPTURE_GRAPHS": "36"}, argv0),
-                (["--fixed-rows", "off"], {"LLAMA_RS_FIXED_ROWS", "GGML_CUDA_SSM_CONV_ROWS"}, {}, argv0),
-                (["--fixed-rows", "unfused"], {"GGML_CUDA_SSM_CONV_ROWS"}, {}, argv0),
-                (["--no-prefix-copy"], {"LLAMA_SLOT_PREFIX_COPY"}, {}, argv0),
+                (["--fixed-rows", "off"], set(), {"LLAMA_RS_FIXED_ROWS": "0", "GGML_CUDA_SSM_CONV_ROWS": "0"}, argv0),
+                (["--fixed-rows", "unfused"], set(), {"GGML_CUDA_SSM_CONV_ROWS": "0"}, argv0),
+                (["--no-prefix-copy"], set(), {"LLAMA_SLOT_PREFIX_COPY": "0"}, argv0),
                 (["--sample-threads", "0"], set(), {"LLAMA_SAMPLE_THREADS": "1"}, argv0),
                 (["--sample-threads", "8"], set(), {"LLAMA_SAMPLE_THREADS": "8"}, argv0),
                 (["--no-f32-few"], set(), {"GGML_CUDA_F32_FEW": "0"}, argv0),
@@ -695,16 +698,16 @@ class ServingRecipeTest(unittest.TestCase):
         self.assertEqual((env["LLAMA_STATE_SAVE_ASYNC"], env["LLAMA_STATE_RESTORE_ASYNC"]), ("1", "1"))
         # each off switch brings one of the two back to the server's thread
         env = self.serve.make_plan(self.serve.arguments(base + ["--save-sync"]))[1]
-        self.assertNotIn("LLAMA_STATE_SAVE_ASYNC", env)
+        self.assertEqual(env["LLAMA_STATE_SAVE_ASYNC"], "0")
         self.assertEqual(env["LLAMA_STATE_RESTORE_ASYNC"], "1")
         env = self.serve.make_plan(self.serve.arguments(base + ["--restore-sync"]))[1]
-        self.assertNotIn("LLAMA_STATE_RESTORE_ASYNC", env)
+        self.assertEqual(env["LLAMA_STATE_RESTORE_ASYNC"], "0")
         self.assertEqual(env["LLAMA_STATE_SAVE_ASYNC"], "1")
         # the two-card recipe defaults the same way, with the same off switches
         env = self.serve.make_plan(self.serve.arguments(["--model", "/models/target.gguf"]))[1]
         self.assertEqual((env["LLAMA_STATE_SAVE_ASYNC"], env["LLAMA_STATE_RESTORE_ASYNC"]), ("1", "1"))
         env = self.serve.make_plan(self.serve.arguments(["--model", "/models/target.gguf", "--save-sync"]))[1]
-        self.assertNotIn("LLAMA_STATE_SAVE_ASYNC", env)
+        self.assertEqual(env["LLAMA_STATE_SAVE_ASYNC"], "0")
         self.assertEqual(env["LLAMA_STATE_RESTORE_ASYNC"], "1")
         for options in (base + ["--save-sync", "--save-async"], base + ["--restore-sync", "--restore-async"],
                         ["--model", "/models/target.gguf", "--save-sync", "--save-async"]):
@@ -743,8 +746,8 @@ class ServingRecipeTest(unittest.TestCase):
         # tensor-2 keeps fixed-rows opt-in; tensor-4 enables fused fixed-rows by default with --fixed-rows off
         two_base = ["--model", "/models/target.gguf", "--profile", "tensor-2"]
         plain_argv, plain_env = self.serve.make_plan(self.serve.arguments(two_base))
-        self.assertNotIn("LLAMA_RS_FIXED_ROWS", plain_env)
-        self.assertNotIn("GGML_CUDA_SSM_CONV_ROWS", plain_env)
+        self.assertEqual(plain_env["LLAMA_RS_FIXED_ROWS"], "0")
+        self.assertEqual(plain_env["GGML_CUDA_SSM_CONV_ROWS"], "0")
         rows, fused = {"LLAMA_RS_FIXED_ROWS": "1"}, {"GGML_CUDA_SSM_CONV_ROWS": "1"}
         for options, switches in ((["--fixed-rows"], {**rows, **fused}), (["--fixed-rows", "fused"], {**rows, **fused}),
                                   (["--fixed-rows", "unfused"], rows)):
@@ -757,10 +760,10 @@ class ServingRecipeTest(unittest.TestCase):
         self.assertEqual((four_env["LLAMA_RS_FIXED_ROWS"], four_env["GGML_CUDA_SSM_CONV_ROWS"]), ("1", "1"))
         _, four_unfused = self.serve.make_plan(self.serve.arguments(four_base + ["--fixed-rows", "unfused"]))
         self.assertEqual(four_unfused["LLAMA_RS_FIXED_ROWS"], "1")
-        self.assertNotIn("GGML_CUDA_SSM_CONV_ROWS", four_unfused)
+        self.assertEqual(four_unfused["GGML_CUDA_SSM_CONV_ROWS"], "0")
         _, four_off = self.serve.make_plan(self.serve.arguments(four_base + ["--fixed-rows", "off"]))
-        self.assertNotIn("LLAMA_RS_FIXED_ROWS", four_off)
-        self.assertNotIn("GGML_CUDA_SSM_CONV_ROWS", four_off)
+        self.assertEqual(four_off["LLAMA_RS_FIXED_ROWS"], "0")
+        self.assertEqual(four_off["GGML_CUDA_SSM_CONV_ROWS"], "0")
 
     def test_slot_defaults_and_bounds_follow_the_profile(self):
         for options, expected in ((["--profile", "tensor-4"], "23"), (["--profile", "tensor-2"], "12"),

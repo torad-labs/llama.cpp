@@ -17,17 +17,11 @@ HOST_ROUTE = {"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0
               "GGML_CUDA_AR_COPY_THRESHOLD": "1", "GGML_CUDA_AR_COPY_PEER": "0",
               "GGML_CUDA_AR_GATHER_HOST_SLICES": "0"}
 ENV = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "LLAMA_KV_SEQ_CELLS": "262144",
-       "LLAMA_TOK_EMBD_GPU": "1",
-       "LLAMA_STATE_SAVE_ASYNC": "1", "LLAMA_STATE_RESTORE_ASYNC": "1",
        "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin"), **HOST_ROUTE}
-TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912", "LLAMA_SLOT_PREFIX_COPY": "1",
-               "GGML_CUDA_MMVQ_KQUANT_MMID_MAX": "23", "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated",
+TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912",
+               "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated",
                "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
-               "LLAMA_GRAPH_SLOTS": "32", "GGML_META_CAPTURE_GRAPHS": "46",
-               "LLAMA_GRAPH_PROMPT_KEPT": "1", "LLAMA_PROMPT_SHAPES": "1",
-               "LLAMA_RS_FIXED_ROWS": "1", "LLAMA_GRAPH_ANY_SEQS": "1",
-               "GGML_CUDA_GRAPH_NODES": "262144", "GGML_CUDA_GRAPH_IDLE_MS": "600000",
-               "LLAMA_RS_STAGE_ROWS": "2", "LLAMA_CHECKPOINT_RAM_MIB": "16384"}
+               "LLAMA_PROMPT_SHAPES": "1", "LLAMA_CHECKPOINT_RAM_MIB": "16384"}
 
 
 def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="256",
@@ -145,8 +139,7 @@ class ProfilePlanTest(unittest.TestCase):
         profile = ("--profile", "tensor-4")
         _, engine = plan(*profile, "--reduction-route", "engine")
         self.assertEqual({key for key in engine if key.startswith("GGML_CUDA")},
-                         {"GGML_CUDA_MMVQ_KQUANT_MMID_MAX", "GGML_CUDA_AR_WIRE_Q8", "GGML_CUDA_AR_GATHER_Q8",
-                          "GGML_CUDA_GRAPH_NODES", "GGML_CUDA_GRAPH_IDLE_MS"})
+                         {"GGML_CUDA_AR_WIRE_Q8", "GGML_CUDA_AR_GATHER_Q8"})
         _, q8 = plan(*profile)
         self.assertEqual(q8["GGML_CUDA_AR_WIRE_Q8"], "1")
         self.assertEqual(q8["GGML_CUDA_AR_GATHER_Q8"], "1")
@@ -171,8 +164,12 @@ class ProfilePlanTest(unittest.TestCase):
         for flag, expected in [("--cache-ram", "0"), ("-c", "1048576"), ("-np", "8"), ("--checkpoint-every", "0")]:
             self.assertEqual(argv[argv.index(flag)+1], expected)
         self.assertEqual(env, {**HOST_ROUTE, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3",
-                               "LLAMA_KV_SEQ_CELLS": "131072", "LLAMA_TOK_EMBD_GPU": "1",
+                               "LLAMA_KV_SEQ_CELLS": "131072",
                                "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin"),
+                               "LLAMA_SLOT_PREFIX_COPY": "0",
+                               "LLAMA_GRAPH_SLOTS": "3", "GGML_META_CAPTURE_GRAPHS": "4",
+                               "LLAMA_RS_FIXED_ROWS": "0", "LLAMA_GRAPH_ANY_SEQS": "0",
+                               "LLAMA_GRAPH_PROMPT_KEPT": "0", "LLAMA_RS_STAGE_ROWS": "0",
                                "LLAMA_INKLING2_BUCKET_PREFILL_KV": "0", "GGML_CUDA_MMVQ_EXPERT_SORT_23": "0",
                                "LLAMA_INKLING2_MEAN_MASK_DECODE": "0", "GGML_CUDA_FATTN_REL_QUERY_FIRST": "0",
                                "LLAMA_INKLING2_COMPACT_GREEDY": "0", "LLAMA_INKLING2_KV_RUNS": "0",
@@ -204,7 +201,7 @@ class ProfilePlanTest(unittest.TestCase):
 class OptionTest(unittest.TestCase):
     def test_cross_session_prefix_copy_can_be_disabled(self):
         self.assertEqual(plan("--prefix-copy")[1], TENSOR4_ENV)
-        self.assertNotIn("LLAMA_SLOT_PREFIX_COPY", plan("--no-prefix-copy")[1])
+        self.assertEqual(plan("--no-prefix-copy")[1]["LLAMA_SLOT_PREFIX_COPY"], "0")
 
     def test_prefill_kv_buckets_can_be_disabled(self):
         key = "LLAMA_INKLING2_BUCKET_PREFILL_KV"
@@ -291,16 +288,16 @@ class OptionTest(unittest.TestCase):
     def test_graph_retention(self):
         env = plan("--keep-graphs", "32")[1]
         self.assertEqual(env, plan("--kept-graphs", "32")[1])
-        self.assertEqual(env["LLAMA_GRAPH_SLOTS"], "32")
-        self.assertEqual(env["GGML_META_CAPTURE_GRAPHS"], "46")
-        self.assertEqual(env["LLAMA_GRAPH_PROMPT_KEPT"], "1")
-        self.assertEqual(plan("--keep-graphs", "32", "--no-keep-prompt-graphs")[1]["GGML_META_CAPTURE_GRAPHS"], "38")
-        self.assertNotIn("LLAMA_GRAPH_PROMPT_KEPT", plan("--keep-graphs", "32", "--no-keep-prompt-graphs")[1])
-        self.assertEqual(env["GGML_CUDA_GRAPH_NODES"], "262144")
-        self.assertEqual(env["GGML_CUDA_GRAPH_IDLE_MS"], "600000")
-        self.assertEqual(env["LLAMA_RS_FIXED_ROWS"], "1")
-        self.assertEqual(env["LLAMA_GRAPH_ANY_SEQS"], "1")
-        self.assertNotIn("LLAMA_GRAPH_SLOTS", plan("--keep-graphs", "0")[1])
+        self.assertNotIn("LLAMA_GRAPH_SLOTS", env)
+        self.assertNotIn("GGML_META_CAPTURE_GRAPHS", env)
+        self.assertNotIn("LLAMA_GRAPH_PROMPT_KEPT", env)
+        no_pk = plan("--keep-graphs", "32", "--no-keep-prompt-graphs")[1]
+        self.assertEqual(no_pk["GGML_META_CAPTURE_GRAPHS"], "38")
+        self.assertEqual(no_pk["LLAMA_GRAPH_PROMPT_KEPT"], "0")
+        self.assertEqual(plan("--keep-graphs", "16")[1]["LLAMA_GRAPH_SLOTS"], "16")
+        self.assertEqual(plan("--keep-graphs", "0")[1]["LLAMA_GRAPH_SLOTS"], "3")
+        self.assertEqual(plan("--keep-graphs", "0")[1]["LLAMA_RS_FIXED_ROWS"], "0")
+        self.assertEqual(plan("--keep-graphs", "0")[1]["LLAMA_GRAPH_ANY_SEQS"], "0")
         for count in ("-1", "257"):
             with self.assertRaises(ValueError):
                 plan("--keep-graphs", count)
@@ -364,7 +361,8 @@ class OptionTest(unittest.TestCase):
             self.assertEqual(plan("--tuned", str(tuned), "--prompt-shapes", "32")[1], default)
 
     def test_expert_row_limit_only_overrides_sm120_kquants(self):
-        for count in ("8", "23", "32"):
+        self.assertEqual(plan("--expert-row-limit", "23")[1], TENSOR4_ENV)
+        for count in ("8", "32"):
             env = plan("--expert-row-limit", count)[1]
             self.assertEqual(env, {**TENSOR4_ENV, "GGML_CUDA_MMVQ_KQUANT_MMID_MAX": count})
         argv, env = plan("--profile", "tensor-4", "--expert-row-limit", "16", "--checkpoint-every", "8192")
@@ -396,10 +394,10 @@ class OptionTest(unittest.TestCase):
             plan("--checkpoint-every", "-1")
         self.assertIn("--no-cache-idle-slots", argv)
         self.assertEqual(env, TENSOR4_ENV)
-        self.assertNotIn("LLAMA_STATE_SAVE_ASYNC", plan("--save-sync")[1])
-        self.assertEqual(plan("--save-sync")[1]["LLAMA_STATE_RESTORE_ASYNC"], "1")
-        self.assertNotIn("LLAMA_STATE_RESTORE_ASYNC", plan("--restore-sync")[1])
-        self.assertEqual(plan("--restore-sync")[1]["LLAMA_STATE_SAVE_ASYNC"], "1")
+        self.assertEqual(plan("--save-sync")[1]["LLAMA_STATE_SAVE_ASYNC"], "0")
+        self.assertNotIn("LLAMA_STATE_RESTORE_ASYNC", plan("--save-sync")[1])
+        self.assertEqual(plan("--restore-sync")[1]["LLAMA_STATE_RESTORE_ASYNC"], "0")
+        self.assertNotIn("LLAMA_STATE_SAVE_ASYNC", plan("--restore-sync")[1])
         for key in ("LLAMA_STATE_SAVE_ASYNC", "LLAMA_STATE_RESTORE_ASYNC"):
             self.assertNotIn(key, plan("--cache-ram", "0")[1])
 

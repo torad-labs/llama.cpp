@@ -478,11 +478,7 @@ static bool test_changed_sets(const common_params & params, llama_model * model,
         cparams.n_ubatch   = 64;
         cparams.kv_unified = true;
         // the switch is read when a context and its memory are made
-        if (any_seqs) {
-            setenv("LLAMA_GRAPH_ANY_SEQS", "1", 1);
-        } else {
-            unsetenv("LLAMA_GRAPH_ANY_SEQS");
-        }
+        setenv("LLAMA_GRAPH_ANY_SEQS", any_seqs ? "1" : "0", 1);
         llama_context * ctx = llama_init_from_model(model, cparams);
         unsetenv("LLAMA_GRAPH_ANY_SEQS");
         return ctx;
@@ -797,9 +793,7 @@ static bool test_prompt_shapes(const common_params & params, llama_model * model
         if (shapes) {
             setenv("LLAMA_PROMPT_SHAPES", "1", 1);
         }
-        if (any_seqs) {
-            setenv("LLAMA_GRAPH_ANY_SEQS", "1", 1);
-        }
+        setenv("LLAMA_GRAPH_ANY_SEQS", any_seqs ? "1" : "0", 1);
         llama_context * ctx = llama_init_from_model(model, cparams);
         unsetenv("LLAMA_PROMPT_SHAPES");
         unsetenv("LLAMA_GRAPH_ANY_SEQS");
@@ -963,9 +957,7 @@ static bool test_prompt_kept(const common_params & params, llama_model * model, 
         cparams.n_ubatch   = 64;
         cparams.kv_unified = true;
         // the switch is read when a context is made
-        if (kept) {
-            setenv("LLAMA_GRAPH_PROMPT_KEPT", "1", 1);
-        }
+        setenv("LLAMA_GRAPH_PROMPT_KEPT", kept ? "1" : "0", 1);
         llama_context * ctx = llama_init_from_model(model, cparams);
         unsetenv("LLAMA_GRAPH_PROMPT_KEPT");
         return ctx;
