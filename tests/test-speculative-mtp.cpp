@@ -2550,6 +2550,186 @@ static bool test_coupled(llama_model * model) {
     return ok ? true : fail("a coupled proposal is not the token the sampler's chain then drew from the same candidates");
 }
 
+static bool test_dspark_adaptive(llama_model *) {
+    auto verify_rows = [](const std::vector<llama_seq_id> & members, int32_t d) {
+        std::vector<llama_seq_id> rows;
+        rows.reserve(members.size() * (size_t) (d + 1));
+        for (llama_seq_id s : members) {
+            for (int32_t i = 0; i < d + 1; ++i) {
+                rows.push_back(s);
+            }
+        }
+        return rows;
+    };
+
+    // Rung ladder construction
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 3, 5, 7 }) || !c.enabled()) return fail("rung ladder (7,1)");
+        c.reset(7, 3);
+        if (c.rungs != std::vector<int32_t>({ 3, 5, 7 })) return fail("rung ladder (7,3)");
+        c.reset(6, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 2, 4, 6 })) return fail("rung ladder (6,1)");
+        c.reset(5, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 3, 5 })) return fail("rung ladder (5,1)");
+        c.reset(3, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 3 })) return fail("rung ladder (3,1)");
+        c.reset(4, 4);
+        if (c.rungs != std::vector<int32_t>({ 4 }) || c.enabled()) return fail("single rung should disable adaptive");
+    }
+
+    // 256-row MOE_EXPERT_BANKS cap and slot_n_max cap
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        std::vector<llama_seq_id> m36(36);
+        std::iota(m36.begin(), m36.end(), 0);
+        if (c.begin_round(m36, 20000, 7, 10.0) > 5) return fail("36 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m64(64);
+        std::iota(m64.begin(), m64.end(), 0);
+        if (c.begin_round(m64, 20000, 7, 20.0) > 3) return fail("64 slots exceeded 256-row cap");
+        if (c.begin_round({ 0, 1 }, 20000, 3, 30.0) > 3) return fail("slot_n_max cap ignored");
+    }
+
+    // First-sample cold CUDA graph discard and contamination rejection
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        double now = 100.0;
+        // 1st sighting of (c=1, rung=3) with 5000ms cold graph spike must be discarded
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        if (d != 7) return fail("cold start at 20K should begin at top rung 7");
+        c.observe_verify(verify_rows(m, d), false);
+        c.observe_accept(0, d, 5, false);
+        now += 5000.0;
+        d = c.begin_round(m, 20000, 7, now);
+        if (c.n_samples[3] != 0) return fail("first cold-graph sighting was not discarded");
+        // 2nd and 3rd sightings record real timing
+        for (int i = 0; i < 2; ++i) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, 5, false);
+            now += 30.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.n_samples[3] != 2 || std::abs(c.median_time(3) - 30.0) > 1e-6) return fail("warm timing not recorded cleanly");
+
+        // Contaminated rounds must produce zero new samples
+        for (int kind = 0; kind < 6; ++kind) {
+            const int before = c.n_samples[3];
+            auto rows = verify_rows(m, d);
+            if (kind == 0) rows.push_back(0);                        // mixed prefill chunk
+            if (kind == 1) rows[0] = 9;                              // foreign slot
+            c.observe_verify(rows, kind == 2);                       // kind 2: has_embd
+            if (kind == 3) c.observe_verify(verify_rows(m, d), false); // replay
+            if (kind == 4) c.observe_accept(0, d, 5, true);          // is_other
+            else if (kind != 5) c.observe_accept(0, d, 5, false);    // kind 5: missing accept
+            now += 999.0;
+            d = c.begin_round(m, 20000, 7, now);
+            if (c.n_samples[3] != before) return fail("contaminated round recorded a timing sample");
+        }
+    }
+
+    auto sim_regime = [&](const std::vector<llama_seq_id> & members, llama_pos pos,
+            const std::array<double, 4> & step_ms, double p_pos, int n_rounds) {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        double now = 1000.0;
+        int32_t d = c.begin_round(members, pos, 7, now);
+        for (int r = 0; r < n_rounds; ++r) {
+            c.observe_verify(verify_rows(members, d), false);
+            for (llama_seq_id s : members) {
+                int32_t acc = 0;
+                while (acc < d && u01(rng) < p_pos) {
+                    ++acc;
+                }
+                c.observe_accept(s, d, acc, false);
+            }
+            const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
+            now += step_ms[ridx];
+            d = c.begin_round(members, pos, 7, now);
+        }
+        return c.rungs[c.cur_rung];
+    };
+
+    // Measured pro6000-4x regimes:
+    // c=1 @ 20K: d=5 beats d=3 and d=7
+    if (sim_regime({ 0 }, 20000, { 21.0, 23.8, 27.1, 35.5 }, 0.82, 160) != 5) {
+        return fail("c=1 @ 20K did not converge to d=5");
+    }
+    // c=8 @ 20K: d=7 beats d=5 and d=3
+    {
+        std::vector<llama_seq_id> m8(8);
+        std::iota(m8.begin(), m8.end(), 0);
+        if (sim_regime(m8, 20000, { 46.0, 58.0, 70.0, 82.0 }, 0.85, 160) != 7) {
+            return fail("c=8 @ 20K did not converge to d=7");
+        }
+    }
+    // c=23 @ 237K: d=3 beats d=5 and d=7
+    {
+        std::vector<llama_seq_id> m23(23);
+        std::iota(m23.begin(), m23.end(), 0);
+        if (sim_regime(m23, 237000, { 56.0, 82.7, 114.0, 145.0 }, 0.82, 160) != 3) {
+            return fail("c=23 @ 237K did not converge to d=3");
+        }
+    }
+
+    // Acceptance collapse to d=1 and recovery back to d=7
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0, 1, 2, 3 };
+        const std::array<double, 4> step_ms = { 46.0, 58.0, 70.0, 82.0 };
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        auto run_phase = [&](double p_pos, int n_rounds) {
+            for (int r = 0; r < n_rounds; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                for (llama_seq_id s : m) {
+                    int32_t acc = 0;
+                    while (acc < d && u01(rng) < p_pos) {
+                        ++acc;
+                    }
+                    c.observe_accept(s, d, acc, false);
+                }
+                const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
+                now += step_ms[ridx];
+                d = c.begin_round(m, 20000, 7, now);
+            }
+        };
+        run_phase(0.15, 64);
+        if (c.rungs[c.cur_rung] != 1) return fail("low acceptance did not collapse to d=1");
+        run_phase(0.90, 260);
+        if (c.rungs[c.cur_rung] != 7) return fail("recovered high acceptance did not climb back to d=7");
+    }
+
+    // 5% hysteresis prevents switching on small (< 5%) differences
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        // Seed identical acceptance at every position (always accept all)
+        // E(5) = 6, E(7) = 8 -> ratio 8/6 = 1.3333; give T(5)=30, T(7)=40.8 -> TPS(5)=0.200, TPS(7)=0.196 (+2% < 5%)
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        for (int r = 0; r < 120; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, false);
+            const double dt = d == 7 ? 40.8 : d == 5 ? 30.0 : d == 3 ? 25.0 : 20.0;
+            now += dt;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] != 7) return fail("hysteresis failed to hold rung on 2% margin");
+    }
+
+    return true;
+}
+
 int main(int argc, char ** argv) {
     common_init();
     common_log_set_verbosity_thold(LOG_LEVEL_WARN);
@@ -2608,6 +2788,7 @@ int main(int argc, char ** argv) {
             { "candidates", test_output_candidates },
             { "packed-candidates", [](llama_model *) { return test_packed_candidates(); } },
             { "service-timing", test_service_timing },
+            { "dspark-adaptive", test_dspark_adaptive },
             { "timed-driver", test_timed_driver },
             { "baseline",  test_baseline  },
             { "adaptive",  test_adaptive  },

@@ -505,6 +505,15 @@ class DryRunTest(unittest.TestCase):
             serve.main(args)
         execve.assert_not_called()
 
+    def test_draft_adaptive_option(self):
+        self.assertNotIn("--spec-draft-dspark-adaptive", plan()[0])
+        self.assertIn("--spec-draft-dspark-adaptive", plan("--draft-adaptive")[0])
+        self.assertNotIn("--spec-draft-dspark-adaptive", plan("--draft-adaptive", "--no-draft-adaptive")[0])
+        with self.assertRaisesRegex(ValueError, "draft-adaptive requires a draft"):
+            plan("--no-draft", "--draft-adaptive")
+        with self.assertRaisesRegex(ValueError, "draft-adaptive requires a draft"):
+            plan("--model", "/tmp/custom.gguf", "--draft-adaptive")
+
 
 if __name__ == "__main__":
     unittest.main()

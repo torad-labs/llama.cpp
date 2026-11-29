@@ -53,7 +53,7 @@ SINGLE_DEVICE_DRAFT_CONTEXT = {"q8_0": 2097152, "f16": 1310720}
 #     tensor-4-quality  {SOURCE}-Q4_K_M-imatrix.gguf, f16 KV, context 2*SLOT_CONTEXT - a two-session quality box.
 PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
-                 "draft": True, "draft_sampling": "greedy", "draft_depth": 7,
+                 "draft": True, "draft_sampling": "greedy", "draft_depth": 7, "draft_adaptive": False,
                  "context": 6029312, "slot_context": CODING_SLOT_CONTEXT, "kv": "q4_0", "kv_mixed": True, "swa_kv": "q8_0",
                  "cache_ram": 262144, "keep_graphs": 32, "keep_prompt_graphs": True, "prompt_shapes": 32,
                  # Prompt tokens beside decode match the 256-row retained prompt shape: in the v4 4-card run the
@@ -99,6 +99,8 @@ def arguments(argv=None):
     parser.add_argument("--draft-model", type=Path, help="An explicit Inkling DSpark GGUF with its own vocabulary tensors")
     parser.add_argument("--draft-depth", type=int, choices=range(1, 8),
                         help="Maximum DSpark proposals per verification (default: 7)")
+    parser.add_argument("--draft-adaptive", action=argparse.BooleanOptionalAction,
+                        help="Adapt DSpark batch draft depth from live acceptance and round time (default: off)")
     parser.add_argument("--draft-sampling", choices=["probabilistic", "greedy"],
                         help="probabilistic samples the draft at the request's temperature and verifies by rejection; "
                              "greedy proposes the draft's first choice and verifies by matching (tensor-4 default: greedy)")
@@ -247,7 +249,7 @@ def arguments(argv=None):
     profile = PROFILES[args.profile]
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
                           ("mean_mask_decode", True), ("reduction_route", "host"),
-                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("dspark_trim_block", True),
+                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("draft_adaptive", False), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
                           ("keep_graphs", 0), ("keep_prompt_graphs", False), ("prompt_shapes", None),
                           ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
@@ -288,6 +290,8 @@ def make_plan(args):
         if args.model is not None:
             raise ValueError("a draft for a different target requires --draft-model")
         draft = args.packs / DRAFT
+    if args.draft_adaptive and draft is None:
+        raise ValueError("draft-adaptive requires a draft")
     draft_layout = draft is not None or args.draft_layout
     kv = args.kv_cache or (profile["kv"] if draft_layout and profile["kv"] in ("q8_0", "f8_e4m3", "q4_0") else ("q8_0" if draft_layout else profile["kv"]))
     swa_kv = args.swa_kv_cache if args.swa_kv_cache is not None else profile.get("swa_kv")
@@ -382,6 +386,8 @@ def make_plan(args):
                  "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"]
         if "," in args.draft_device:
             argv += ["--spec-draft-split-mode", "tensor"]
+        if args.draft_adaptive:
+            argv += ["--spec-draft-dspark-adaptive"]
     env = {
         **args.tuned_env,
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3",

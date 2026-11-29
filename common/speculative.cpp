@@ -1590,6 +1590,340 @@ static llama_token dspark_draw(const llama_sampling_row & row, float inv_temp, f
     return q.back().id;
 }
 
+void common_dspark_depth::reset(int32_t n_max, int32_t n_min) {
+    *this = {};
+    const int32_t hi = std::max<int32_t>(1, n_max);
+    const int32_t lo = std::max<int32_t>(1, std::min<int32_t>(n_min, hi));
+    for (int32_t d = hi; d >= lo; d -= 2) {
+        rungs.push_back(d);
+    }
+    if (rungs.back() != lo) {
+        rungs.push_back(lo);
+    }
+    std::reverse(rungs.begin(), rungs.end());
+
+    hits.assign(hi, 0.7f);
+    trials.assign(hi, 1.0f);
+    round_hits.assign(hi, 0.0f);
+    round_trials.assign(hi, 0.0f);
+    samples.assign(rungs.size(), {});
+    n_samples.assign(rungs.size(), 0);
+    next_sample.assign(rungs.size(), 0);
+    cur_rung = (int) rungs.size() - 1;
+}
+
+void common_dspark_depth::invalidate_round() {
+    active_members.clear();
+    active_accepted.clear();
+    active_rung = -1;
+    active_drafted = 0;
+    active_start = 0.0;
+    active_verified_pure = false;
+    active_verify_count = 0;
+}
+
+void common_dspark_depth::flush_ema() {
+    if (round_accept_seqs <= 0) {
+        return;
+    }
+    const float inv = 1.0f / (float) round_accept_seqs;
+    for (size_t j = 0; j < hits.size(); ++j) {
+        if (round_trials[j] > 0.0f) {
+            hits[j]   = ema_keep * hits[j]   + round_hits[j]   * inv;
+            trials[j] = ema_keep * trials[j] + round_trials[j] * inv;
+        } else if (trials[j] * ema_keep >= 0.25f) {
+            // age out stale tail confidence so recovery probes adapt quickly
+            hits[j]   *= ema_keep;
+            trials[j] *= ema_keep;
+        }
+        round_hits[j] = 0.0f;
+        round_trials[j] = 0.0f;
+    }
+    round_accept_seqs = 0;
+}
+
+double common_dspark_depth::expected_tokens(int32_t d) const {
+    const int32_t lim = std::min<int32_t>(d, (int32_t) hits.size());
+    double e = 1.0;
+    double prod = 1.0;
+    for (int32_t j = 0; j < lim; ++j) {
+        const double p = trials[j] > 0.0f ? (double) hits[j] / (double) trials[j] : 0.7;
+        prod *= std::max(0.0, std::min(1.0, p));
+        e += prod;
+    }
+    return e;
+}
+
+double common_dspark_depth::median_time(int rung) const {
+    if (rung < 0 || rung >= (int) n_samples.size() || n_samples[rung] < 2) {
+        return 0.0;
+    }
+    auto sorted = samples[rung];
+    const int n = n_samples[rung];
+    std::sort(sorted.begin(), sorted.begin() + n);
+    if (n % 2 == 1) {
+        return sorted[n / 2];
+    }
+    return 0.5 * (sorted[n / 2 - 1] + sorted[n / 2]);
+}
+
+bool common_dspark_depth::round_complete() const {
+    if (active_members.empty() || active_rung < 0 || active_drafted <= 0 || !active_verified_pure || active_verify_count != 1) {
+        return false;
+    }
+    for (int32_t acc : active_accepted) {
+        if (acc < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t common_dspark_depth::begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max, double now) {
+    flush_ema();
+
+    if (rungs.empty()) {
+        invalidate_round();
+        return 1;
+    }
+    if (members.empty() || members.front() < 0 || !std::is_sorted(members.begin(), members.end()) ||
+            std::adjacent_find(members.begin(), members.end()) != members.end()) {
+        invalidate_round();
+        return rungs[cur_rung];
+    }
+
+    if (round_complete() && std::isfinite(now) && now > 0.0) {
+        const double elapsed = now - active_start;
+        if (std::isfinite(elapsed) && elapsed > 0.0 && active_rung < (int) samples.size()) {
+            const std::pair<size_t, int> shape = { active_members.size(), active_rung };
+            if (std::find(seen_shapes.begin(), seen_shapes.end(), shape) == seen_shapes.end()) {
+                // skip first sighting so cold CUDA graph capture does not bias timing
+                seen_shapes.push_back(shape);
+            } else {
+                const int r = active_rung;
+                samples[r][next_sample[r]] = elapsed;
+                next_sample[r] = (next_sample[r] + 1) % history;
+                n_samples[r] = std::min(history, n_samples[r] + 1);
+            }
+        }
+    }
+    invalidate_round();
+
+    const size_t n_active = members.size();
+    const int32_t hi = rungs.back();
+    const int32_t row_cap = std::max<int32_t>(1, moe_banks_max_rows / (int32_t) n_active - 1);
+    const int32_t cap_d = std::min<int32_t>(hi, std::min<int32_t>(slot_n_max > 0 ? slot_n_max : hi, row_cap));
+
+    int max_elig = -1;
+    for (int r = 0; r < (int) rungs.size(); ++r) {
+        if (rungs[r] <= cap_d) {
+            max_elig = r;
+        }
+    }
+    if (max_elig < 0) {
+        return std::max<int32_t>(1, cap_d);
+    }
+
+    const int32_t ctx_bucket = std::max<int32_t>(0, (int32_t) (max_pos / ctx_bucket_tokens));
+    const size_t tol = std::max<size_t>(1, timing_n_active / 4);
+    const bool n_shifted = timing_n_active == 0 ||
+        (n_active > timing_n_active ? n_active - timing_n_active : timing_n_active - n_active) > tol;
+    if (n_shifted || ctx_bucket != timing_ctx_bucket) {
+        std::fill(n_samples.begin(), n_samples.end(), 0);
+        std::fill(next_sample.begin(), next_sample.end(), 0);
+        timing_n_active = n_active;
+        timing_ctx_bucket = ctx_bucket;
+        rounds_in_regime = 0;
+        rounds_since_probe = 0;
+        probe_dir = -1;
+        if (max_pos >= long_ctx_threshold) {
+            cur_rung = 0;
+            for (int r = 0; r <= max_elig; ++r) {
+                if (rungs[r] <= 3) {
+                    cur_rung = r;
+                }
+            }
+        } else {
+            cur_rung = max_elig;
+        }
+    }
+
+    cur_rung = std::min(cur_rung, max_elig);
+
+    bool switched = false;
+    const double t_cur = median_time(cur_rung);
+    if (t_cur > 0.0) {
+        const double tps_cur = expected_tokens(rungs[cur_rung]) / t_cur;
+        int best = cur_rung;
+        double best_tps = tps_cur * (1.0 + hysteresis);
+        for (int delta : { -1, 1 }) {
+            const int nbr = cur_rung + delta;
+            if (nbr < 0 || nbr > max_elig) {
+                continue;
+            }
+            const double t_nbr = median_time(nbr);
+            if (t_nbr <= 0.0) {
+                continue;
+            }
+            const double tps_nbr = expected_tokens(rungs[nbr]) / t_nbr;
+            if (tps_nbr > best_tps) {
+                best_tps = tps_nbr;
+                best = nbr;
+            }
+        }
+        if (best != cur_rung) {
+            cur_rung = best;
+            rounds_since_probe = 0;
+            switched = true;
+        }
+    }
+
+    // fallback downward guard before timing settles so acceptance collapse drops promptly
+    if (!switched && cur_rung > 0 && rounds_in_regime >= warmup_period &&
+            (n_samples[cur_rung] < 2 || n_samples[cur_rung - 1] < 2)) {
+        const auto cold_tps = [&](int r) {
+            return expected_tokens(rungs[r]) / (1.0 + cold_cost_per_token * rungs[r]);
+        };
+        const double cur_score = cold_tps(cur_rung);
+        int best = cur_rung;
+        double best_score = cur_score * (1.0 + cold_drop_hysteresis);
+        for (int r = 0; r < cur_rung; ++r) {
+            const double s = cold_tps(r);
+            if (s > best_score) {
+                best_score = s;
+                best = r;
+            }
+        }
+        if (best != cur_rung) {
+            cur_rung = best;
+            rounds_since_probe = 0;
+        }
+    }
+
+    ++rounds_in_regime;
+    ++rounds_since_probe;
+
+    bool needs_warmup = false;
+    for (int delta : { -1, 1 }) {
+        const int nbr = cur_rung + delta;
+        if (nbr >= 0 && nbr <= max_elig && n_samples[nbr] < 2) {
+            needs_warmup = true;
+        }
+    }
+    const int32_t period = needs_warmup ? warmup_period : steady_period;
+
+    int chosen_rung = cur_rung;
+    if (max_elig > 0 && rounds_since_probe >= period) {
+        auto can_probe = [&](int nbr) {
+            if (nbr < 0 || nbr > max_elig) {
+                return false;
+            }
+            if (nbr > cur_rung && n_samples[nbr] >= 2) {
+                const int32_t tail = rungs[cur_rung] - 1;
+                if (tail >= 0 && tail < (int32_t) trials.size() && trials[tail] >= 4.0f &&
+                        (double) hits[tail] / (double) trials[tail] < upward_tail_min_p) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        int pick = -1;
+        const int order[2] = { cur_rung + probe_dir, cur_rung - probe_dir };
+        if (needs_warmup) {
+            for (int nbr : order) {
+                if (can_probe(nbr) && n_samples[nbr] < 2) {
+                    pick = nbr;
+                    break;
+                }
+            }
+        }
+        if (pick < 0) {
+            for (int nbr : order) {
+                if (can_probe(nbr)) {
+                    pick = nbr;
+                    break;
+                }
+            }
+        }
+        if (pick >= 0) {
+            chosen_rung = pick;
+            probe_dir = -probe_dir;
+            rounds_since_probe = 0;
+        }
+    }
+
+    const int32_t chosen_d = rungs[chosen_rung];
+    if (std::isfinite(now) && now > 0.0) {
+        active_members = members;
+        active_accepted.assign(members.size(), -1);
+        active_rung = chosen_rung;
+        active_drafted = chosen_d;
+        active_start = now;
+        active_verified_pure = false;
+        active_verify_count = 0;
+    }
+    return chosen_d;
+}
+
+void common_dspark_depth::observe_verify(const std::vector<llama_seq_id> & row_seqs, bool has_embd) {
+    if (active_members.empty()) {
+        return;
+    }
+    const size_t per_seq = (size_t) active_drafted + 1;
+    if (has_embd || active_verify_count > 0 || row_seqs.size() != active_members.size() * per_seq) {
+        invalidate_round();
+        return;
+    }
+    std::vector<size_t> counts(active_members.size(), 0);
+    for (llama_seq_id seq_id : row_seqs) {
+        const auto it = std::lower_bound(active_members.begin(), active_members.end(), seq_id);
+        if (it == active_members.end() || *it != seq_id) {
+            invalidate_round();
+            return;
+        }
+        counts[it - active_members.begin()]++;
+    }
+    for (size_t c : counts) {
+        if (c != per_seq) {
+            invalidate_round();
+            return;
+        }
+    }
+    active_verify_count = 1;
+    active_verified_pure = true;
+}
+
+void common_dspark_depth::observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_accepted, bool is_other) {
+    if (!is_other && n_drafted > 0 && n_accepted >= 0 && !hits.empty()) {
+        const int32_t d = std::min<int32_t>(n_drafted, (int32_t) hits.size());
+        const int32_t k = std::min<int32_t>(n_accepted, d);
+        for (int32_t j = 0; j < k; ++j) {
+            round_hits[j]   += 1.0f;
+            round_trials[j] += 1.0f;
+        }
+        if (k < d) {
+            round_trials[k] += 1.0f;
+        }
+        ++round_accept_seqs;
+    }
+
+    if (active_members.empty()) {
+        return;
+    }
+    const auto it = std::lower_bound(active_members.begin(), active_members.end(), seq_id);
+    if (it == active_members.end() || *it != seq_id) {
+        invalidate_round();
+        return;
+    }
+    const size_t idx = it - active_members.begin();
+    if (is_other || !active_verified_pure || n_drafted != active_drafted ||
+            n_accepted < 0 || n_accepted > active_drafted || active_accepted[idx] >= 0) {
+        invalidate_round();
+        return;
+    }
+    active_accepted[idx] = n_accepted;
+}
+
 // DSpark: a semi-autoregressive Markov head (+ Confidence head) on the block, anchor-first block layout
 struct common_speculative_impl_draft_dspark final : public common_speculative_impl_draft_dflash {
     // bonus anchor (SpecForge exports) when false: slot 0 is a bonus token, not a prediction slot
@@ -1599,11 +1933,16 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     bool context_ring_on_device = false;
     bool trim_block = false;
     bool cand_rows = false;
+    bool adaptive = false;
     int64_t ring_base = 0;
     size_t context_rows = 0;
     std::vector<llama_pos> context_pos;
     std::vector<float> context_embd;
     std::vector<float> context_tail;
+
+    common_dspark_depth depth_ctrl;
+    std::vector<int32_t> last_drafted;
+    std::vector<llama_seq_id> verify_row_seqs;
 
     // Inkling sampled drafting: the k candidates a row is drawn from (0: greedy), a generator a sequence and the seed it was
     // seeded with (-1: reseed), and the state rows that carry each step's uniform and inverse temperature to the graph
@@ -1662,6 +2001,15 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             llama_set_mtp_graph_reuse(this->params.ctx_tgt, this->params.n_max);
             llama_set_mtp_graph_reuse(this->params.ctx_dft, block_size - 1);
             trim_block = ggml_env_switch("LLAMA_DSPARK_TRIM_BLOCK");
+            if (this->params.dspark_adaptive) {
+                depth_ctrl.reset(this->params.n_max, this->params.n_min);
+                adaptive = depth_ctrl.enabled();
+                last_drafted.assign(n_seq, 0);
+                if (adaptive) {
+                    LOG_INF("%s: - Inkling2 DSpark adaptive depth enabled (%zu rungs, %d..%d)\n",
+                            __func__, depth_ctrl.rungs.size(), depth_ctrl.rungs.front(), depth_ctrl.rungs.back());
+                }
+            }
             context_on_device = llama_set_embeddings_nextn_dev(this->params.ctx_dft, true);
             cand_rows = this->params.backend_sampling && !common_output_candidates_legacy();
             // the graph draws each step from the k candidates the host reads, so a sampled draft needs them
@@ -1710,8 +2058,47 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             // reseed per request rather than per round, or two identical requests differ
             draw_seed[seq_id] = -1;
         }
+        if (adaptive) {
+            if (seq_id >= 0 && (size_t) seq_id < last_drafted.size()) {
+                last_drafted[seq_id] = 0;
+            }
+            depth_ctrl.invalidate_round();
+        }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void end(llama_seq_id seq_id) override {
+        if (adaptive) {
+            if (seq_id >= 0 && (size_t) seq_id < last_drafted.size()) {
+                last_drafted[seq_id] = 0;
+            }
+            depth_ctrl.invalidate_round();
+        }
+        common_speculative_impl_draft_dflash::end(seq_id);
+    }
+
+    bool process(const common_batch & batch_in) override {
+        if (adaptive && batch_in.size() > 0) {
+            verify_row_seqs.resize((size_t) batch_in.size());
+            for (int32_t k = 0; k < batch_in.size(); ++k) {
+                verify_row_seqs[k] = batch_in.tokens[k].seq_id;
+            }
+            depth_ctrl.observe_verify(verify_row_seqs, batch_in.has_embd());
+        }
+        const bool ok = common_speculative_impl_draft_dflash::process(batch_in);
+        if (adaptive && !ok) {
+            depth_ctrl.invalidate_round();
+        }
+        return ok;
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (adaptive && seq_id >= 0 && (size_t) seq_id < last_drafted.size()) {
+            const int32_t drafted = last_drafted[seq_id];
+            last_drafted[seq_id] = 0;
+            depth_ctrl.observe_accept(seq_id, drafted, (int32_t) n_accepted, is_other);
+        }
     }
 
     void store_context_features(llama_seq_id seq_id, int32_t first, int32_t n_chunk) override {
@@ -1823,6 +2210,38 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        int32_t d_step = params.n_max;
+        if (adaptive) {
+            std::vector<llama_seq_id> members;
+            llama_pos max_pos = 0;
+            int32_t slot_n_max = params.n_max;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                const auto & dp = dparams[seq_id];
+                if (!dp.drafting) {
+                    continue;
+                }
+                const int32_t n = (int32_t) dp.pos0;
+                if (n <= 0) {
+                    continue;
+                }
+                const llama_pos pos = n - 1;
+                const size_t context_row = size_t(seq_id)*context_rows + size_t(pos)%context_rows;
+                if (context_pos[context_row] != pos) {
+                    continue;
+                }
+                members.push_back(seq_id);
+                max_pos = std::max(max_pos, dp.pos0);
+                if (dp.n_max > 0) {
+                    slot_n_max = std::min(slot_n_max, dp.n_max);
+                }
+            }
+            if (!members.empty()) {
+                d_step = depth_ctrl.begin_round(members, max_pos, slot_n_max, mtp_now());
+            } else {
+                depth_ctrl.invalidate_round();
+            }
+        }
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1845,7 +2264,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             }
 
             const int32_t n_block_tokens = inkling
-                    ? (trim_block ? std::min<int32_t>(block_size, params.n_max + 1) : block_size)
+                    ? (trim_block ? std::min<int32_t>(block_size, d_step + 1) : block_size)
                     : params.n_max + (sample_from_anchor ? 0 : 1);
             // a block row past the anchor carries its draw to the graph: the row's uniform and the inverse temperature,
             // which is 0 for a sequence the target samples greedily (the graph then keeps the first maximum)
@@ -1860,7 +2279,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 }
                 std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
                 for (int32_t i = 1; i < n_block_tokens; ++i) {
-                    draw[size_t(i)*n_embd_dec + 0] = sample && i <= params.n_max ?
+                    draw[size_t(i)*n_embd_dec + 0] = sample && i <= d_step ?
                         std::min(uniform(draw_rng[seq_id]), std::nextafter(1.0f, 0.0f)) : 0.0f;
                     draw[size_t(i)*n_embd_dec + 1] = sample ? 1.0f/dp.temp : 0.0f;
                 }
@@ -1869,7 +2288,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const bool output = !inkling || i <= params.n_max;
+                const bool output = !inkling || i <= d_step;
                 const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, output);
                 if (inkling) {
                     if (context_ring_on_device) {
@@ -1890,6 +2309,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            if (adaptive) {
+                depth_ctrl.invalidate_round();
+            }
             return;
         }
 
@@ -1910,7 +2332,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             const float * conf = params.p_min > 0.0f ? llama_get_embeddings_nextn(ctx_dft) : nullptr;
             // bonus-anchor drafts read the mask positions only, like DFlash
             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
-            const int32_t n_draft_end = inkling ? std::min(n_block_tokens, std::min(params.n_max, dp.n_max < 0 ? params.n_max : dp.n_max) + 1)
+            const int32_t n_draft_end = inkling ? std::min(n_block_tokens, std::min(d_step, dp.n_max < 0 ? d_step : dp.n_max) + 1)
                                                : n_block_tokens;
             for (int32_t i = i_draft_beg; i < n_draft_end; ++i) {
                 const int32_t idx = beg + i;
@@ -1950,6 +2372,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 if (samples(dp)) {
                     dp.result_q->clear();
                 }
+            }
+            if (adaptive) {
+                last_drafted[seq_id] = (int32_t) result.size();
             }
         }
     }

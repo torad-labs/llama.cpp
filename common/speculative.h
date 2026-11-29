@@ -55,6 +55,59 @@ private:
     void observe(int32_t n_max, float cost, const int * accepted, size_t count, float service_cut);
 };
 
+// Adaptive batch-level DSpark draft depth controller over a discrete rung ladder.
+struct common_dspark_depth {
+    static constexpr int history = 5;
+    static constexpr int32_t moe_banks_max_rows = 256;
+    static constexpr int32_t ctx_bucket_tokens = 32768;
+    static constexpr int32_t long_ctx_threshold = 131072;
+    static constexpr int32_t warmup_period = 8;
+    static constexpr int32_t steady_period = 16;
+    static constexpr float ema_keep = 15.0f / 16.0f;
+    static constexpr double hysteresis = 0.05;
+    static constexpr double cold_drop_hysteresis = 0.10;
+    static constexpr double cold_cost_per_token = 0.06;
+    static constexpr double upward_tail_min_p = 0.30;
+
+    std::vector<int32_t> rungs;
+    std::vector<float> hits;
+    std::vector<float> trials;
+    std::vector<float> round_hits;
+    std::vector<float> round_trials;
+    int32_t round_accept_seqs = 0;
+
+    std::vector<std::array<double, history>> samples;
+    std::vector<int> n_samples;
+    std::vector<int> next_sample;
+    std::vector<std::pair<size_t, int>> seen_shapes;
+
+    int cur_rung = 0;
+    int probe_dir = -1;
+    int32_t rounds_in_regime = 0;
+    int32_t rounds_since_probe = 0;
+    size_t timing_n_active = 0;
+    int32_t timing_ctx_bucket = -1;
+
+    std::vector<llama_seq_id> active_members;
+    std::vector<int32_t> active_accepted;
+    int active_rung = -1;
+    int32_t active_drafted = 0;
+    double active_start = 0.0;
+    bool active_verified_pure = false;
+    int active_verify_count = 0;
+
+    void reset(int32_t n_max, int32_t n_min);
+    bool enabled() const { return rungs.size() > 1; }
+    void invalidate_round();
+    void flush_ema();
+    int32_t begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max, double now);
+    void observe_verify(const std::vector<llama_seq_id> & row_seqs, bool has_embd);
+    void observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_accepted, bool is_other = false);
+    double expected_tokens(int32_t d) const;
+    double median_time(int rung) const;
+    bool round_complete() const;
+};
+
 struct common_speculative;
 
 // comma separated list the provided types
