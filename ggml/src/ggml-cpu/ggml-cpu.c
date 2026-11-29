@@ -2066,6 +2066,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_loop_control(params, tensor);
             } break;
+        case GGML_OP_MOE_EXPERT_BANKS:
+            {
+                ggml_compute_forward_moe_expert_banks(params, tensor);
+            } break;
         case GGML_OP_LEAKY_RELU:
             {
                 ggml_compute_forward_leaky_relu(params, tensor);
@@ -2500,6 +2504,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ATTN_RES_MIX:
         case GGML_OP_SHORT_CONV:
         case GGML_OP_LOOP_CONTROL:
+        case GGML_OP_MOE_EXPERT_BANKS:
         case GGML_OP_FLASH_ATTN_EXT_SPARSE:
         case GGML_OP_FLASH_ATTN_EXT:
         case GGML_OP_FLASH_ATTN_BACK:
@@ -3069,6 +3074,25 @@ struct ggml_cplan ggml_graph_plan(
                         const int64_t rank     = node->src[2]->ne[1];
                         const int64_t row      = MAX(node->src[2]->ne[0], 2*rank) + (int64_t) CACHE_LINE_SIZE_F32;
                         cur = sizeof(float)*(size_t) ((2 + rank)*n_tokens + row*n_tasks);
+                    } break;
+                case GGML_OP_MOE_EXPERT_BANKS:
+                    {
+                        const int64_t n_embd     = node->ne[0];
+                        const int64_t n_tokens   = node->ne[1];
+                        const int64_t n_used     = node->src[5]->ne[0];
+                        const int64_t n_entries  = n_tokens*n_used;
+                        const int64_t n_ff_base  = node->src[2]->ne[0];
+                        const int64_t n_ff_bonus = node->src[3]->ne[0];
+                        const enum ggml_type vdt_gub = ggml_get_type_traits_cpu(node->src[0]->type)->vec_dot_type;
+                        const enum ggml_type vdt_gux = ggml_get_type_traits_cpu(node->src[1]->type)->vec_dot_type;
+                        const enum ggml_type vdt_dnb = ggml_get_type_traits_cpu(node->src[2]->type)->vec_dot_type;
+                        const enum ggml_type vdt_dnx = ggml_get_type_traits_cpu(node->src[3]->type)->vec_dot_type;
+                        cur = GGML_PAD((size_t) n_tokens*ggml_row_size(vdt_gub, n_embd), 64) +
+                              GGML_PAD((size_t) n_tokens*ggml_row_size(vdt_gux, n_embd), 64) +
+                              GGML_PAD(sizeof(float)*(size_t) (n_entries*n_ff_base), 64) +
+                              GGML_PAD(sizeof(float)*(size_t) (n_entries*n_ff_bonus), 64) +
+                              GGML_PAD((size_t) n_entries*ggml_row_size(vdt_dnb, n_ff_base), 64) +
+                              GGML_PAD((size_t) n_entries*ggml_row_size(vdt_dnx, n_ff_bonus), 64);
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT_SPARSE:
         case GGML_OP_FLASH_ATTN_EXT:

@@ -213,6 +213,18 @@ static layer build(const model_weights & W, int64_t n_tokens, bool computed_cur,
     L.weights = ggml_scale(ctx, w, 8.0f);
 
     auto * input = ggml_reshape_3d(ctx, L.cur, n_embd, 1, n_tokens);
+    if (gate_bonus && !ggml_env_switch("LLAMA_INKLING2_MOE_BANKS_LEGACY") && n_tokens >= 1 && n_tokens <= 128) {
+        L.out = ggml_moe_expert_banks(ctx, W.gate_up, gate_bonus,
+            use_q5_down ? W.down_q5 : W.down, down_bonus, input, L.ids, L.weights, situ_beta, situ_lb);
+        ggml_moe_expert_banks_set_bonus_range(L.out, rank, 4);
+        L.gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(L.gf, L.weights);
+        ggml_build_forward_expand(L.gf, L.cur);
+        ggml_set_output(L.out);
+        ggml_build_forward_expand(L.gf, L.out);
+        return L;
+    }
+
     L.gate_up = ggml_mul_mat_id(ctx, W.gate_up, input, L.ids);
     const int64_t width = W.gate_up->ne[1]/2;
     L.gate_v  = ggml_view_3d(ctx, L.gate_up, width, L.gate_up->ne[1], L.gate_up->ne[2],
@@ -521,26 +533,51 @@ static int bench_shards(ggml_backend_t cuda) {
         int rows;
         bool clustered;
         std::vector<std::vector<int>> ids;
-        double times[2][4][trials] = {};
+        double times[5][4][trials] = {};
     };
-    scenario work[] = {{23, false, {}}, {23, true, {}}, {512, false, {}}, {512, true, {}}};
+    scenario work[] = {
+        {23,  false, {}}, {23,  true, {}},
+        {46,  false, {}}, {46,  true, {}},
+        {92,  false, {}}, {92,  true, {}},
+        {512, false, {}}, {512, true, {}},
+    };
     std::mt19937 rng(294);
     for (auto & s : work) {
         for (int i = 0; i < trials; ++i) {
             s.ids.push_back(bench_routes(s.rows, s.clustered, rng));
         }
     }
-    for (int rotated = 0; rotated < 2; ++rotated) {
-        ggml_context * ctx = ggml_init({12*ggml_tensor_overhead(), nullptr, true});
+    const char * const mode_names[5] = {
+        "contiguous-q4k",
+        "rotated-q4k-legacy",
+        "rotated-q4k-banks",
+        "rotated-q5k-legacy",
+        "rotated-q5k-banks",
+    };
+    for (int mode = 0; mode < 5; ++mode) {
+        const bool rotated = mode > 0;
+        const bool legacy  = mode == 1 || mode == 3;
+        const bool use_q5  = mode >= 3;
+        if (legacy) {
+            setenv("LLAMA_INKLING2_MOE_BANKS_LEGACY", "1", 1);
+        } else {
+            unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
+        }
+        ggml_context * ctx = ggml_init({16*ggml_tensor_overhead(), nullptr, true});
         model_weights w;
         w.router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);
         w.bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_expert);
         const int width = rotated ? 512 : n_ff;
         const int experts = rotated ? n_expert : n_local;
+        const ggml_type dt = use_q5 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K;
         w.gate_up = ggml_new_tensor_3d(ctx, GGML_TYPE_Q3_K, n_embd, 2*width, experts);
-        w.down = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, width, n_embd, experts);
+        if (use_q5) {
+            w.down_q5 = ggml_new_tensor_3d(ctx, dt, width, n_embd, experts);
+        } else {
+            w.down = ggml_new_tensor_3d(ctx, dt, width, n_embd, experts);
+        }
         auto * bg = rotated ? ggml_new_tensor_3d(ctx, GGML_TYPE_Q3_K, n_embd, 512, n_local) : nullptr;
-        auto * bd = rotated ? ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, 256, n_embd, n_local) : nullptr;
+        auto * bd = rotated ? ggml_new_tensor_3d(ctx, dt, 256, n_embd, n_local) : nullptr;
         auto * buf = ggml_backend_alloc_ctx_tensors(ctx, cuda);
         GGML_ASSERT(buf);
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -550,20 +587,23 @@ static int bench_shards(ggml_backend_t cuda) {
         }
         ggml_backend_tensor_set(w.router, router.data(), 0, ggml_nbytes(w.router));
         ggml_backend_tensor_set(w.bias, bias.data(), 0, ggml_nbytes(w.bias));
-        for (auto * t : {w.gate_up, w.down, bg, bd}) {
+        for (auto * t : {w.gate_up, use_q5 ? w.down_q5 : w.down, bg, bd}) {
             if (t) {
                 bench_weight(t);
             }
         }
         // Reuse the synthetic weight arena; each rank runs alone on CUDA0.
         for (auto & s : work) {
+            if (use_q5 && s.rows > 128) {
+                continue;
+            }
             std::vector<float> input;
             fill_cur(s.rows, input);
             for (int rank = 0; rank < 4; ++rank) {
-                layer l = build(w, s.rows, true, false, rank, bg, bd);
+                layer l = build(w, s.rows, true, use_q5, rank, bg, bd);
                 auto * galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
                 GGML_ASSERT(ggml_gallocr_alloc_graph(galloc, l.gf));
-                for (int trial = -3; trial < trials; ++trial) {
+                for (int trial = -4; trial < trials; ++trial) {
                     const auto & routes = s.ids[std::max(trial, 0)];
                     for (int r = 0; r < s.rows; ++r) {
                         std::fill_n(input.data() + r*n_embd, n_expert, -2.0f);
@@ -572,11 +612,12 @@ static int bench_shards(ggml_backend_t cuda) {
                         }
                     }
                     ggml_backend_tensor_set(l.cur_in, input.data(), 0, ggml_nbytes(l.cur_in));
+                    ggml_backend_synchronize(cuda);
                     const auto start = std::chrono::steady_clock::now();
                     GGML_ASSERT(ggml_backend_graph_compute(cuda, l.gf) == GGML_STATUS_SUCCESS);
                     const auto stop = std::chrono::steady_clock::now();
                     if (trial >= 0) {
-                        s.times[rotated][rank][trial] = std::chrono::duration<double, std::micro>(stop - start).count();
+                        s.times[mode][rank][trial] = std::chrono::duration<double, std::micro>(stop - start).count();
                     }
                 }
                 ggml_gallocr_free(galloc);
@@ -586,22 +627,27 @@ static int bench_shards(ggml_backend_t cuda) {
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
     }
+    unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
     printf("layout rows routes draws mean_max_us mean_rank_us rank0_us rank1_us rank2_us rank3_us\n");
     for (const auto & s : work) {
-        for (int rotated = 0; rotated < 2; ++rotated) {
+        for (int mode = 0; mode < 5; ++mode) {
+            if (mode >= 3 && s.rows > 128) {
+                continue;
+            }
             double max_sum = 0, avg_sum = 0, rank_sum[4] = {};
             for (int i = 0; i < trials; ++i) {
                 double max_us = 0;
                 for (int r = 0; r < 4; ++r) {
-                    const double t = s.times[rotated][r][i];
+                    const double t = s.times[mode][r][i];
                     max_us = std::max(max_us, t);
                     rank_sum[r] += t;
                     avg_sum += t/4;
                 }
                 max_sum += max_us;
             }
-            printf("%s %d %s %d %.3f %.3f %.3f %.3f %.3f %.3f\n", rotated ? "rotated" : "contiguous", s.rows,
-                s.clustered ? "clustered" : "uniform", trials, max_sum/trials, avg_sum/trials,
+            printf("%-20s %3d %-9s %d %8.2f %8.2f %8.2f %8.2f %8.2f %8.2f\n",
+                mode_names[mode], s.rows, s.clustered ? "clustered" : "uniform", trials,
+                max_sum/trials, avg_sum/trials,
                 rank_sum[0]/trials, rank_sum[1]/trials, rank_sum[2]/trials, rank_sum[3]/trials);
         }
     }
@@ -942,6 +988,95 @@ int main(int argc, char ** argv) {
         printf("gallocr n=1..23: worst sampled rel err %.2e: %s\n",
             worst_gallocr_rel, gallocr_ok ? "ok" : "FAIL");
         failed += !gallocr_ok;
+    }
+
+    // Pass 3: Rotated base + strided bonus expert banks (router fusion + ggml_moe_expert_banks + replay)
+    // across Q4_K and Q5_K down at 1, 23, 46, and 92 rows.
+    {
+        ggml_context * rctx = ggml_init({ 16*ggml_tensor_overhead(), nullptr, true });
+        model_weights RW;
+        RW.router       = W.router;
+        RW.router_signs = W.router_signs;
+        RW.bias         = W.bias;
+        RW.gate_up      = ggml_new_tensor_3d(rctx, GGML_TYPE_Q3_K, n_embd, 1024, n_expert);
+        RW.down         = ggml_new_tensor_3d(rctx, GGML_TYPE_Q4_K, 512,  n_embd, n_expert);
+        RW.down_q5      = ggml_new_tensor_3d(rctx, GGML_TYPE_Q5_K, 512,  n_embd, n_expert);
+        ggml_tensor * bg  = ggml_new_tensor_3d(rctx, GGML_TYPE_Q3_K, n_embd, 512, n_local);
+        ggml_tensor * bd4 = ggml_new_tensor_3d(rctx, GGML_TYPE_Q4_K, 256,  n_embd, n_local);
+        ggml_tensor * bd5 = ggml_new_tensor_3d(rctx, GGML_TYPE_Q5_K, 256,  n_embd, n_local);
+        ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rctx, dev_backend);
+        bool rot_ok = rbuf != nullptr;
+        double worst_nmse = 0.0;
+        if (rot_ok) {
+            quantize_rows(RW.gate_up, 301, n_threads);
+            quantize_rows(RW.down,    302, n_threads);
+            quantize_rows(RW.down_q5, 303, n_threads);
+            quantize_rows(bg,         304, n_threads);
+            quantize_rows(bd4,        305, n_threads);
+            quantize_rows(bd5,        306, n_threads);
+
+            const int64_t row_list[] = { 1, 23, 46, 92 };
+            for (int64_t nt : row_list) {
+                if (nt > 23 && !tma_arm) {
+                    continue;
+                }
+                for (bool use_q5 : { false, true }) {
+                    const int rank = (int) ((nt + (use_q5 ? 1 : 0)) % 4);
+                    ggml_tensor * bd = use_q5 ? bd5 : bd4;
+
+                    unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
+                    layer Lu = build(RW, nt, /*computed_cur=*/true, use_q5, rank, bg, bd);
+                    setenv("LLAMA_INKLING2_MOE_BANKS_LEGACY", "1", 1);
+                    layer Ll = build(RW, nt, /*computed_cur=*/true, use_q5, rank, bg, bd);
+                    unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
+
+                    ggml_gallocr_t gau = ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev_backend));
+                    ggml_gallocr_t gal = ggml_gallocr_new(ggml_backend_get_default_buffer_type(dev_backend));
+                    rot_ok = rot_ok && ggml_gallocr_alloc_graph(gau, Lu.gf) && ggml_gallocr_alloc_graph(gal, Ll.gf);
+
+                    std::vector<float> out_u(n_embd * nt), out_l(n_embd * nt);
+                    for (int step = 0; step < 2 && rot_ok; ++step) {
+                        std::vector<float> cur_in;
+                        fill_cur(nt + step, cur_in);
+                        cur_in.resize(n_embd * nt);
+                        ggml_backend_tensor_set(Lu.cur_in, cur_in.data(), 0, cur_in.size()*sizeof(float));
+                        ggml_backend_tensor_set(Ll.cur_in, cur_in.data(), 0, cur_in.size()*sizeof(float));
+                        rot_ok = rot_ok &&
+                            ggml_backend_graph_compute(dev_backend, Lu.gf) == GGML_STATUS_SUCCESS &&
+                            ggml_backend_graph_compute(dev_backend, Ll.gf) == GGML_STATUS_SUCCESS;
+                        ggml_backend_tensor_get(Lu.out, out_u.data(), 0, out_u.size()*sizeof(float));
+                        ggml_backend_tensor_get(Ll.out, out_l.data(), 0, out_l.size()*sizeof(float));
+
+                        double err = 0.0, pwr = 0.0;
+                        for (size_t i = 0; i < out_u.size(); ++i) {
+                            const double d = (double) out_u[i] - (double) out_l[i];
+                            err += d * d;
+                            pwr += (double) out_l[i] * (double) out_l[i];
+                        }
+                        const double nmse_v = pwr > 0.0 ? err / pwr : err;
+                        worst_nmse = std::max(worst_nmse, nmse_v);
+                        const double tol = (tma_arm && nt >= 2) ? 1e-12 : 5e-5;
+                        if (!std::isfinite(nmse_v) || nmse_v > tol) {
+                            printf("FAIL: rotated banks n=%d q5=%d step=%d nmse=%.3e (tol %.1e)\n",
+                                (int) nt, (int) use_q5, step, nmse_v, tol);
+                            rot_ok = false;
+                        }
+                    }
+                    if (nt <= 23 && rot_ok) {
+                        fwrite(out_u.data(), sizeof(float), out_u.size(), f);
+                    }
+                    ggml_gallocr_free(gau);
+                    ggml_gallocr_free(gal);
+                    ggml_free(Lu.ctx);
+                    ggml_free(Ll.ctx);
+                }
+            }
+            ggml_backend_buffer_free(rbuf);
+        }
+        ggml_free(rctx);
+        printf("rotated banks chain+replay: worst legacy-vs-unified nmse %.2e: %s\n",
+            worst_nmse, rot_ok ? "ok" : "FAIL");
+        failed += !rot_ok;
     }
 
     fclose(f);

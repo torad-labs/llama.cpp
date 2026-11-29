@@ -3324,6 +3324,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (!loras->empty()) {
             throw std::runtime_error("rotated Inkling expert banks do not support LoRA");
         }
+        if (!ggml_env_switch("LLAMA_INKLING2_MOE_BANKS_LEGACY") && !up_exps_s && !down_exps_s &&
+                n_tokens >= 1 && n_tokens <= 128) {
+            auto * gu_base  = ggml_backend_meta_expert_bank(ctx0, gate_up_exps, false);
+            auto * gu_bonus = ggml_backend_meta_expert_bank(ctx0, gate_up_exps, true);
+            auto * dn_base  = ggml_backend_meta_expert_bank(ctx0, down_exps, false);
+            auto * dn_bonus = ggml_backend_meta_expert_bank(ctx0, down_exps, true);
+            auto * out = ggml_moe_expert_banks(ctx0, gu_base, gu_bonus, dn_base, dn_bonus,
+                cur, selected_experts, weights, hparams.situ_beta, hparams.situ_linear_beta);
+            cb(out, "ffn_moe_out", il);
+            return out;
+        }
         const auto bank = [&](bool bonus) {
             auto * gu = ggml_backend_meta_expert_bank(ctx0, gate_up_exps, bonus);
             auto * dn = ggml_backend_meta_expert_bank(ctx0, down_exps, bonus);

@@ -1138,11 +1138,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ATTN_RES_MIX",
     "SHORT_CONV",
     "LOOP_CONTROL",
+    "MOE_EXPERT_BANKS",
 
     "SLEEP",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1261,11 +1262,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "attn_res_mix(x)",
     "short_conv(x)",
     "loop_control(x)",
+    "moe_expert_banks(x)",
 
     "sleep(x)",
 };
 
-static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5599,6 +5601,59 @@ struct ggml_tensor * ggml_loop_control(
     result->src[3] = gain;
     result->src[4] = forget;
     return result;
+}
+
+// ggml_moe_expert_banks
+
+struct ggml_tensor * ggml_moe_expert_banks(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gu_base,
+        struct ggml_tensor  * gu_bonus,
+        struct ggml_tensor  * dn_base,
+        struct ggml_tensor  * dn_bonus,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * weights,
+        float                 situ_beta,
+        float                 situ_lb) {
+    GGML_ASSERT(gu_base && gu_bonus && dn_base && dn_bonus && cur && ids && weights);
+    const int64_t n_embd   = cur->ne[0];
+    const int64_t n_tokens = cur->ne[2];
+    const int64_t n_used   = ids->ne[0];
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float) && cur->ne[1] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == n_tokens && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && weights->ne[0] == 1 && weights->ne[1] == n_used && weights->ne[2] == n_tokens && weights->ne[3] == 1);
+    GGML_ASSERT(gu_base->ne[0] == n_embd && gu_bonus->ne[0] == n_embd);
+    GGML_ASSERT(gu_base->ne[1] % 2 == 0 && gu_bonus->ne[1] % 2 == 0);
+    GGML_ASSERT(dn_base->ne[0] == gu_base->ne[1]/2 && dn_bonus->ne[0] == gu_bonus->ne[1]/2);
+    GGML_ASSERT(dn_base->ne[1] == n_embd && dn_bonus->ne[1] == n_embd);
+    GGML_ASSERT(gu_base->ne[2] == dn_base->ne[2] && gu_bonus->ne[2] == dn_bonus->ne[2]);
+    GGML_ASSERT(gu_base->ne[3] == 1 && gu_bonus->ne[3] == 1 && dn_base->ne[3] == 1 && dn_bonus->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+    ggml_set_op_params_f32(result, 0, situ_beta);
+    ggml_set_op_params_f32(result, 1, situ_lb);
+    ggml_set_op_params_i32(result, 2, 0);
+    ggml_set_op_params_i32(result, 3, 1);
+    result->op     = GGML_OP_MOE_EXPERT_BANKS;
+    result->src[0] = gu_base;
+    result->src[1] = gu_bonus;
+    result->src[2] = dn_base;
+    result->src[3] = dn_bonus;
+    result->src[4] = cur;
+    result->src[5] = ids;
+    result->src[6] = weights;
+    return result;
+}
+
+void ggml_moe_expert_banks_set_bonus_range(
+        struct ggml_tensor * tensor,
+        int32_t              bonus_first,
+        int32_t              bonus_stride) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_MOE_EXPERT_BANKS);
+    GGML_ASSERT(bonus_first >= 0 && bonus_stride >= 1);
+    ggml_set_op_params_i32(tensor, 2, bonus_first);
+    ggml_set_op_params_i32(tensor, 3, bonus_stride);
 }
 
 // ggml_short_conv

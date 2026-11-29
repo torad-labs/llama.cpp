@@ -2109,6 +2109,16 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
                 // a token's sources and the queries whole on every device
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
+            case GGML_OP_MOE_EXPERT_BANKS: {
+                GGML_ASSERT(meta_expert_banks(tensor->src[0]) && !meta_expert_bonus(tensor->src[0]));
+                GGML_ASSERT(meta_expert_bonus(tensor->src[1]));
+                GGML_ASSERT(meta_expert_banks(tensor->src[2]) && !meta_expert_bonus(tensor->src[2]));
+                GGML_ASSERT(meta_expert_bonus(tensor->src[3]));
+                GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                split_state = {GGML_BACKEND_SPLIT_AXIS_LOCAL, {0}, {1}, 1};
+            } break;
             case GGML_OP_MUL_MAT:
             case GGML_OP_MUL_MAT_ID: {
                 split_state = handle_mul_mat(src_ss);
@@ -2734,7 +2744,9 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
             }
         }
 
-        if (tensor->op == GGML_OP_MUL_MAT_ID && meta_expert_bonus(tensor->src[0])) {
+        if (tensor->op == GGML_OP_MOE_EXPERT_BANKS) {
+            ggml_moe_expert_banks_set_bonus_range(t_ij, (int32_t) j, (int32_t) n_simple_bufs);
+        } else if (tensor->op == GGML_OP_MUL_MAT_ID && meta_expert_bonus(tensor->src[0])) {
             ggml_mul_mat_id_set_strided_expert_range(t_ij, (int32_t) j, (int32_t) tensor->src[0]->ne[2], (int32_t) n_simple_bufs);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID && split_dim == GGML_BACKEND_SPLIT_AXIS_LOCAL &&
                 !(tensor->flags & GGML_TENSOR_FLAG_META)) {

@@ -86,6 +86,7 @@ void ggml_compute_forward_norm_clip(const struct ggml_compute_params * params, s
 void ggml_compute_forward_attn_res_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_short_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_loop_control(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_expert_banks(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_leaky_relu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tri(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fill(const struct ggml_compute_params * params, struct ggml_tensor * dst);

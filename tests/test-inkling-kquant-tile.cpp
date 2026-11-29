@@ -740,6 +740,349 @@ static bool run_rot_fused(ggml_backend_t cuda, ggml_backend_t cpu, int n_threads
 }
 #endif
 
+static ggml_tensor * build_legacy_two_bank_graph(
+        ggml_context * ctx, ggml_cgraph * gf,
+        ggml_tensor * gu_base, ggml_tensor * gu_bonus,
+        ggml_tensor * dn_base, ggml_tensor * dn_bonus,
+        ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * wts,
+        int32_t rank, float beta, float lb) {
+    const int64_t n_embd = cur->ne[0];
+    const int64_t n_tok  = cur->ne[2];
+    const int64_t n_used = ids->ne[0];
+    auto build_one = [&](ggml_tensor * gu, ggml_tensor * dn, bool bonus) {
+        const int64_t n_ff = gu->ne[1] / 2;
+        ggml_tensor * pair = ggml_mul_mat_id(ctx, gu, cur, ids);
+        ggml_tensor * g    = ggml_view_3d(ctx, pair, n_ff, n_used, n_tok, pair->nb[1], pair->nb[2], 0);
+        ggml_tensor * u    = ggml_view_3d(ctx, pair, n_ff, n_used, n_tok, pair->nb[1], pair->nb[2], n_ff*sizeof(float));
+        ggml_tensor * glu  = ggml_situ_split(ctx, g, u, beta, lb);
+        ggml_tensor * d    = ggml_mul_mat_id(ctx, dn, glu, ids);
+        if (bonus) {
+            ggml_mul_mat_id_set_strided_expert_range(pair, rank, ROT_TOTAL, ROT_CARDS);
+            ggml_mul_mat_id_set_strided_expert_range(d,    rank, ROT_TOTAL, ROT_CARDS);
+        } else {
+            ggml_mul_mat_id_set_expert_range(pair, 0, ROT_TOTAL);
+            ggml_mul_mat_id_set_expert_range(d,    0, ROT_TOTAL);
+        }
+        ggml_tensor * wm = ggml_mul(ctx, d, wts);
+        ggml_build_forward_expand(gf, wm);
+        ggml_tensor * sum = nullptr;
+        for (int64_t s = 0; s < n_used; ++s) {
+            ggml_tensor * v = ggml_view_2d(ctx, wm, n_embd, n_tok, wm->nb[2], s*wm->nb[1]);
+            ggml_build_forward_expand(gf, v);
+            sum = s == 0 ? v : ggml_add(ctx, sum, v);
+            if (s > 0) {
+                ggml_build_forward_expand(gf, sum);
+            }
+        }
+        return sum;
+    };
+    ggml_tensor * b0  = build_one(gu_base,  dn_base,  false);
+    ggml_tensor * b1  = build_one(gu_bonus, dn_bonus, true);
+    ggml_tensor * out = ggml_add(ctx, b0, b1);
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+    return out;
+}
+
+static bool run_rot_expert_banks(ggml_backend_t cuda, ggml_backend_t cpu, int n_threads, int iters, const char * only) {
+    constexpr int64_t n_embd = 4608, n_ff_b = 512, n_ff_n = 256, n_used = 8, n_bon = ROT_TOTAL / ROT_CARDS;
+    constexpr float   beta = 4.0f, lb = 25.0f;
+
+    ggml_init_params wparams = { 16*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * wctx_g = ggml_init(wparams);
+    ggml_context * wctx_c = ggml_init(wparams);
+    ggml_tensor * gub_g = ggml_new_tensor_3d(wctx_g, GGML_TYPE_Q3_K, n_embd, 2*n_ff_b, ROT_TOTAL);
+    ggml_tensor * gun_g = ggml_new_tensor_3d(wctx_g, GGML_TYPE_Q3_K, n_embd, 2*n_ff_n, n_bon);
+    ggml_tensor * d4b_g = ggml_new_tensor_3d(wctx_g, GGML_TYPE_Q4_K, n_ff_b, n_embd, ROT_TOTAL);
+    ggml_tensor * d4n_g = ggml_new_tensor_3d(wctx_g, GGML_TYPE_Q4_K, n_ff_n, n_embd, n_bon);
+    ggml_tensor * d5b_g = ggml_new_tensor_3d(wctx_g, GGML_TYPE_Q5_K, n_ff_b, n_embd, ROT_TOTAL);
+    ggml_tensor * d5n_g = ggml_new_tensor_3d(wctx_g, GGML_TYPE_Q5_K, n_ff_n, n_embd, n_bon);
+
+    ggml_tensor * gub_c = ggml_new_tensor_3d(wctx_c, GGML_TYPE_Q3_K, n_embd, 2*n_ff_b, ROT_TOTAL);
+    ggml_tensor * gun_c = ggml_new_tensor_3d(wctx_c, GGML_TYPE_Q3_K, n_embd, 2*n_ff_n, n_bon);
+    ggml_tensor * d4b_c = ggml_new_tensor_3d(wctx_c, GGML_TYPE_Q4_K, n_ff_b, n_embd, ROT_TOTAL);
+    ggml_tensor * d4n_c = ggml_new_tensor_3d(wctx_c, GGML_TYPE_Q4_K, n_ff_n, n_embd, n_bon);
+    ggml_tensor * d5b_c = ggml_new_tensor_3d(wctx_c, GGML_TYPE_Q5_K, n_ff_b, n_embd, ROT_TOTAL);
+    ggml_tensor * d5n_c = ggml_new_tensor_3d(wctx_c, GGML_TYPE_Q5_K, n_ff_n, n_embd, n_bon);
+
+    ggml_backend_buffer_t wbuf_g = ggml_backend_alloc_ctx_tensors(wctx_g, cuda);
+    ggml_backend_buffer_t wbuf_c = ggml_backend_alloc_ctx_tensors(wctx_c, cpu);
+    if (!wbuf_g || !wbuf_c) {
+        if (wbuf_g) { ggml_backend_buffer_free(wbuf_g); }
+        if (wbuf_c) { ggml_backend_buffer_free(wbuf_c); }
+        ggml_free(wctx_g);
+        ggml_free(wctx_c);
+        printf("rot expert banks: weight alloc failed  FAIL\n");
+        return false;
+    }
+    quantize_weight_pair(gub_g, gub_c, GGML_TYPE_Q3_K, n_embd, 0x31001u, n_threads);
+    quantize_weight_pair(gun_g, gun_c, GGML_TYPE_Q3_K, n_embd, 0x31002u, n_threads);
+    quantize_weight_pair(d4b_g, d4b_c, GGML_TYPE_Q4_K, n_ff_b, 0x31003u, n_threads);
+    quantize_weight_pair(d4n_g, d4n_c, GGML_TYPE_Q4_K, n_ff_n, 0x31004u, n_threads);
+    quantize_weight_pair(d5b_g, d5b_c, GGML_TYPE_Q5_K, n_ff_b, 0x31005u, n_threads);
+    quantize_weight_pair(d5n_g, d5n_c, GGML_TYPE_Q5_K, n_ff_n, 0x31006u, n_threads);
+
+    auto make_routes = [](int mode, int64_t n_tok, int32_t rank, uint32_t seed,
+                          std::vector<int32_t> & ids, std::vector<float> & wts) {
+        ids.resize(n_used * n_tok);
+        wts.resize(n_used * n_tok);
+        uint32_t st = seed | 1u;
+        for (int64_t t = 0; t < n_tok; ++t) {
+            double wsum = 0.0;
+            for (int64_t u = 0; u < n_used; ++u) {
+                noise_from(st);
+                int32_t e = 0;
+                if (mode == 0) {
+                    // Sparse singletons: every entry hits a distinct expert (ncols == 1 everywhere).
+                    e = (int32_t) ((t*n_used + u)*7 + rank) % ROT_TOTAL;
+                } else if (mode == 1) {
+                    // Mixed populated (ncols=5..15) + short (ncols=1..4) groups across base and bonus.
+                    if (u < 3) {
+                        const int32_t hot = (int32_t) (u == 0 ? rank : (u == 1 ? rank + 4*17 : (rank + 1) % ROT_TOTAL));
+                        e = t % 2 == 0 ? hot : (hot + 4*31) % ROT_TOTAL;
+                    } else if (u < 5 && t < 6) {
+                        e = (int32_t) (rank + 4*(u + 3));
+                    } else {
+                        e = (int32_t) ((100 + t*5 + u*47) % ROT_TOTAL);
+                    }
+                    for (int64_t p = 0; p < u; ++p) {
+                        if (ids[t*n_used + p] == e) {
+                            e = (e + 1) % ROT_TOTAL;
+                            p = -1;
+                        }
+                    }
+                } else if (mode == 2) {
+                    // Trap non-owned IDs (-1, >=ROT_TOTAL, and non-congruent IDs in [rank, rank+96)).
+                    if (u == 7 && t % 3 == 0) {
+                        e = t % 2 == 0 ? -1 : ROT_TOTAL + 5;
+                    } else if (u == 0) {
+                        e = rank + ROT_CARDS * (int32_t) (t % n_bon);
+                    } else {
+                        e = rank + 1 + (int32_t) ((t*3 + u) % 80);
+                        if (e % ROT_CARDS == rank) {
+                            e = (e + 1) % ROT_TOTAL;
+                        }
+                    }
+                } else {
+                    // Duplicate expert IDs within the same token (exercises dup fallback).
+                    e = u < 2 ? (rank + 4*(int32_t) (t % 7)) : (int32_t) ((st + u*19) % ROT_TOTAL);
+                }
+                ids[t*n_used + u] = e;
+                const float raw_w = 0.2f + 0.8f * (float) (st % 1000) / 1000.0f;
+                wts[t*n_used + u] = raw_w;
+                wsum += raw_w;
+            }
+            for (int64_t u = 0; u < n_used; ++u) {
+                wts[t*n_used + u] = (float) (wts[t*n_used + u] / wsum * 8.0);
+            }
+        }
+    };
+
+    struct bank_test {
+        bool        q5;
+        int64_t     n_tok;
+        int32_t     rank;
+        int         mode;
+        bool        check_cpu;
+        const char * label;
+    };
+    const bank_test tests[] = {
+        { false,  1, 0, 0, true,  "banks q4_K n=1   singleton r0" },
+        { false, 23, 1, 0, true,  "banks q4_K n=23  singleton r1" },
+        { false, 23, 2, 1, true,  "banks q4_K n=23  mixed     r2" },
+        { false, 23, 3, 2, true,  "banks q4_K n=23  trap      r3" },
+        { false, 23, 0, 3, true,  "banks q4_K n=23  dup-ids   r0" },
+        { true,  23, 1, 1, true,  "banks q5_K n=23  mixed     r1" },
+        { false, 46, 2, 1, false, "banks q4_K n=46  mixed     r2" },
+        { true,  46, 3, 1, false, "banks q5_K n=46  mixed     r3" },
+        { false, 92, 0, 1, true,  "banks q4_K n=92  mixed     r0" },
+        { true,  92, 1, 1, false, "banks q5_K n=92  mixed     r1" },
+    };
+
+    bool all_ok = true;
+    uint32_t seed = 0x5eedb001u;
+    for (const auto & tc : tests) {
+        seed += 97u;
+        if (only != nullptr && strstr(tc.label, only) == nullptr && strstr("banks", only) == nullptr) {
+            continue;
+        }
+        ggml_tensor * dnb_g = tc.q5 ? d5b_g : d4b_g;
+        ggml_tensor * dnn_g = tc.q5 ? d5n_g : d4n_g;
+        ggml_tensor * dnb_c = tc.q5 ? d5b_c : d4b_c;
+        ggml_tensor * dnn_c = tc.q5 ? d5n_c : d4n_c;
+
+        ggml_context * ctx_u = ggml_init({ 32*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true });
+        ggml_tensor * cur_u  = ggml_new_tensor_3d(ctx_u, GGML_TYPE_F32, n_embd, 1, tc.n_tok);
+        ggml_tensor * ids_u  = ggml_new_tensor_2d(ctx_u, GGML_TYPE_I32, n_used, tc.n_tok);
+        ggml_tensor * wts_u  = ggml_new_tensor_3d(ctx_u, GGML_TYPE_F32, 1, n_used, tc.n_tok);
+        ggml_set_input(cur_u); ggml_set_input(ids_u); ggml_set_input(wts_u);
+        ggml_tensor * out_u  = ggml_moe_expert_banks(ctx_u, gub_g, gun_g, dnb_g, dnn_g, cur_u, ids_u, wts_u, beta, lb);
+        ggml_moe_expert_banks_set_bonus_range(out_u, tc.rank, ROT_CARDS);
+        ggml_set_output(out_u);
+        ggml_cgraph * gf_u = ggml_new_graph(ctx_u);
+        ggml_build_forward_expand(gf_u, out_u);
+        ggml_gallocr_t ga_u = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
+        bool ok = ggml_gallocr_alloc_graph(ga_u, gf_u);
+
+        ggml_context * ctx_l = ggml_init({ 128*ggml_tensor_overhead() + 4*ggml_graph_overhead(), nullptr, true });
+        ggml_tensor * cur_l  = ggml_new_tensor_3d(ctx_l, GGML_TYPE_F32, n_embd, 1, tc.n_tok);
+        ggml_tensor * ids_l  = ggml_new_tensor_2d(ctx_l, GGML_TYPE_I32, n_used, tc.n_tok);
+        ggml_tensor * wts_l  = ggml_new_tensor_3d(ctx_l, GGML_TYPE_F32, 1, n_used, tc.n_tok);
+        ggml_set_input(cur_l); ggml_set_input(ids_l); ggml_set_input(wts_l);
+        ggml_cgraph * gf_l = ggml_new_graph_custom(ctx_l, 256, false);
+        ggml_tensor * out_l = build_legacy_two_bank_graph(ctx_l, gf_l, gub_g, gun_g, dnb_g, dnn_g,
+            cur_l, ids_l, wts_l, tc.rank, beta, lb);
+        ggml_gallocr_t ga_l = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
+        ok = ok && ggml_gallocr_alloc_graph(ga_l, gf_l);
+
+        std::vector<float> h_cur(n_embd * tc.n_tok), h_wts;
+        std::vector<int32_t> h_ids;
+        uint32_t st_c = seed ^ 0x1234567u;
+        for (float & v : h_cur) { v = noise_from(st_c); }
+        make_routes(tc.mode, tc.n_tok, tc.rank, seed, h_ids, h_wts);
+
+        std::vector<float> got_u(n_embd * tc.n_tok), got_nw(n_embd * tc.n_tok), got_l(n_embd * tc.n_tok);
+        double nmse_leg = 1.0, nmse_cpu = 0.0, max_nw_diff = 1.0;
+        if (ok) {
+            ggml_backend_tensor_set(cur_u, h_cur.data(), 0, h_cur.size()*sizeof(float));
+            ggml_backend_tensor_set(ids_u, h_ids.data(), 0, h_ids.size()*sizeof(int32_t));
+            ggml_backend_tensor_set(wts_u, h_wts.data(), 0, h_wts.size()*sizeof(float));
+            ok = ggml_backend_graph_compute(cuda, gf_u) == GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(out_u, got_u.data(), 0, got_u.size()*sizeof(float));
+
+            setenv("GGML_CUDA_MMQ_TMA_NARROW_LEGACY", "1", 1);
+            // Force eager compute by running a fresh graph context so narrow_legacy is read at launch.
+            ggml_context * ctx_nw = ggml_init({ 32*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true });
+            ggml_tensor * cur_nw  = ggml_new_tensor_3d(ctx_nw, GGML_TYPE_F32, n_embd, 1, tc.n_tok);
+            ggml_tensor * ids_nw  = ggml_new_tensor_2d(ctx_nw, GGML_TYPE_I32, n_used, tc.n_tok);
+            ggml_tensor * wts_nw  = ggml_new_tensor_3d(ctx_nw, GGML_TYPE_F32, 1, n_used, tc.n_tok);
+            ggml_set_input(cur_nw); ggml_set_input(ids_nw); ggml_set_input(wts_nw);
+            ggml_tensor * out_nw  = ggml_moe_expert_banks(ctx_nw, gub_g, gun_g, dnb_g, dnn_g, cur_nw, ids_nw, wts_nw, beta, lb);
+            ggml_moe_expert_banks_set_bonus_range(out_nw, tc.rank, ROT_CARDS);
+            ggml_set_output(out_nw);
+            ggml_cgraph * gf_nw = ggml_new_graph(ctx_nw);
+            ggml_build_forward_expand(gf_nw, out_nw);
+            ggml_gallocr_t ga_nw = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
+            ok = ok && ggml_gallocr_alloc_graph(ga_nw, gf_nw);
+            ggml_backend_tensor_set(cur_nw, h_cur.data(), 0, h_cur.size()*sizeof(float));
+            ggml_backend_tensor_set(ids_nw, h_ids.data(), 0, h_ids.size()*sizeof(int32_t));
+            ggml_backend_tensor_set(wts_nw, h_wts.data(), 0, h_wts.size()*sizeof(float));
+            ok = ok && ggml_backend_graph_compute(cuda, gf_nw) == GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(out_nw, got_nw.data(), 0, got_nw.size()*sizeof(float));
+            unsetenv("GGML_CUDA_MMQ_TMA_NARROW_LEGACY");
+            ggml_gallocr_free(ga_nw);
+            ggml_free(ctx_nw);
+
+            max_nw_diff = 0.0;
+            for (size_t i = 0; i < got_u.size(); ++i) {
+                max_nw_diff = std::max(max_nw_diff, (double) std::fabs(got_u[i] - got_nw[i]));
+            }
+
+            ggml_backend_tensor_set(cur_l, h_cur.data(), 0, h_cur.size()*sizeof(float));
+            ggml_backend_tensor_set(ids_l, h_ids.data(), 0, h_ids.size()*sizeof(int32_t));
+            ggml_backend_tensor_set(wts_l, h_wts.data(), 0, h_wts.size()*sizeof(float));
+            ok = ok && ggml_backend_graph_compute(cuda, gf_l) == GGML_STATUS_SUCCESS;
+            ggml_backend_tensor_get(out_l, got_l.data(), 0, got_l.size()*sizeof(float));
+            nmse_leg = compute_nmse(got_l, got_u);
+
+            if (tc.check_cpu) {
+                ggml_context * ctx_c = ggml_init({ 32*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true });
+                ggml_tensor * cur_c  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, n_embd, 1, tc.n_tok);
+                ggml_tensor * ids_c  = ggml_new_tensor_2d(ctx_c, GGML_TYPE_I32, n_used, tc.n_tok);
+                ggml_tensor * wts_c  = ggml_new_tensor_3d(ctx_c, GGML_TYPE_F32, 1, n_used, tc.n_tok);
+                ggml_tensor * out_c  = ggml_moe_expert_banks(ctx_c, gub_c, gun_c, dnb_c, dnn_c, cur_c, ids_c, wts_c, beta, lb);
+                ggml_moe_expert_banks_set_bonus_range(out_c, tc.rank, ROT_CARDS);
+                ggml_cgraph * gf_c   = ggml_new_graph(ctx_c);
+                ggml_build_forward_expand(gf_c, out_c);
+                ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(ctx_c, cpu);
+                ok = ok && buf_c != nullptr;
+                if (buf_c) {
+                    ggml_backend_tensor_set(cur_c, h_cur.data(), 0, h_cur.size()*sizeof(float));
+                    ggml_backend_tensor_set(ids_c, h_ids.data(), 0, h_ids.size()*sizeof(int32_t));
+                    ggml_backend_tensor_set(wts_c, h_wts.data(), 0, h_wts.size()*sizeof(float));
+                    ok = ok && ggml_backend_graph_compute(cpu, gf_c) == GGML_STATUS_SUCCESS;
+                    std::vector<float> got_c(n_embd * tc.n_tok);
+                    ggml_backend_tensor_get(out_c, got_c.data(), 0, got_c.size()*sizeof(float));
+                    nmse_cpu = compute_nmse(got_c, got_u);
+                    ggml_backend_buffer_free(buf_c);
+                }
+                ggml_free(ctx_c);
+            }
+
+            // Multi-step CUDA graph replay check on the same allocated graph with mutating inputs/routes.
+            if (tc.n_tok == 23 && tc.mode == 1) {
+                for (int step = 0; step < 3 && ok; ++step) {
+                    std::vector<float> step_cur(n_embd * tc.n_tok), step_wts;
+                    std::vector<int32_t> step_ids;
+                    uint32_t st_s = (seed + 1009u*(step + 1)) | 1u;
+                    for (float & v : step_cur) { v = noise_from(st_s); }
+                    make_routes(step % 3, tc.n_tok, tc.rank, seed + 503u*(step + 1), step_ids, step_wts);
+
+                    ggml_backend_tensor_set(cur_u, step_cur.data(), 0, step_cur.size()*sizeof(float));
+                    ggml_backend_tensor_set(ids_u, step_ids.data(), 0, step_ids.size()*sizeof(int32_t));
+                    ggml_backend_tensor_set(wts_u, step_wts.data(), 0, step_wts.size()*sizeof(float));
+                    ggml_backend_tensor_set(cur_l, step_cur.data(), 0, step_cur.size()*sizeof(float));
+                    ggml_backend_tensor_set(ids_l, step_ids.data(), 0, step_ids.size()*sizeof(int32_t));
+                    ggml_backend_tensor_set(wts_l, step_wts.data(), 0, step_wts.size()*sizeof(float));
+
+                    ok = ok && ggml_backend_graph_compute(cuda, gf_u) == GGML_STATUS_SUCCESS &&
+                               ggml_backend_graph_compute(cuda, gf_l) == GGML_STATUS_SUCCESS;
+                    ggml_backend_tensor_get(out_u, got_u.data(), 0, got_u.size()*sizeof(float));
+                    ggml_backend_tensor_get(out_l, got_l.data(), 0, got_l.size()*sizeof(float));
+                    if (compute_nmse(got_l, got_u) > 5e-5) {
+                        ok = false;
+                    }
+                }
+            }
+        }
+
+        const double leg_tol = (ggml_env_switch("GGML_CUDA_MMQ_TMA") && tc.n_tok >= 2 && tc.mode != 2) ? 1e-12 : 5e-5;
+        ok = ok && max_nw_diff == 0.0 && nmse_leg <= leg_tol && (!tc.check_cpu || nmse_cpu < 5e-4);
+
+        double us_u = 0.0, us_l = 0.0;
+        if (ok && iters > 0 && (tc.n_tok == 23 || tc.n_tok == 46 || tc.n_tok == 92) && tc.mode == 1) {
+            for (int w = 0; w < 5; ++w) {
+                ggml_backend_graph_compute(cuda, gf_u);
+                ggml_backend_graph_compute(cuda, gf_l);
+            }
+            ggml_backend_synchronize(cuda);
+            const int64_t t0 = ggml_time_us();
+            for (int i = 0; i < iters; ++i) {
+                ggml_backend_graph_compute(cuda, gf_u);
+            }
+            ggml_backend_synchronize(cuda);
+            us_u = (double) (ggml_time_us() - t0) / iters;
+
+            const int64_t t1 = ggml_time_us();
+            for (int i = 0; i < iters; ++i) {
+                ggml_backend_graph_compute(cuda, gf_l);
+            }
+            ggml_backend_synchronize(cuda);
+            us_l = (double) (ggml_time_us() - t1) / iters;
+        }
+
+        if (us_u > 0.0) {
+            printf("%-32s nw_diff %.1e  leg_nmse %.2e  cpu_nmse %.2e  legacy %7.1f us -> unified %7.1f us (%.2fx)  %s\n",
+                tc.label, max_nw_diff, nmse_leg, nmse_cpu, us_l, us_u, us_l / us_u, ok ? "ok" : "FAIL");
+        } else {
+            printf("%-32s nw_diff %.1e  leg_nmse %.2e  cpu_nmse %.2e  %s\n",
+                tc.label, max_nw_diff, nmse_leg, nmse_cpu, ok ? "ok" : "FAIL");
+        }
+        all_ok = all_ok && ok;
+
+        ggml_gallocr_free(ga_u);
+        ggml_gallocr_free(ga_l);
+        ggml_free(ctx_u);
+        ggml_free(ctx_l);
+    }
+
+    ggml_backend_buffer_free(wbuf_g);
+    ggml_backend_buffer_free(wbuf_c);
+    ggml_free(wctx_g);
+    ggml_free(wctx_c);
+    return all_ok;
+}
+
 static int run_rotated_suite(ggml_backend_t cuda, ggml_backend_t cpu, int n_threads, int iters, const char * only) {
     const rot_case cases[] = {
         { GGML_TYPE_Q3_K, 4608, 1024, false, true,  "rot gate_up base q3_K N=1024"  },
@@ -767,6 +1110,9 @@ static int run_rotated_suite(ggml_backend_t cuda, ggml_backend_t cpu, int n_thre
         failures += !run_rot_fused(cuda, cpu, n_threads);
     }
 #endif
+    if (only == nullptr || strstr("banks", only) != nullptr) {
+        failures += !run_rot_expert_banks(cuda, cpu, n_threads, iters, only);
+    }
     return failures;
 }
 

@@ -40,3 +40,6 @@ bool ggml_cuda_mmq_tma_down_weighted_sum(ggml_backend_cuda_context & ctx, const 
                                          const ggml_tensor * ids, const ggml_tensor * weights, ggml_tensor * dst,
                                          int32_t first, int32_t count,
                                          const int32_t * precomputed_local_ids = nullptr, int32_t expert_stride = 1);
+
+// Unified rank-local grouped expert execution over rotated base + strided bonus banks (Blackwell sm_120).
+bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

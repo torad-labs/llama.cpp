@@ -445,6 +445,7 @@ extern "C" {
         GGML_OP_ATTN_RES_MIX,
         GGML_OP_SHORT_CONV,
         GGML_OP_LOOP_CONTROL,
+        GGML_OP_MOE_EXPERT_BANKS,
 
         GGML_OP_SLEEP,
 
@@ -2342,6 +2343,28 @@ extern "C" {
             struct ggml_tensor  * gain,
             struct ggml_tensor  * forget,
             float                 eps);
+
+    // Rotated expert banks (base + optional strided bonus) with SITU activation and slot-order top-k weighted sum:
+    //   gu_base:  [n_embd, 2*n_ff_base, n_expert], gu_bonus: [n_embd, 2*n_ff_bonus, n_bonus]
+    //   dn_base:  [n_ff_base, n_embd, n_expert],   dn_bonus: [n_ff_bonus, n_embd, n_bonus]
+    //   cur:      [n_embd, 1, n_tokens] f32, ids: [n_used, n_tokens] i32, weights: [1, n_used, n_tokens] f32
+    //   result:   [n_embd, n_tokens] f32
+    GGML_API struct ggml_tensor * ggml_moe_expert_banks(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gu_base,
+            struct ggml_tensor  * gu_bonus,
+            struct ggml_tensor  * dn_base,
+            struct ggml_tensor  * dn_bonus,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * ids,
+            struct ggml_tensor  * weights,
+            float                 situ_beta,
+            float                 situ_lb);
+
+    GGML_API void ggml_moe_expert_banks_set_bonus_range(
+            struct ggml_tensor * tensor,
+            int32_t              bonus_first,
+            int32_t              bonus_stride);
 
     // a depthwise short convolution with its residual, over the window of its state and the current rows: for channel c,
     // token t and sequence s, with k taps,
