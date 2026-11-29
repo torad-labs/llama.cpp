@@ -334,8 +334,8 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
     build_logits(cur);
 
-    // bias the draft logits with the Markov head
-    build_dspark_markov_head(*this, model, inp_tokens);
+    // bias the draft logits with the Markov head (pass hidden state for optional RNN head)
+    build_dspark_markov_head(*this, model, inp_tokens, cur);
 }
 
 // DSV4 DSpark decoder, dual-mode by batch type (see graph_base):
@@ -474,6 +474,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
+    ggml_tensor * hidden = cur;
 
     const auto [output, output_s] = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur, output_s);
@@ -481,7 +482,7 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
     res->t_logits = cur;
 
     if (model.dspark_markov_w1) {
-        build_dspark_markov_head(*this, model, inp_tokens);
+        build_dspark_markov_head(*this, model, inp_tokens, hidden);
     }
 }
 
@@ -679,6 +680,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
+    ggml_tensor * hidden = cur;
 
     const auto [output, output_s] = get_lm_head(*this, model);
     cur = build_lora_mm(output, cur, output_s);
@@ -686,7 +688,7 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
     res->t_logits = cur;
 
     if (model.dspark_markov_w1) {
-        build_dspark_markov_head(*this, model, inp_tokens);
+        build_dspark_markov_head(*this, model, inp_tokens, hidden);
     }
 }
 

@@ -867,22 +867,31 @@ int test_inkling_loop(size_t seed, ggml_backend_dev_t dev) {
     // a saved state carries cells laid out for the count it ran under: saving and restoring refuse another count in
     // every surface that moves them, and hold at the model's own (a refusal answers 0, as errors do)
     {
+        set_env("LLAMA_RS_STAGE_ROWS", "1");
         auto ctx = make_context(vary_max.get(), shape);
+        set_env("LLAMA_RS_STAGE_ROWS", nullptr);
         record discarded;
         run(ctx.get(), discarded);   // the model's own count: there are cells to save
         const size_t whole = llama_state_get_size(ctx.get()), seq0 = llama_state_seq_get_size(ctx.get(), 0);
+        const size_t partial = llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         llama_set_loop_passes(ctx.get(), 1);
+        std::vector<uint8_t> staged_buf(std::max<size_t>(partial, 65536), 0);
+        int32_t staged_row = 77;
+        const size_t staged_written = llama_state_seq_get_data_staged(
+                ctx.get(), staged_buf.data(), staged_buf.size(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, &staged_row);
         const bool refused = llama_state_get_size(ctx.get()) == 0 && llama_state_seq_get_size(ctx.get(), 0) == 0 &&
-                llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0;
+                llama_state_seq_get_size_ext(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 &&
+                staged_written == 0 && staged_row == -1;
         llama_set_loop_passes(ctx.get(), 0);
         const size_t back = llama_state_get_size(ctx.get());
         fprintf(stderr, "inkling2 loop state sizes: whole %zu, sequence %zu; recounted save refused: %s; reset own: %zu\n",
                 whole, seq0, refused ? "yes" : "no", back);
         check(whole > 0 && seq0 > 0 && refused && back == whole,
-                "state save/load refuses a recount and holds at the model's own");
+                "state save/load (including staged partial) refuses a recount and holds at the model's own");
     }
 
-    // the draft's layer taps read fixed cache slots: they refuse a count that is not the model's own, and run at it
+    // the draft's layer taps read fixed cache slots: they refuse a count that is not the model's own, and run at it.
+    // Host-only taps on a skipped repeated-layer slot must also throw instead of aborting.
     {
         auto ctx = make_context(vary_max.get(), shape);
         llama_set_embeddings_layer_inp(ctx.get(), 0, true);
@@ -903,12 +912,80 @@ int test_inkling_loop(size_t seed, ggml_backend_dev_t dev) {
         }
         check(ran, "taps run at the model's own count");
     }
+    {
+        auto ctx = make_context(vary_max.get(), shape);
+        const int skipped_slot = llama_model_n_layer(vary_max.get()) - 1; // pass-3 slot when running 1 pass
+        llama_set_embeddings_layer_inp(ctx.get(), skipped_slot, true);
+        llama_set_embeddings_layer_inp_dev(ctx.get(), false);
+        check(refuses([&] {
+            llama_set_loop_passes(ctx.get(), 1);
+            record discarded;
+            run(ctx.get(), discarded);
+        }), "host-only tap on a skipped loop pass refuses cleanly");
+    }
 
     // a model without the loop refuses the setter at any count but the reset
     {
         auto ctx = make_context(plain.get(), shape);
         check(refuses([&] { llama_set_loop_passes(ctx.get(), 1); }) && !refuses([&] { llama_set_loop_passes(ctx.get(), 0); }),
                 "a plain inkling2 refuses the setter");
+    }
+
+    // Failed decode cleanup must not leave an unprocessed token live when recurrent rollback depth is 0.
+    // Abort callbacks are honored by the CPU backend; run this check on CPU.
+    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        auto ctx = make_context(plain.get(), {64, 1, 0});
+        record pre;
+        decode_span(ctx.get(), tokens(4, 31), 0, 0, pre);
+        bool abort_now = true;
+        llama_set_abort_callback(ctx.get(), [](void * data) { return *static_cast<bool *>(data); }, &abort_now);
+        llama_batch batch = llama_batch_init(1, 0, 1);
+        batch_add(batch, tokens(1, 32)[0], 4, {0}, true);
+        const int32_t ret = llama_decode(ctx.get(), batch);
+        llama_batch_free(batch);
+        llama_set_abort_callback(ctx.get(), nullptr, nullptr);
+        const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0);
+        check(ret == 2 && pmax < 4, "failed decode with rollback depth 0 does not leave pos 4 live");
+    }
+
+    // Non-unified KV seq_cp followed immediately by state save must flush the queued copy first.
+    {
+        llama_model_ptr llama_m = get_model(get_gguf_ctx(LLM_ARCH_LLAMA, true).get(), nullptr, seed, 0.0f, {dev});
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = 128;
+        cp.n_batch = 64;
+        cp.n_ubatch = 64;
+        cp.n_seq_max = 2;
+        cp.kv_unified = false;
+        cp.type_k = cp.type_v = GGML_TYPE_F32;
+        cp.n_threads = cp.n_threads_batch = 4;
+        llama_context_ptr c1(llama_init_from_model(llama_m.get(), cp));
+        llama_context_ptr c2(llama_init_from_model(llama_m.get(), cp));
+        record pre, ref, restored;
+        decode_span(c1.get(), tokens(4, 41), 0, 0, pre);
+        llama_memory_seq_cp(llama_get_memory(c1.get()), 0, 1, -1, -1);
+        const size_t sz = llama_state_seq_get_size(c1.get(), 1);
+        std::vector<uint8_t> buf(sz);
+        const size_t written = llama_state_seq_get_data(c1.get(), buf.data(), buf.size(), 1);
+        const size_t read = llama_state_seq_set_data(c2.get(), buf.data(), written, 0);
+        const auto next = tokens(1, 42);
+        decode_steps(c1.get(), next, 4, 0, ref);
+        decode_steps(c2.get(), next, 4, 0, restored);
+        check(written > 0 && read == written && nmse(ref.logits, restored.logits) <= tolerance,
+                "queued non-unified KV seq_cp flushes before immediate state save");
+    }
+
+    // One-tap Qwen4Exp PLE (ple_conv_kernel == 1) allocates no PLE conv history and must not dereference null p_l.
+    {
+        auto gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+        gguf_set_val_u32(gguf.get(), llama_arch_kv_name(LLM_ARCH_QWEN4EXP, LLM_KV_PLE_CONV_KERNEL).c_str(), 1);
+        llama_model_ptr q4 = get_model(gguf.get(), nullptr, seed, 0.0f, {dev});
+        auto ctx = make_context(q4.get(), {64, 1, 0});
+        record out;
+        decode_span(ctx.get(), tokens(4, 51), 0, 0, out);
+        bool finite = !out.logits.empty();
+        for (float v : out.logits) { finite = finite && std::isfinite(v); }
+        check(finite, "qwen4exp one-tap PLE decodes without null conv state");
     }
 
     fprintf(stderr, "%s inkling2 loop\n", ok ? "OK" : "FAIL");

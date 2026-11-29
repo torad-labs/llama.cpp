@@ -101,6 +101,14 @@ uint32_t llama_model_inkling2_loop::passes_for(const llm_graph_params & params) 
                     passes, n_passes));
         }
     }
+    const int first_skipped = n_phys + (int) (passes - 1) * (core_end - core_start);
+    const auto & taps = params.cparams.embeddings_layer_inp;
+    for (int il = first_skipped; il < (int) hparams.n_layer() && il < (int) taps.size(); ++il) {
+        if (taps[il]) {
+            throw std::runtime_error(format("inkling2_loop: layer tap %d belongs to a skipped loop pass (running %u of %u allocated passes)",
+                    il, passes, n_passes_max));
+        }
+    }
     return passes;
 }
 

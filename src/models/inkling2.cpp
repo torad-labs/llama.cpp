@@ -1136,7 +1136,11 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     // rows, so each device keeps the logits of its share and the host reads every share where it lies (logits_gather).
     // LLAMA_INKLING2_LOGITS_GATHER_LEGACY=1: the padded logits gathered whole to every device, then sliced
     static const bool logits_gather_legacy = ggml_env_switch("LLAMA_INKLING2_LOGITS_GATHER_LEGACY");
-    const bool split_vocab = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !logits_gather_legacy;
+    // Avoid slicing model.output into a view when a LoRA targets output.weight so its delta is applied.
+    const bool has_output_lora = std::any_of(loras->begin(), loras->end(), [&](const auto & lora) {
+        return lora.first->get_weight(model.output) != nullptr;
+    });
+    const bool split_vocab = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !logits_gather_legacy && !has_output_lora;
     cur = split_vocab ?
         build_lora_mm(ggml_view_2d(ctx0, model.output, n_embd, hparams.n_vocab_unpadded, model.output->nb[1], 0), cur) :
         build_lora_mm(model.output, cur);

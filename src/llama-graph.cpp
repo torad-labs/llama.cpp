@@ -3361,7 +3361,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // cached is true on the no-cache route since the moe-cache move (951d465f5) made every caller pass it:
         // what keeps this path off the cache is that the ids are the router's own (mm_ids null), so run on it.
         static const bool merged_legacy = ggml_env_switch("LLAMA_INKLING2_MOE_MERGED_LEGACY");
-        const bool split_gate_up = gate_up_exps && type_op == LLM_FFN_SITU && cparams.fused_inkling2 && !merged_legacy &&
+        // Fall back to the merged projection when a LoRA targets gate_up_exps, since view names drop the adapter.
+        const bool has_gate_up_lora = gate_up_exps && std::any_of(loras->begin(), loras->end(), [&](const auto & lora) {
+            return lora.first->get_weight(gate_up_exps) != nullptr;
+        });
+        const bool split_gate_up = gate_up_exps && !has_gate_up_lora && type_op == LLM_FFN_SITU && cparams.fused_inkling2 && !merged_legacy &&
             mm_ids == nullptr && !up_exps_s && !gate_up_exps_b && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
             cur->ne[2] <= llama_inkling2_situ_max_rows;
         if (split_gate_up) {
