@@ -10,6 +10,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-cuda.h"
+#include "../ggml/src/ggml-attn-mask.h"
 
 #ifdef GGML_USE_CUDA
 #include "../ggml/src/ggml-backend-impl.h"
@@ -1036,7 +1037,9 @@ static bool run_rot_expert_banks(ggml_backend_t cuda, ggml_backend_t cpu, int n_
             }
         }
 
-        const double leg_tol = (ggml_env_switch("GGML_CUDA_MMQ_TMA") && tc.n_tok >= 2 && tc.mode != 2) ? 1e-12 : 5e-5;
+        const int gu_warps = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_GU_WARPS");
+        const bool exact_gu = gu_warps == 0 || gu_warps == 9;
+        const double leg_tol = (ggml_env_switch("GGML_CUDA_MMQ_TMA") && tc.n_tok >= 2 && tc.mode != 2 && exact_gu) ? 1e-12 : 5e-5;
         ok = ok && max_nw_diff == 0.0 && nmse_leg <= leg_tol && (!tc.check_cpu || nmse_cpu < 5e-4);
 
         double us_u = 0.0, us_l = 0.0;
@@ -1116,10 +1119,328 @@ static int run_rotated_suite(ggml_backend_t cuda, ggml_backend_t cpu, int n_thre
     return failures;
 }
 
+// Microbenchmark + CPU parity for Inkling 2 Small dense K-quant projections (MMQ + Stream-K + fixup).
+static int run_bench_dense(ggml_backend_t cuda, ggml_backend_t cpu, int n_threads, int iters) {
+    struct dense_shape {
+        ggml_type type;
+        int64_t   k;
+        int64_t   m;
+        const char * label;
+    };
+    const dense_shape shapes[] = {
+        { GGML_TYPE_Q3_K, 4608, 6144, "q3_K_4608x6144" },
+        { GGML_TYPE_Q4_K, 4608, 1536, "q4_K_4608x1536" },
+        { GGML_TYPE_Q5_K, 4608, 4608, "q5_K_4608x4608" },
+        { GGML_TYPE_Q6_K, 4608, 1536, "q6_K_4608x1536" },
+    };
+    const int64_t batches[] = { 23, 46, 92, 256 };
+    const int n_iters = std::max(1, iters);
+    int failures = 0;
+    uint32_t seed = 0xde15e001u;
+
+    for (const dense_shape & sh : shapes) {
+        const size_t wmem = ggml_tensor_overhead() * 4;
+        ggml_context * wctx_g = ggml_init({ wmem, nullptr, true });
+        ggml_context * wctx_c = ggml_init({ wmem, nullptr, true });
+        ggml_tensor * wg = ggml_new_tensor_2d(wctx_g, sh.type, sh.k, sh.m);
+        ggml_tensor * wc = ggml_new_tensor_2d(wctx_c, sh.type, sh.k, sh.m);
+        ggml_backend_buffer_t wbuf_g = ggml_backend_alloc_ctx_tensors(wctx_g, cuda);
+        ggml_backend_buffer_t wbuf_c = ggml_backend_alloc_ctx_tensors(wctx_c, cpu);
+        GGML_ASSERT(wbuf_g && wbuf_c);
+        ggml_backend_buffer_set_usage(wbuf_g, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        quantize_weight_pair(wg, wc, sh.type, sh.k, seed, n_threads);
+        seed += 97u;
+
+        for (const int64_t n : batches) {
+            const size_t cmem = ggml_tensor_overhead() * 8 + ggml_graph_overhead();
+            ggml_context * cg = ggml_init({ cmem, nullptr, true });
+            ggml_context * cc = ggml_init({ cmem, nullptr, true });
+            ggml_tensor * xg = ggml_new_tensor_2d(cg, GGML_TYPE_F32, sh.k, n);
+            ggml_tensor * xc = ggml_new_tensor_2d(cc, GGML_TYPE_F32, sh.k, n);
+            ggml_tensor * dg = ggml_mul_mat(cg, wg, xg);
+            ggml_tensor * dc = ggml_mul_mat(cc, wc, xc);
+            ggml_cgraph * gg = ggml_new_graph(cg);
+            ggml_cgraph * gc = ggml_new_graph(cc);
+            ggml_build_forward_expand(gg, dg);
+            ggml_build_forward_expand(gc, dc);
+
+            ggml_gallocr_t ag = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
+            ggml_gallocr_t ac = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cpu));
+            GGML_ASSERT(ggml_gallocr_alloc_graph(ag, gg) && ggml_gallocr_alloc_graph(ac, gc));
+            fill_f32_pair(xg, xc, seed + (uint32_t) n);
+
+            bool ok = ggml_backend_graph_compute(cuda, gg) == GGML_STATUS_SUCCESS &&
+                      ggml_backend_graph_compute(cpu,  gc) == GGML_STATUS_SUCCESS;
+            std::vector<float> got(sh.m * n), ref(sh.m * n);
+            ggml_backend_tensor_get(dg, got.data(), 0, got.size() * sizeof(float));
+            ggml_backend_tensor_get(dc, ref.data(), 0, ref.size() * sizeof(float));
+            const double nmse = compute_nmse(ref, got);
+            ok = ok && std::isfinite(nmse) && nmse < 1e-3;
+
+            double us = 0.0;
+            if (ok) {
+                for (int w = 0; w < 5; ++w) {
+                    GGML_ASSERT(ggml_backend_graph_compute(cuda, gg) == GGML_STATUS_SUCCESS);
+                }
+                ggml_backend_synchronize(cuda);
+                const int64_t t0 = ggml_time_us();
+                for (int it = 0; it < n_iters; ++it) {
+                    GGML_ASSERT(ggml_backend_graph_compute(cuda, gg) == GGML_STATUS_SUCCESS);
+                }
+                ggml_backend_synchronize(cuda);
+                us = (double) (ggml_time_us() - t0) / n_iters;
+            } else {
+                ++failures;
+            }
+            printf("DENSE label=%s_n%lld type=%s K=%lld M=%lld N=%lld nmse=%.3e us=%.2f %s\n",
+                sh.label, (long long) n, ggml_type_name(sh.type),
+                (long long) sh.k, (long long) sh.m, (long long) n, nmse, us, ok ? "ok" : "FAIL");
+
+            ggml_gallocr_free(ag);
+            ggml_gallocr_free(ac);
+            ggml_free(cg);
+            ggml_free(cc);
+        }
+        ggml_backend_buffer_free(wbuf_g);
+        ggml_backend_buffer_free(wbuf_c);
+        ggml_free(wctx_g);
+        ggml_free(wctx_c);
+    }
+    return failures;
+}
+
+// Microbenchmark + CPU parity for Inkling 2 Small relative FlashAttention runs (grouped, private, SWA).
+static int run_bench_fattn_rel(ggml_backend_t cuda, int iters) {
+    struct fa_case {
+        const char * label;
+        ggml_type    kv_type;
+        int          n_seqs;
+        int          q_group;
+        int          n_shared;
+        int          n_priv;
+        bool         is_swa;
+    };
+    const fa_case cases[] = {
+        { "e4m3_grouped_q4_n92",  GGML_TYPE_F8_E4M3, 23, 4, 4096, 512, false },
+        { "e4m3_private_q1_n23",  GGML_TYPE_F8_E4M3, 23, 1, 4096, 512, false },
+        { "e4m3_swa_q4_n92",      GGML_TYPE_F8_E4M3, 23, 4,    0, 512, true  },
+        { "f16_grouped_q4_n92",   GGML_TYPE_F16,     23, 4, 4096, 512, false },
+        { "f16_private_q1_n23",   GGML_TYPE_F16,     23, 1, 4096, 512, false },
+    };
+    constexpr int D = 128;
+    constexpr int n_kv_head = 2;
+    constexpr int gqa = 6;
+    constexpr int n_q_head = n_kv_head * gqa;
+    constexpr int n_kv = 16384;
+    constexpr int n_dist = 1024;
+    constexpr int n_entries = 8;
+    const float scale = 1.0f / std::sqrt((float) D);
+    const int n_iters = std::max(1, iters);
+    int failures = 0;
+    uint32_t seed = 0xfa110001u;
+
+    for (const fa_case & tc : cases) {
+        const int n_rows = tc.n_seqs * tc.q_group;
+        const size_t cmem = ggml_tensor_overhead() * 16 + ggml_graph_overhead();
+        ggml_context * ctx = ggml_init({ cmem, nullptr, true });
+        ggml_tensor * q      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_rows, n_q_head, 1);
+        ggml_tensor * k      = ggml_new_tensor_4d(ctx, tc.kv_type,    D, n_kv,   n_kv_head, 1);
+        ggml_tensor * v      = ggml_new_tensor_4d(ctx, tc.kv_type,    D, n_kv,   n_kv_head, 1);
+        ggml_tensor * mask   = ggml_new_tensor_4d(ctx, GGML_TYPE_I16, n_kv / 16, n_rows, 1, 1);
+        ggml_tensor * table  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_dist, n_q_head, n_rows, 1);
+        ggml_tensor * q_pos  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_rows, 1);
+        ggml_tensor * kv_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+        ggml_tensor * sinks  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_q_head, n_rows, 1, 1);
+        ggml_tensor * runs   = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 4, n_entries, n_rows + 1);
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_add_rel_pos(out, table, q_pos, kv_pos);
+        ggml_flash_attn_ext_add_rel_pos_sinks(out, sinks);
+        ggml_flash_attn_ext_set_low_mean_mask(out, !tc.is_swa);
+        ggml_flash_attn_ext_set_query_group(out, tc.q_group);
+        ggml_flash_attn_ext_set_kv_runs(out, runs);
+        ggml_flash_attn_ext_set_swa_runs(out, tc.is_swa);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(cuda));
+        GGML_ASSERT(ggml_gallocr_alloc_graph(ga, gf));
+
+        // Fill deterministic inputs on host and upload.
+        uint32_t st = seed | 1u;
+        seed += 131u;
+        std::vector<float> h_q((size_t) D * n_rows * n_q_head);
+        for (float & x : h_q) { x = noise_from(st) * 0.5f; }
+        ggml_backend_tensor_set(q, h_q.data(), 0, h_q.size() * sizeof(float));
+
+        const auto * traits = ggml_get_type_traits(tc.kv_type);
+        const auto * traits_cpu = ggml_get_type_traits_cpu(tc.kv_type);
+        const size_t row_bytes = ggml_row_size(tc.kv_type, D);
+        const size_t kv_rows_total = (size_t) n_kv * n_kv_head;
+        std::vector<char> h_k_raw(kv_rows_total * row_bytes);
+        std::vector<char> h_v_raw(kv_rows_total * row_bytes);
+        std::vector<float> tmp_row(D);
+        for (size_t r = 0; r < kv_rows_total; ++r) {
+            for (int d = 0; d < D; ++d) { tmp_row[d] = noise_from(st) * 0.5f; }
+            traits_cpu->from_float(tmp_row.data(), h_k_raw.data() + r * row_bytes, D);
+            for (int d = 0; d < D; ++d) { tmp_row[d] = noise_from(st) * 0.5f; }
+            traits_cpu->from_float(tmp_row.data(), h_v_raw.data() + r * row_bytes, D);
+        }
+        ggml_backend_tensor_set(k, h_k_raw.data(), 0, h_k_raw.size());
+        ggml_backend_tensor_set(v, h_v_raw.data(), 0, h_v_raw.size());
+
+        std::vector<float> h_table((size_t) n_dist * n_q_head * n_rows);
+        for (float & x : h_table) { x = noise_from(st) * 0.25f; }
+        ggml_backend_tensor_set(table, h_table.data(), 0, h_table.size() * sizeof(float));
+
+        std::vector<float> h_sinks((size_t) n_q_head * n_rows);
+        for (float & x : h_sinks) { x = noise_from(st) * 0.5f; }
+        ggml_backend_tensor_set(sinks, h_sinks.data(), 0, h_sinks.size() * sizeof(float));
+
+        std::vector<int32_t> h_kv_pos(n_kv, 0);
+        for (int c = 0; c < n_kv; ++c) {
+            if (tc.n_shared > 0) {
+                h_kv_pos[c] = c < tc.n_shared ? c : tc.n_shared + ((c - tc.n_shared) % tc.n_priv);
+            } else {
+                h_kv_pos[c] = 4096 + (c % tc.n_priv);
+            }
+        }
+        ggml_backend_tensor_set(kv_pos, h_kv_pos.data(), 0, h_kv_pos.size() * sizeof(int32_t));
+
+        std::vector<int32_t> h_q_pos(n_rows, 0);
+        std::vector<int16_t> h_mask((size_t) (n_kv / 16) * n_rows, 0);
+        std::vector<int32_t> h_runs((size_t) 4 * n_entries * (n_rows + 1), 0);
+        auto set_run = [&](int row, int idx, int32_t a, int32_t b, int32_t c, int32_t d) {
+            int32_t * p = h_runs.data() + ((size_t) row * n_entries + idx) * 4;
+            p[0] = a; p[1] = b; p[2] = c; p[3] = d;
+        };
+        auto set_mask_range = [&](int row, int c0, int len) {
+            int16_t * mrow = h_mask.data() + (size_t) row * (n_kv / 16);
+            for (int c = c0; c < c0 + len; ++c) {
+                mrow[c >> 4] = (int16_t) ((uint16_t) mrow[c >> 4] | (uint16_t) (1u << (c & 15)));
+            }
+        };
+        for (int r = 0; r < n_rows; ++r) {
+            const int s = r / tc.q_group;
+            const int g = r % tc.q_group;
+            const int base_pos = tc.n_shared > 0 ? tc.n_shared : 4096;
+            h_q_pos[r] = base_pos + tc.n_priv + g;
+            const int priv0 = tc.n_shared + s * tc.n_priv;
+            if (tc.n_shared > 0) {
+                set_run(r, 0, 2, tc.n_shared + tc.n_priv, tc.n_shared, s);
+                set_run(r, 1, 0, 0, 0, (int32_t) (1u | (1u << 31)));
+                set_run(r, 2, priv0, base_pos, tc.n_shared, 1);
+                set_run(r, 3, 0, 0, tc.n_shared + tc.n_priv, 0);
+                set_mask_range(r, 0, tc.n_shared);
+                set_mask_range(r, priv0, tc.n_priv);
+            } else {
+                set_run(r, 0, 1, tc.n_priv, 0, s);
+                set_run(r, 1, priv0, base_pos, 0, 1);
+                set_run(r, 2, 0, 0, tc.n_priv, 0);
+                set_mask_range(r, priv0, tc.n_priv);
+            }
+        }
+        if (tc.n_shared > 0) {
+            set_run(n_rows, 0, 1, tc.n_shared, 0, 0);
+            set_run(n_rows, 1, 0, 0, 0, (int32_t) ((1u << tc.n_seqs) - 1u));
+            set_run(n_rows, 2, 0, 0, tc.n_shared, 0);
+        }
+        ggml_backend_tensor_set(q_pos, h_q_pos.data(), 0, h_q_pos.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(mask,  h_mask.data(),  0, h_mask.size()  * sizeof(int16_t));
+        ggml_backend_tensor_set(runs,  h_runs.data(),  0, h_runs.size()  * sizeof(int32_t));
+
+        bool ok = ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS;
+        std::vector<float> got((size_t) D * n_q_head * n_rows);
+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+        // Exact FP32 CPU reference on first and last query rows across all heads.
+        double worst_nmse = 0.0;
+        const int check_rows[2] = { 0, n_rows - 1 };
+        std::vector<float> kf(D), vf(D);
+        for (int ri = 0; ri < 2 && ok; ++ri) {
+            const int r = check_rows[ri];
+            const int s = r / tc.q_group;
+            const int priv0 = tc.n_shared + s * tc.n_priv;
+            std::vector<float> ref_row((size_t) D * n_q_head, 0.0f);
+            std::vector<float> got_row(got.begin() + (size_t) r * n_q_head * D,
+                                       got.begin() + (size_t) (r + 1) * n_q_head * D);
+            for (int h = 0; h < n_q_head; ++h) {
+                const int kvh = h / gqa;
+                const float * qv = h_q.data() + ((size_t) h * n_rows + r) * D;
+                const float * tb = h_table.data() + ((size_t) r * n_q_head + h) * n_dist;
+                const float sk = h_sinks[(size_t) r * n_q_head + h];
+                double m = (double) sk;
+                double denom = 1.0;
+                double acc[D] = {};
+                auto visit_range = [&](int c0, int len) {
+                    for (int c = c0; c < c0 + len; ++c) {
+                        const int dist = h_q_pos[r] - h_kv_pos[c];
+                        if (tc.is_swa && (dist < 0 || dist >= n_dist)) {
+                            continue;
+                        }
+                        const size_t kv_idx = (size_t) kvh * n_kv + c;
+                        traits->to_float(h_k_raw.data() + kv_idx * row_bytes, kf.data(), D);
+                        traits->to_float(h_v_raw.data() + kv_idx * row_bytes, vf.data(), D);
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) { dot += (double) qv[d] * (double) kf[d]; }
+                        const double bias = (dist >= 0 && dist < n_dist) ? (double) tb[dist] : 0.0;
+                        const double score = dot * (double) scale + bias;
+                        if (score > m) {
+                            const double e = std::exp(m - score);
+                            denom = denom * e + 1.0;
+                            for (int d = 0; d < D; ++d) { acc[d] = acc[d] * e + (double) vf[d]; }
+                            m = score;
+                        } else {
+                            const double w = std::exp(score - m);
+                            denom += w;
+                            for (int d = 0; d < D; ++d) { acc[d] += w * (double) vf[d]; }
+                        }
+                    }
+                };
+                if (tc.n_shared > 0) {
+                    visit_range(0, tc.n_shared);
+                }
+                visit_range(priv0, tc.n_priv);
+                for (int d = 0; d < D; ++d) {
+                    ref_row[(size_t) h * D + d] = (float) (acc[d] / denom);
+                }
+            }
+            worst_nmse = std::max(worst_nmse, compute_nmse(ref_row, got_row));
+        }
+        const double tol = tc.kv_type == GGML_TYPE_F8_E4M3 ? 5e-3 : 5e-4;
+        ok = ok && std::isfinite(worst_nmse) && worst_nmse < tol;
+
+        double us = 0.0;
+        if (ok) {
+            for (int w = 0; w < 5; ++w) {
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            }
+            ggml_backend_synchronize(cuda);
+            const int64_t t0 = ggml_time_us();
+            for (int it = 0; it < n_iters; ++it) {
+                GGML_ASSERT(ggml_backend_graph_compute(cuda, gf) == GGML_STATUS_SUCCESS);
+            }
+            ggml_backend_synchronize(cuda);
+            us = (double) (ggml_time_us() - t0) / n_iters;
+        } else {
+            ++failures;
+        }
+        printf("FATTN_REL label=%s type=%s n_rows=%d q_group=%d kv=%d nmse=%.3e us=%.2f %s\n",
+            tc.label, ggml_type_name(tc.kv_type), n_rows, tc.q_group, n_kv, worst_nmse, us, ok ? "ok" : "FAIL");
+
+        ggml_gallocr_free(ga);
+        ggml_free(ctx);
+    }
+    return failures;
+}
+
 int main(int argc, char ** argv) {
-    const bool tma_23  = argc > 1 && strcmp(argv[1], "--tma-23") == 0;
-    const bool rotated = argc > 1 && strcmp(argv[1], "--rotated") == 0;
-    const char * dump_path = (!tma_23 && !rotated && argc > 1) ? argv[1] : nullptr;
+    const bool tma_23     = argc > 1 && strcmp(argv[1], "--tma-23") == 0;
+    const bool rotated    = argc > 1 && strcmp(argv[1], "--rotated") == 0;
+    const bool bench_dns  = argc > 1 && strcmp(argv[1], "--bench-dense") == 0;
+    const bool bench_fa   = argc > 1 && strcmp(argv[1], "--bench-fattn-rel") == 0;
+    const char * dump_path = (!tma_23 && !rotated && !bench_dns && !bench_fa && argc > 1) ? argv[1] : nullptr;
 
     ggml_backend_t cuda = ggml_backend_cuda_init(0);
     if (cuda == nullptr) {
@@ -1134,6 +1455,15 @@ int main(int argc, char ** argv) {
     const int n_threads = std::min<int>(16, std::max<int>(1, (int) std::thread::hardware_concurrency()));
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(cpu, n_threads);
+
+    if (bench_dns || bench_fa) {
+        const int iters = argc > 2 ? atoi(argv[2]) : 20;
+        const int failures = bench_dns ? run_bench_dense(cuda, cpu, n_threads, iters) :
+            run_bench_fattn_rel(cuda, iters);
+        ggml_backend_free(cpu);
+        ggml_backend_free(cuda);
+        return failures == 0 ? 0 : 1;
+    }
 
     if (tma_23 || rotated) {
         // --rotated [iters [filter]]: time each case over iters calls; run only cases whose "label n=rows" holds filter

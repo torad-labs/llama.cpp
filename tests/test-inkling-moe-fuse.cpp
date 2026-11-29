@@ -527,13 +527,14 @@ static std::vector<int> bench_routes(int rows, bool clustered, std::mt19937 & rn
     return ids;
 }
 
-static int bench_shards(ggml_backend_t cuda) {
-    constexpr int trials = 64;
+static int bench_shards(ggml_backend_t cuda, bool banks_only, int max_trials, bool no_prefill) {
+    constexpr int max_supported_trials = 64;
+    const int trials = std::max(1, std::min(max_supported_trials, max_trials));
     struct scenario {
         int rows;
         bool clustered;
         std::vector<std::vector<int>> ids;
-        double times[5][4][trials] = {};
+        double times[5][4][max_supported_trials] = {};
     };
     scenario work[] = {
         {23,  false, {}}, {23,  true, {}},
@@ -543,6 +544,9 @@ static int bench_shards(ggml_backend_t cuda) {
     };
     std::mt19937 rng(294);
     for (auto & s : work) {
+        if (no_prefill && s.rows > 128) {
+            continue;
+        }
         for (int i = 0; i < trials; ++i) {
             s.ids.push_back(bench_routes(s.rows, s.clustered, rng));
         }
@@ -555,6 +559,9 @@ static int bench_shards(ggml_backend_t cuda) {
         "rotated-q5k-banks",
     };
     for (int mode = 0; mode < 5; ++mode) {
+        if (banks_only && mode != 2 && mode != 4) {
+            continue;
+        }
         const bool rotated = mode > 0;
         const bool legacy  = mode == 1 || mode == 3;
         const bool use_q5  = mode >= 3;
@@ -594,7 +601,7 @@ static int bench_shards(ggml_backend_t cuda) {
         }
         // Reuse the synthetic weight arena; each rank runs alone on CUDA0.
         for (auto & s : work) {
-            if (use_q5 && s.rows > 128) {
+            if ((no_prefill || use_q5) && s.rows > 128) {
                 continue;
             }
             std::vector<float> input;
@@ -630,7 +637,13 @@ static int bench_shards(ggml_backend_t cuda) {
     unsetenv("LLAMA_INKLING2_MOE_BANKS_LEGACY");
     printf("layout rows routes draws mean_max_us mean_rank_us rank0_us rank1_us rank2_us rank3_us\n");
     for (const auto & s : work) {
+        if (no_prefill && s.rows > 128) {
+            continue;
+        }
         for (int mode = 0; mode < 5; ++mode) {
+            if (banks_only && mode != 2 && mode != 4) {
+                continue;
+            }
             if (mode >= 3 && s.rows > 128) {
                 continue;
             }
@@ -658,7 +671,7 @@ int main(int argc, char ** argv) {
     const bool bench = argc >= 2 && strcmp(argv[1], "--bench-shards") == 0;
     const bool bake = argc == 3 && strcmp(argv[2], "--router-bake") == 0;
     if (argc < 2 || (!bench && argc != 2 && !bake)) {
-        printf("usage: %s <out.bin> [--router-bake] | --bench-shards\n", argv[0]);
+        printf("usage: %s <out.bin> [--router-bake] | --bench-shards [--banks-only] [--trials N] [--no-prefill]\n", argv[0]);
         return 1;
     }
     ggml_backend_t dev_backend = nullptr;
@@ -674,7 +687,19 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "No CUDA0 backend for shard benchmark\n");
             return 1;
         }
-        const int status = bench_shards(dev_backend);
+        bool banks_only = false;
+        bool no_prefill = false;
+        int  max_trials = 64;
+        for (int a = 2; a < argc; ++a) {
+            if (strcmp(argv[a], "--banks-only") == 0) {
+                banks_only = true;
+            } else if (strcmp(argv[a], "--no-prefill") == 0) {
+                no_prefill = true;
+            } else if (strcmp(argv[a], "--trials") == 0 && a + 1 < argc) {
+                max_trials = atoi(argv[++a]);
+            }
+        }
+        const int status = bench_shards(dev_backend, banks_only, max_trials, no_prefill);
         ggml_backend_free(dev_backend);
         return status;
     }
@@ -1055,7 +1080,9 @@ int main(int argc, char ** argv) {
                         }
                         const double nmse_v = pwr > 0.0 ? err / pwr : err;
                         worst_nmse = std::max(worst_nmse, nmse_v);
-                        const double tol = (tma_arm && nt >= 2) ? 1e-12 : 5e-5;
+                        const int gu_warps = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_GU_WARPS");
+                        const bool exact_gu = gu_warps == 0 || gu_warps == 9;
+                        const double tol = (tma_arm && nt >= 2 && exact_gu) ? 1e-12 : 5e-5;
                         if (!std::isfinite(nmse_v) || nmse_v > tol) {
                             printf("FAIL: rotated banks n=%d q5=%d step=%d nmse=%.3e (tol %.1e)\n",
                                 (int) nt, (int) use_q5, step, nmse_v, tol);
