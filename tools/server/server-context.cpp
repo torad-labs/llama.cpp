@@ -2239,7 +2239,7 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (params_base.speculative.has_synth() || params_base.speculative.draft.dspark_adaptive) {
                     return false;
                 }
             }
@@ -2259,6 +2259,11 @@ private:
 
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
+            return false;
+        }
+        if (params_base.speculative.draft.dspark_adaptive && params_base.speculative.draft.n_max > 0 &&
+                !common_speculative_dspark_adaptive(spec.get())) {
+            SRV_ERR("%s", "--spec-draft-dspark-adaptive requires an active Inkling DSpark draft context\n");
             return false;
         }
 
