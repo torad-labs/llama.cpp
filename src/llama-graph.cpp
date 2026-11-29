@@ -2032,11 +2032,10 @@ void llm_graph_result::reset() {
     // (128 a context in the serving profile), so a server held 13 GiB of resident memory it never read: 24.5 GiB
     // against 11.0 on the fixture at 23 sessions (Nov 12, 2026). The run was not shorter for it (0.3 to 0.4 s in
     // 42 to 44, inside the noise). Nothing reads the buffer before writing it: every rebuild already starts from
-    // the last graph's bytes. LLAMA_GRAPH_RESULT_ZERO_LEGACY=1 writes the zeros
+    // the last graph's bytes.
     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (buf_compute_meta_size != meta_size) {
-        static const bool zero_legacy = ggml_env_switch("LLAMA_GRAPH_RESULT_ZERO_LEGACY");
-        buf_compute_meta.reset(zero_legacy ? new uint8_t[meta_size]() : new uint8_t[meta_size]);
+        buf_compute_meta.reset(new uint8_t[meta_size]);
         buf_compute_meta_size = meta_size;
     }
 
@@ -2177,12 +2176,8 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 
 bool llm_graph_params::is_chunked_inkling_draft_feed(
         const llama_model & model, const llama_cparams & cparams, uint32_t n_outputs, bool has_features) {
-    if (n_outputs != 0 || !has_features || !cparams.kv_unified || cparams.n_seq_devices != 1 ||
-            !llama_model_is_inkling_draft(model)) {
-        return false;
-    }
-    static const bool legacy = ggml_env_switch("LLAMA_DSPARK_FEED_CHUNK_LEGACY");
-    return !legacy;
+    return n_outputs == 0 && has_features && cparams.kv_unified && cparams.n_seq_devices == 1 &&
+           llama_model_is_inkling_draft(model);
 }
 
 bool llm_graph_params::is_chunked_inkling_draft_feed() const {

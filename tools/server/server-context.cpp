@@ -278,41 +278,6 @@ struct server_batch {
     }
 };
 
-// LLAMA_SAMPLER_REPLAY_LEGACY=1: a slot's sampler is initialised by accepting every text token of the prompt, not only
-// the last common_sampler_n_history of them
-static bool sampler_replay_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_SAMPLER_REPLAY_LEGACY");
-    return legacy;
-}
-
-// LLAMA_CHECKPOINT_DEDUP_LEGACY=1: a context checkpoint is also created where one already is (the first batch after a
-// resume starts at the checkpoint it resumed from), copying the same state again
-static bool checkpoint_dedup_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_CHECKPOINT_DEDUP_LEGACY");
-    return legacy;
-}
-
-// LLAMA_CHECKPOINT_NEAR_END_LEGACY=1: every batch of a prompt's last n_ubatch tokens takes a context checkpoint, where
-// the first of them and the one that ends the prompt do
-static bool checkpoint_near_end_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_CHECKPOINT_NEAR_END_LEGACY");
-    return legacy;
-}
-
-// LLAMA_CHECKPOINT_SPARE_LEGACY=1: a dropped context checkpoint's buffers are freed, and each new checkpoint allocates
-// its own (the behaviour before the slot kept a spare)
-static bool checkpoint_spare_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_CHECKPOINT_SPARE_LEGACY");
-    return legacy;
-}
-
-// LLAMA_CHECKPOINT_POOL_LEGACY=1: a slot keeps one spare of its own, every other dropped checkpoint's buffers are freed
-// on the server's thread, and a checkpoint without a spare allocates its buffers there
-static bool checkpoint_pool_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_CHECKPOINT_POOL_LEGACY");
-    return legacy;
-}
-
 // The state buffers context checkpoints are copied into, for every slot: those of dropped checkpoints, and new ones a
 // thread of its own maps and zeroes before they are needed. A new buffer costs its page faults and zeroing, and a
 // dropped one its unmapping, with every slot waiting: on four RTX PRO 6000 with GLM-5.3 Flash, 146 MiB a checkpoint,
@@ -540,9 +505,6 @@ struct server_slot {
     // before a checkpoint is dropped: its buffers go to the server's pool, or become the slot's spare unless it has one
     void checkpoint_spare(const std::shared_ptr<const common_prompt_checkpoint> & ptr) {
         checkpoints_wait();
-        if (checkpoint_spare_legacy()) {
-            return;
-        }
         // a checkpoint the prompt cache or a clone of the prompt still shares keeps its bytes
         if (!ptr || ptr.use_count() != 1) {
             return;
@@ -844,12 +806,10 @@ struct server_slot {
         // the sampler's state depends on its last n_history text tokens only (common_sampler_n_history): the ones
         // before are not replayed, 245,760 accepts at the operator's depth
         int i0 = 0;
-        if (!sampler_replay_legacy()) {
-            const int32_t n_history = common_sampler_n_history(smpl.get());
-            for (int n = 0, i = (int) prompt.tokens.size(); i > 0 && n < n_history; --i) {
-                n += prompt.tokens[i - 1] != LLAMA_TOKEN_NULL;
-                i0 = i - 1;
-            }
+        const int32_t n_history = common_sampler_n_history(smpl.get());
+        for (int n = 0, i = (int) prompt.tokens.size(); i > 0 && n < n_history; --i) {
+            n += prompt.tokens[i - 1] != LLAMA_TOKEN_NULL;
+            i0 = i - 1;
         }
 
         int n_text = 0;
@@ -1622,7 +1582,7 @@ private:
     std::string prompt_cache_dir;
     uint64_t    prompt_cache_id = 0;
 
-    // the slots' buffers for context checkpoints (null with LLAMA_CHECKPOINT_POOL_LEGACY or without checkpoints)
+    // the slots' buffers for context checkpoints (null without checkpoints)
     std::unique_ptr<checkpoint_buffers> ckpt_buffers;
 
     server_metrics metrics;
@@ -2251,7 +2211,7 @@ private:
 
         // one pair of checkpoint buffers a slot kept ready: a step in which every slot takes a checkpoint finds them
         ckpt_buffers.reset();
-        if (params_base.n_ctx_checkpoints > 0 && !checkpoint_spare_legacy() && !checkpoint_pool_legacy()) {
+        if (params_base.n_ctx_checkpoints > 0) {
             ckpt_buffers = std::make_unique<checkpoint_buffers>(params_base.n_parallel);
         }
 
@@ -6813,7 +6773,7 @@ private:
                     // is lifted for the first batch near the end and for the one that ends the prompt, as whole batches
                     // had it
                     const bool near_end_any    = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
-                    const bool near_prompt_end = near_end_any && (checkpoint_near_end_legacy() || !slot.checkpoint_near_end ||
+                    const bool near_prompt_end = near_end_any && (!slot.checkpoint_near_end ||
                             slot.prompt.n_tokens() == slot.task->n_tokens());
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
@@ -6866,7 +6826,7 @@ private:
 
                     // none where one already is (the first batch after a resume starts at the checkpoint it resumed from): the task
                     // takes that one as its own, as it would a new one there, so the min-step thinning keeps it for the next tasks
-                    if (do_checkpoint && !checkpoint_dedup_legacy()) {
+                    if (do_checkpoint) {
                         for (auto & cur : slot.prompt.checkpoints) {
                             if (cur->n_tokens == n_tokens_start) {
                                 // id_task is the slot's mark on a checkpoint, not part of the state the prompt cache shares
@@ -7292,11 +7252,8 @@ private:
                 continue;
             }
             const bool passive = common_sampler_backend_passive(slot.smpl.get());
-            // a replay is verified in post_decode, and a draft that came with its distribution by rejection here.
-            // LLAMA_SPEC_REJECT_SERIAL_LEGACY=1: by rejection in post_decode, slot after slot
-            static const bool reject_serial = ggml_env_switch("LLAMA_SPEC_REJECT_SERIAL_LEGACY");
             const bool reject = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
-            if (slot.use_spec_rejection() && (slot.spec_is_replay || (reject && reject_serial))) {
+            if (slot.use_spec_rejection() && slot.spec_is_replay) {
                 continue;
             }
             common_speculative_verify seq;

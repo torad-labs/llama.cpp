@@ -1708,10 +1708,8 @@ void llama_context::synchronize() {
 // An accessor of a decode's outputs waits for the decode, once. Each call used to synchronize every backend: on the
 // tensor split's four cards a cudaStreamSynchronize a card for every row a sampler read, about 505 a step of 23
 // sessions with nothing queued (four RTX PRO 6000, Nov 11, 2026).
-// LLAMA_OUTPUT_SYNC_LEGACY=1: every call synchronizes.
 void llama_context::synchronize_outputs() {
-    static const bool legacy = ggml_env_switch("LLAMA_OUTPUT_SYNC_LEGACY");
-    if (outputs_pending || legacy) {
+    if (outputs_pending) {
         synchronize();
     }
 }
@@ -2735,31 +2733,12 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
-// LLAMA_SAMPLER_DETACH_RESERVE_LEGACY=1: a sampler leaving the graph re-reserves the scheduler, as attaching one does
-static bool sampler_detach_reserve_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_SAMPLER_DETACH_RESERVE_LEGACY");
-    return legacy;
-}
-
-static bool sampler_attach_reserve_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_SAMPLER_ATTACH_RESERVE_LEGACY");
-    return legacy;
-}
-
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
     }
 
-    // the scheduler and its buffers were reserved with this sequence's sampler in the graph (graph_max_nodes counts
-    // its nodes): the graph without it fits them, so a sampler that only leaves costs no reserve (~18 ms on a 27B
-    // hybrid, a stall of every slot mid-generation)
-    const bool reserve_on_detach = sampler_detach_reserve_legacy();
-
-    // the sampler this sequence drew from on the backend goes back to the CPU (a caller may keep sampling with it),
-    // and the graph built with it is not reused: graph reuse compares the sampler map by address, and a chain freed
-    // after it left and the next one allocated at its address before a decode compare equal to the graph built with
-    // the old one (its k, its temperature, the inputs released here). The reserve this replaced reset that graph too
+    // a leaving sampler fits within the existing scheduler reservation; only reset graph reuse
     if (const auto it = sampling.samplers.find(seq_id); it != sampling.samplers.end() && it->second != sampler) {
         llama_sampler_backend_release(it->second);
         graph_results_reset();
@@ -2780,10 +2759,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        // a graph with this sampler whose nodes fit the budget the scheduler was reserved for needs no reserve (a
-        // sequence taking a new request's chain after its last one left): a compute buffer the graph outgrows is
-        // reallocated by the scheduler when it allocates the graph
-        if (sampler_attach_reserve_legacy() || graph_max_nodes() > sched_max_nodes) {
+        if (graph_max_nodes() > sched_max_nodes) {
             sched_need_reserve = true;
         }
 
@@ -2793,20 +2769,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0 && reserve_on_detach) {
-            sched_need_reserve = true;
-        }
-
         sampling.samplers.erase(seq_id);
 
         return false;
     }
 
     sampling.samplers.erase(seq_id);
-
-    if (reserve_on_detach) {
-        sched_need_reserve = true;
-    }
 
     return true;
 }
@@ -3086,13 +3054,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             part(us_measure);
         }
-        // A kept graph of this shape that turned it down (its inputs moved: the padded cache length, the mask kind) is
-        // built over: the slot used least recently was, and the stale graph held a slot of its own until it was the
-        // least recent, so each of a step's shapes put out another kept shape when the cache passed a pad. On the
-        // Inkling 2 fixture, 23 sessions x 10 turns with prompt shapes: 76 of 326 builds put out a kept shape.
-        // LLAMA_GRAPH_SLOT_LRU_LEGACY=1: the slot used least recently
-        static const bool slot_lru_legacy = ggml_env_switch("LLAMA_GRAPH_SLOT_LRU_LEGACY");
-        const bool rebuild_refused = take_slot && slot_refused != SIZE_MAX && !slot_lru_legacy;
+        // rebuild over a shape's own refused slot instead of evicting LRU
+        const bool rebuild_refused = take_slot && slot_refused != SIZE_MAX;
         bool devices_low = take_slot && graph_devices_low();
         if (take_slot && !rebuild_refused) {
             if (graph_slots.size() < graph_slots_max && !devices_low) {

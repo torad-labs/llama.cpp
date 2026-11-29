@@ -4100,15 +4100,8 @@ struct ggml_backend_meta_context {
     };
     std::unique_ptr<capture_launcher> launcher; // made at the first replay
 
-    // launch a captured evaluation on every device; GGML_META_CAPTURE_THREADS=0: the calling thread launches them in turn
+    // launch a captured evaluation in parallel across devices
     void capture_launch(const capture_state::graph & g) {
-        static const bool threads_off = !ggml_env_switch("GGML_META_CAPTURE_THREADS");
-        if (threads_off) {
-            for (size_t j = 0; j < backend_configs.size(); j++) {
-                capture.launch(backend_configs[j].backend, g.execs[j]);
-            }
-            return;
-        }
         if (!launcher) {
             std::vector<ggml_backend_t> backends;
             for (const backend_config & bc : backend_configs) {
@@ -4197,8 +4190,7 @@ struct ggml_backend_meta_context {
     };
     std::unique_ptr<device_threads> step_threads; // made at the first evaluation that is not replayed
 
-    // f(j) for every device j, each on its device's thread; with GGML_META_STEP_THREADS_LEGACY=1 on the calling
-    // thread, in turn. Four RTX PRO 6000, 23 sessions, the reductions on the copy engines, so that no evaluation is
+    // f(j) for every device j, each on its device's thread. Four RTX PRO 6000, 23 sessions, the reductions on the copy engines, so that no evaluation is
     // captured whole and every step queues its subgraphs, a quarter of them kernel by kernel (Nov 11, 2026): 36.3
     // and 37.2 tok/s a session against 31.9 and 31.6 in turn; the steps of under 69 rows 77 ms against 103, the
     // 69-row step 49.8 against 50.6. A rank on each of two cards (RTX 5080 and RTX 5070 Ti): the compute after a
@@ -4206,8 +4198,7 @@ struct ggml_backend_meta_context {
     // of a whole evaluation as before. Two ranks on one card queue into one device context and gain nothing (23.2 ms
     // against 23.7, RTX 5070 Ti).
     void device_run(const device_threads::fn_t & f) {
-        static const bool legacy = ggml_env_switch("GGML_META_STEP_THREADS_LEGACY");
-        if (legacy || backend_configs.size() < 2) {
+        if (backend_configs.size() < 2) {
             for (size_t j = 0; j < backend_configs.size(); j++) {
                 f(j);
             }
@@ -5098,10 +5089,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 continue;
             }
             if (ggml_nelements(node) > 0) {
-                // The node was never computed, so its buffer holds whatever was there before: a fill writes the zeros
-                // whatever that is, where scaling by zero keeps a NaN or an infinity (0.0f * NaN == NaN) and the sum then
-                // carries it to every rank. GGML_META_ZERO_SCALE_LEGACY=1 scales, as does a backend without the fill
-                static const bool zero_scale_legacy = ggml_env_switch("GGML_META_ZERO_SCALE_LEGACY");
+                // fill with zeros directly so scaling by zero does not preserve NaN/Inf
                 ggml_tensor * node_zero = get_node_aux(node);
                 node_zero->op = GGML_OP_FILL;
                 node_zero->src[0] = node;
@@ -5109,13 +5097,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 node_zero->data = node->data;
                 node_zero->buffer = node->buffer;
                 node_zero->flags |= GGML_TENSOR_FLAG_COMPUTE;
-                if (zero_scale_legacy || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16) || !ggml_is_contiguous(node) ||
+                if ((node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_F16) || !ggml_is_contiguous(node) ||
                         !ggml_backend_supports_op(bcj.backend, node_zero)) {
                     node_zero->op = GGML_OP_SCALE;
-                    // said once, for a node of floats the fill was meant for: this rank's zeros are a scale, which keeps a
-                    // NaN the buffer held
                     static std::atomic<bool> warned{false};
-                    if (!zero_scale_legacy && (node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_F16) && !warned.exchange(true)) {
+                    if ((node->type == GGML_TYPE_F32 || node->type == GGML_TYPE_F16) && !warned.exchange(true)) {
                         GGML_LOG_WARN("%s: no fill for an uncomputed %s node of type %s on %s: zeroed by a scale, which keeps a NaN\n",
                                 __func__, ggml_op_name(node->op), ggml_type_name(node->type), ggml_backend_name(bcj.backend));
                     }

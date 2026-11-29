@@ -1155,11 +1155,6 @@ bool ggml_backend_cuda_context::any_cuda_graph_has_instance() const {
 
 #if defined(GGML_CUDA_USE_PDL)
 bool ggml_cuda_kernel_can_use_pdl(const void * kernel) {
-    static const bool env_pdl_enabled = ggml_env_switch("GGML_CUDA_PDL");
-    if (!env_pdl_enabled) {
-        return false;
-    }
-
     const int device = ggml_cuda_get_device();
 
     struct cache_key {

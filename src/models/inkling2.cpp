@@ -318,8 +318,7 @@ public:
     ggml_tensor * pruned_out_ids = nullptr;
 
     bool can_prune_last_moe(const llm_graph_params & params, int64_t & out_tail, int64_t & out_n_outputs) const {
-        static const bool legacy = ggml_env_switch("LLAMA_INKLING2_PRUNE_LAST_MOE_LEGACY");
-        if (legacy || is_loop || !hidden_apart || !params.cparams.fused_inkling2 || !params.cparams.fused_inkling2_conv ||
+        if (is_loop || !hidden_apart || !params.cparams.fused_inkling2 || !params.cparams.fused_inkling2_conv ||
                 params.cparams.embeddings || params.cparams.embeddings_layer_inp[n_layer] ||
                 params.cparams.pipeline_parallel || params.cparams.n_seq_devices > 1 || !params.ubatch.equal_seqs() ||
                 !params.ubatch.output) {
