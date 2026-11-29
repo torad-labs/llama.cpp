@@ -79,6 +79,7 @@ struct common_dspark_depth {
     // per-rung decayed delivered tokens (captures non-causal trimmed-block acceptance differences across rungs)
     std::vector<double> rung_delivered;
     std::vector<double> rung_weight;
+    std::vector<uint64_t> last_rung_round;
     double round_delivered_sum = 0.0;
     int32_t round_delivered_seqs = 0;
     int round_delivered_rung = -1;

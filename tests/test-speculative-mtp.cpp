@@ -2589,6 +2589,15 @@ static bool test_dspark_adaptive(llama_model *) {
         std::vector<llama_seq_id> m64(64);
         std::iota(m64.begin(), m64.end(), 0);
         if (c.begin_round(m64, 20000, 7, 20.0) > 3) return fail("64 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m128(128);
+        std::iota(m128.begin(), m128.end(), 0);
+        if (c.begin_round(m128, 20000, 7, 22.0) != 1) return fail("128 slots should cap at d=1 (256 rows)");
+        std::vector<llama_seq_id> m129(129);
+        std::iota(m129.begin(), m129.end(), 0);
+        if (c.begin_round(m129, 20000, 7, 24.0) != 0) return fail("129 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m256(256);
+        std::iota(m256.begin(), m256.end(), 0);
+        if (c.begin_round(m256, 20000, 7, 26.0) != 0) return fail("256 slots exceeded 256-row cap");
         if (c.begin_round({ 0, 1 }, 20000, 3, 30.0) > 3) return fail("slot_n_max cap ignored");
     }
 
@@ -2819,6 +2828,34 @@ static bool test_dspark_adaptive(llama_model *) {
                 return fail(trimmed_only_d3 ? "warmed mixed trimmed-block recovery stuck at d=1"
                                             : "warmed mixed prefill recovery stuck at d=1");
             }
+        }
+    }
+
+    // 3-of-4 mixed traffic with clean upward probes: sparse probe yield must accumulate and promote d=3
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        for (int r = 0; r < 120; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, 0, false, false);
+            now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] != 1) return fail("3-of-4 mixed test did not settle at d=1");
+        for (int r = 0; r < 500; ++r) {
+            auto rows = verify_rows(m, d);
+            const bool clean = (d >= 3) || (r % 4 == 0);
+            if (!clean) rows.push_back(99);
+            c.observe_verify(rows, false);
+            c.observe_accept(0, d, d, d >= 3 ? d : 0, false, false);
+            now += clean ? (d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0) : 300.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] < 3) {
+            return fail("3-of-4 mixed trimmed-block probes failed to promote d=3");
         }
     }
 
