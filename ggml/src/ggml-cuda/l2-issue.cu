@@ -102,7 +102,7 @@ void l2_warm_experts_tma_kernel(
         const int32_t first, const int32_t count,
         const int n_row_tiles, const int64_t expert_chunks, const int64_t half_chunks,
         const int box_rows, const int tile_bytes, const bool paired_halves,
-        const int consumer_max_grid, const int max_tiles_cap,
+        const int consumer_max_grid, const int max_tiles_cap, const int max_waves,
         const float ns_per_byte, const unsigned int * stop) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     __shared__ uint32_t mask[L2_WARM_MASK_WORDS];
@@ -149,7 +149,10 @@ void l2_warm_experts_tma_kernel(
     const int total_tiles = n_unique * n_row_tiles;
     const int cgrid       = min(consumer_max_grid, total_tiles);
     const int max_per_cta = (total_tiles + cgrid - 1) / cgrid;
-    const int limit       = max_tiles_cap < total_tiles ? max_tiles_cap : cgrid * max_per_cta;
+    int       limit       = max_tiles_cap < total_tiles ? max_tiles_cap : cgrid * max_per_cta;
+    if (max_waves > 0) {
+        limit = min(limit, cgrid * max_waves);
+    }
     const int64_t step_b  = paired_halves ? (int64_t) tile_bytes * 2 : (int64_t) tile_bytes;
 
     const uint64_t     t0    = l2_issue_now();
@@ -186,7 +189,7 @@ void l2_warm_experts_tma_kernel(
 #else
     GGML_UNUSED_VARS(map, ids, nentries, n_used, ids_stride, first, count, n_row_tiles,
         expert_chunks, half_chunks, box_rows, tile_bytes, paired_halves,
-        consumer_max_grid, max_tiles_cap, ns_per_byte, stop);
+        consumer_max_grid, max_tiles_cap, max_waves, ns_per_byte, stop);
 #endif
 }
 
@@ -334,13 +337,15 @@ bool ggml_cuda_l2_warm_experts(const ggml_cuda_l2_expert_warm_args & args, cudaS
     const int     n_tokens      = (int) args.ids->ne[1];
     const int     nentries      = n_used * n_tokens;
     const int     ids_stride    = (int) (args.ids->nb[1] / sizeof(int32_t));
-    const int     nb            = (int) std::min<int64_t>({ (int64_t) dev.nsm, (int64_t) max_tiles_cap,
-                                                            (int64_t) std::ceil(args.rate_gbs / 40.0) });
+    const int     env_ctas      = (int) ggml_env_int("GGML_CUDA_L2_WARM_CTAS");
+    const int     env_k_blocks  = (int) ggml_env_int("GGML_CUDA_L2_WARM_K_BLOCKS");
+    const int64_t ctas_target   = env_ctas > 0 ? (int64_t) env_ctas : (int64_t) std::ceil(args.rate_gbs / 40.0);
+    const int     nb            = (int) std::min<int64_t>({ (int64_t) dev.nsm, (int64_t) max_tiles_cap, ctas_target });
 
     l2_warm_experts_tma_kernel<<<std::max(nb, 1), WARP_SIZE, 0, stream>>>(
         *map, (const int32_t *) args.ids->data, nentries, n_used, ids_stride, args.first, count,
         g.n_row_tiles, g.expert_chunks, g.half_chunks, g.box_rows, g.tile_bytes, args.paired_halves,
-        dev.nsm, max_tiles_cap, (float) (1.0 / args.rate_gbs), args.stop);
+        dev.nsm, max_tiles_cap, env_k_blocks, (float) (1.0 / args.rate_gbs), args.stop);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

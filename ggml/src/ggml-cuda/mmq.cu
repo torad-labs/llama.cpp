@@ -145,11 +145,11 @@ static bool ggml_cuda_mmq_q8_fuse_tile(
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
         int * nthreads_best = nullptr, const int64_t nrows_x = 0, const int64_t k = 0, const int64_t nchannels = 1,
-        const int nsm = 0, const bool has_fusion = false) {
+        const int nsm = 0, const bool has_fusion = false, const bool override_J = false) {
     int J_best        = 0;
     int64_t ntiles_J_best = INT64_MAX;
 
-    if (ggml_cuda_mmq_q8_sm_tiling(type, cc) && !fallback && nrows_x > 0 && k > 0 && nsm > 0 && ncols > 32 && ncols <= 80) {
+    if (!override_J && ggml_cuda_mmq_q8_sm_tiling(type, cc) && !fallback && nrows_x > 0 && k > 0 && nsm > 0 && ncols > 32 && ncols <= 80) {
         if (has_fusion) {
             const auto cfg = ggml_cuda_mmq_get_config(type, 16, fallback, cc, prec_src1);
             if (ggml_cuda_mmq_q8_fuse_tile(nrows_x, ncols, k, nchannels, nsm) && mmq_get_nbytes_shared(cfg, cc) <= smpbo) {
@@ -319,6 +319,7 @@ static void ggml_cuda_mul_mat_q_impl(
     int nthreads_best = 0;
     {
         int64_t ncols_opt = ne11;
+        bool override_dense_J = false;
         if (ids) {
             const int64_t n_expert_used = ids->ne[0];
             ncols_opt = ne12;
@@ -335,12 +336,18 @@ static void ggml_cuda_mul_mat_q_impl(
                 const int64_t ncols     = ggml_cuda_mmq_moe_ncols() > 0 ? ggml_cuda_mmq_moe_ncols() : spread;
                 ncols_opt = std::min({ne12, int64_t(128), ncols});
             }
+        } else {
+            const int64_t dense_ncols = ggml_cuda_mmq_dense_ncols();
+            if (dense_ncols > 0) {
+                ncols_opt = dense_ncols;
+                override_dense_J = true;
+            }
         }
 
         const int nsm = ggml_cuda_info().devices[id].nsm;
         J_best = ggml_cuda_mmq_get_J_best(
             src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best,
-            ids ? 0 : ne01, ne00, ids ? 1 : ne12 * ne13, nsm, fusion && fusion->gate != nullptr);
+            ids ? 0 : ne01, ne00, ids ? 1 : ne12 * ne13, nsm, fusion && fusion->gate != nullptr, override_dense_J);
     }
     GGML_ASSERT(J_best > 0);
 
@@ -845,7 +852,8 @@ void ggml_cuda_mmq_launch_stream_k_fixup(
     const int nti = (nrows_x + I - 1) / I;
     const int grid_x = compact ? ntiles : stream_k_blocks;
     const int grid_y = nti == 1 ? (nrows_x + warp_size - 1) / warp_size : I / warp_size;
-    const int nwarps_fixup = 4;
+    const int req_fixup_warps = ggml_cuda_mmq_fixup_warps();
+    const int nwarps_fixup = req_fixup_warps > 0 ? req_fixup_warps : 4;
     const int eff_J = std::max(1, (!ids_dst && ntj.z == 1) ? std::min(J, ncols_dst) : J);
 
     const int row_blocks = grid_x * grid_y;
@@ -910,6 +918,18 @@ int ggml_cuda_mmq_l2_prefetch() {
 int64_t ggml_cuda_mmq_moe_ncols() {
     static const int64_t ncols = ggml_env_int("GGML_CUDA_MMQ_MOE_NCOLS");
     return ncols;
+}
+
+int64_t ggml_cuda_mmq_dense_ncols() {
+    return ggml_env_int("GGML_CUDA_MMQ_DENSE_NCOLS");
+}
+
+int ggml_cuda_mmq_stream_k_sm_mult() {
+    return (int) ggml_env_int("GGML_CUDA_MMQ_STREAM_K_SM_MULT");
+}
+
+int ggml_cuda_mmq_fixup_warps() {
+    return (int) ggml_env_int("GGML_CUDA_MMQ_FIXUP_WARPS");
 }
 
 // One block: every thread sums the columns of its tiles into their experts and counts its non-empty tiles, then sums
@@ -1034,7 +1054,10 @@ void ggml_cuda_mul_mat_q_fused_two(
     const bool fallback = ggml_cuda_mmq_needs_fallback(src0_a->ne[1]);
     GGML_ASSERT(fallback == ggml_cuda_mmq_needs_fallback(src0_b->ne[1]));
 
-    const int J_best = ggml_cuda_mmq_get_J_best(src0_a->type, ne11, fallback, cc, smpbo, GGML_PREC_Q8);
+    const int dense_ncols = ggml_cuda_mmq_dense_ncols();
+    const int J_best = ggml_cuda_mmq_get_J_best(
+        src0_a->type, dense_ncols > 0 ? dense_ncols : ne11, fallback, cc, smpbo, GGML_PREC_Q8,
+        nullptr, 0, 0, 1, 0, false, dense_ncols > 0);
     GGML_ASSERT(J_best > 0);
 
     const size_t nbytes_src1_q8_1 = ggml_cuda_mmq_q8_buffer_size(ne10_padded, ne11, ne12, ne13);
@@ -1228,7 +1251,10 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     // Same tile width as ggml_cuda_mul_mat_q; the fused kernel has no fallback and writes I/2 output rows per tile.
     const bool      fallback  = false;
     const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
-    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols, fallback, cc, smpbo, prec_src1, nullptr, nrows_x, k, nchannels, nsm, true);
+    const int       dense_ncols = ggml_cuda_mmq_dense_ncols();
+    const int       J_best      = ggml_cuda_mmq_get_J_best(
+        type, dense_ncols > 0 ? dense_ncols : ncols, fallback, cc, smpbo, prec_src1,
+        nullptr, nrows_x, k, nchannels, nsm, true, dense_ncols > 0);
     if (J_best == 0) {
         return false;
     }

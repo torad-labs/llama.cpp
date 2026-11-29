@@ -816,9 +816,14 @@ static int mmq_few_cluster_size(const int nstages_row, const int64_t ntiles) {
             cc == GGML_CUDA_CC_GB10) {
         return 1;
     }
+    const int env_max     = (int) ggml_env_int("GGML_CUDA_MMQ_FEW_CLUSTER_MAX");
+    const int max_cluster = env_max > 0 ? std::min(env_max, MMQ_FEW_MAX_CLUSTER) : MMQ_FEW_MAX_CLUSTER;
+    if (max_cluster <= 1) {
+        return 1;
+    }
     const int64_t slots = 2*int64_t(ggml_cuda_info().devices[device].nsm);
     int csize = 1;
-    while (csize < MMQ_FEW_MAX_CLUSTER && MMQ_FEW_NWARPS*csize < nstages_row && ntiles*(csize + 1) <= slots) {
+    while (csize < max_cluster && MMQ_FEW_NWARPS*csize < nstages_row && ntiles*(csize + 1) <= slots) {
         ++csize;
     }
     return csize;

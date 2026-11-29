@@ -77,6 +77,32 @@ static bool fattn_rel_runs_env_set(const char * name) {
     return *s != '\0';
 }
 
+static int fattn_rel_runs_req_warps() {
+    return (int) ggml_env_int("GGML_CUDA_FATTN_REL_WARPS");
+}
+
+static int fattn_rel_runs_split_k() {
+    return (int) ggml_env_int("GGML_CUDA_FATTN_REL_SPLIT_K");
+}
+
+static int fattn_rel_runs_shared_min() {
+    return (int) ggml_env_int("GGML_CUDA_FATTN_REL_SHARED_MIN");
+}
+
+static int fattn_rel_runs_grouped_warps(const int q_group, const int gqa) {
+    const int min_warps = std::max(2, (q_group*gqa + 7)/8);
+    const int req = fattn_rel_runs_req_warps();
+    return req > min_warps ? std::min(6, req) : min_warps;
+}
+
+static int fattn_rel_runs_private_warps_for(const bool query_first, const bool use_log2, const bool is_swa, const bool direct) {
+    const int req = fattn_rel_runs_req_warps();
+    if (query_first && use_log2 && !is_swa && !direct && (req == 2 || req == 8)) {
+        return req;
+    }
+    return fattn_rel_runs_private_warps;
+}
+
 // GGML_CUDA_FATTN_REL_RUNS_GROUP: rows a block of the shared pass reads a tile for, up to 18 warps (144 columns).
 static int fattn_rel_runs_group(const ggml_tensor * dst) {
     static const int env_group = (int) ggml_env_int("GGML_CUDA_FATTN_REL_RUNS_GROUP");
@@ -543,8 +569,8 @@ static __device__ __forceinline__ void fattn_rel_runs_store_direct(
 }
 
 // Split a part's private tiles across warps, then store one partial for the CTA.
-template <ggml_type type, bool query_first, bool use_log2, bool swa_mask, bool direct>
-__launch_bounds__(fattn_rel_runs_private_warps*WARP_SIZE, 4)
+template <ggml_type type, bool query_first, bool use_log2, bool swa_mask, bool direct, int WARPS = fattn_rel_runs_private_warps>
+__launch_bounds__(WARPS*WARP_SIZE, WARPS >= 8 ? 2 : 4)
 static __global__ void fattn_rel_runs_rows(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const int4 * __restrict__ runs,
         const float * __restrict__ table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
@@ -558,7 +584,7 @@ static __global__ void fattn_rel_runs_rows(
     constexpr float LN2 = 0.6931471805599453f;
     const float q_scale = use_log2 ? scale*LOG2E : scale;
     constexpr int cells = fattn_rel_runs_cells, stages = fattn_rel_runs_private_stages;
-    constexpr int warps = fattn_rel_runs_private_warps, row_i4 = fattn_rel_runs_panel_i4;
+    constexpr int warps = WARPS, row_i4 = fattn_rel_runs_panel_i4;
     const int lane = threadIdx.x, warp = threadIdx.y;
     const int part = query_first ? blockIdx.z : blockIdx.x;
     const int n_parts = query_first ? gridDim.z : gridDim.x;
@@ -836,17 +862,18 @@ static __global__ void fattn_rel_runs_rows(
     }
     __syncthreads();
 
-    const int dim = warp*WARP_SIZE + lane;
-    for (int h = 0; h < gqa; ++h) {
-        float acc = 0.0f;
+    for (int dim = warp*WARP_SIZE + lane; dim < 128; dim += warps*WARP_SIZE) {
+        for (int h = 0; h < gqa; ++h) {
+            float acc = 0.0f;
 #pragma unroll
-        for (int w = 0; w < warps; ++w) {
-            acc += scratch.fold.m[w][h]*scratch.fold.o[w][h][dim];
-        }
-        if constexpr (direct) {
-            out[(row0 + h)*128 + dim] = acc*scratch.fold.d[0][h];
-        } else {
-            out[((row0 + h)*n_slots + slot0 + part)*130 + 2 + dim] = fattn_rel_partial_word(acc, fp8);
+            for (int w = 0; w < warps; ++w) {
+                acc += scratch.fold.m[w][h]*scratch.fold.o[w][h][dim];
+            }
+            if constexpr (direct) {
+                out[(row0 + h)*128 + dim] = acc*scratch.fold.d[0][h];
+            } else {
+                out[((row0 + h)*n_slots + slot0 + part)*130 + 2 + dim] = fattn_rel_partial_word(acc, fp8);
+            }
         }
     }
 #else
@@ -1170,8 +1197,10 @@ static __global__ void fattn_rel_runs_rows_grouped(
                         staged_k[t], staged_v[t], staged_pos[t], nullptr, staged_hot[t], hot_kv, hot_row, hot_map);
             }
             cp_async_commit_group();
-            fattn_rel_runs_tile<use_log2, swa_mask>(Q_B, staged_k[s], staged_v[s], staged_pos[s], min(cells, end - at), pos_q, pos_q_min, valid, nullptr,
-                    nullptr, bias_row, sink, far, shift, n_dist, maximum, denominator, O);
+            if (8*warp < q_group*gqa) {
+                fattn_rel_runs_tile<use_log2, swa_mask>(Q_B, staged_k[s], staged_v[s], staged_pos[s], min(cells, end - at), pos_q, pos_q_min, valid, nullptr,
+                        nullptr, bias_row, sink, far, shift, n_dist, maximum, denominator, O);
+            }
         }
     }
     if constexpr (direct) {
@@ -1372,6 +1401,11 @@ static int fattn_rel_runs_occupancy_blocks(const int device, const void * kernel
 
 // GGML_CUDA_FATTN_REL_RUNS_PARTS: CTAs per row and KV head, capped to SM occupancy unless overridden.
 static int fattn_rel_runs_parts(const int device, const ggml_tensor * dst) {
+    const int split_k = fattn_rel_runs_split_k();
+    if (split_k > 0) {
+        const int64_t max_parts = std::min<int64_t>(64, std::max<int64_t>(1, dst->src[1]->ne[1]/16));
+        return (int) std::max<int64_t>(1, std::min<int64_t>(split_k, max_parts));
+    }
     const int q_group = fattn_rel_decode_group(dst);
     if (ggml_flash_attn_ext_is_swa_runs(dst)) {
         if (q_group == 1) {
@@ -1396,7 +1430,8 @@ static int fattn_rel_runs_parts(const int device, const ggml_tensor * dst) {
         static const bool log2_legacy = ggml_env_switch("GGML_CUDA_FATTN_REL_LOG2_LEGACY");
         const bool use_log2 = !log2_legacy;
         const int gqa = (int) (q->ne[2]/k->ne[2]);
-        const int block_threads = WARP_SIZE*(q_group > 1 ? std::max(2, (q_group*gqa + 7)/8) : fattn_rel_runs_private_warps);
+        const int priv_warps = fattn_rel_runs_private_warps_for(query_first, use_log2, false, false);
+        const int block_threads = WARP_SIZE*(q_group > 1 ? fattn_rel_runs_grouped_warps(q_group, gqa) : priv_warps);
         auto pick_kernel = [&](auto type_tag) -> const void * {
             constexpr ggml_type T = decltype(type_tag)::value;
             if (q_group > 1) {
@@ -1405,6 +1440,12 @@ static int fattn_rel_runs_parts(const int device, const ggml_tensor * dst) {
                                    : (const void *) fattn_rel_runs_rows_grouped<T, false, true,  false, false>)
                     : (query_first ? (const void *) fattn_rel_runs_rows_grouped<T, true,  false, false, false>
                                    : (const void *) fattn_rel_runs_rows_grouped<T, false, false, false, false>);
+            }
+            if (query_first && use_log2 && priv_warps == 2) {
+                return (const void *) fattn_rel_runs_rows<T, true, true, false, false, 2>;
+            }
+            if (query_first && use_log2 && priv_warps == 8) {
+                return (const void *) fattn_rel_runs_rows<T, true, true, false, false, 8>;
             }
             return use_log2
                 ? (query_first ? (const void *) fattn_rel_runs_rows<T, true,  true,  false, false>
@@ -1442,6 +1483,10 @@ static int fattn_rel_runs_shared_parts(const int device, const ggml_tensor * dst
     static const int env_parts = (int) ggml_env_int("GGML_CUDA_FATTN_REL_RUNS_SHARED_PARTS");
     static const bool has_env  = fattn_rel_runs_env_set("GGML_CUDA_FATTN_REL_RUNS_SHARED_PARTS");
     if (!shared) {
+        return 0;
+    }
+    const int shared_min = fattn_rel_runs_shared_min();
+    if (shared_min > 0 && dst->src[0]->ne[1] < shared_min) {
         return 0;
     }
     const int64_t cap = dst->src[1]->ne[1] <= 32768 ? 8 : dst->src[1]->ne[1]/1024;
@@ -1569,7 +1614,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
         constexpr bool dir_c = decltype(direct_tag)::value;
         if (q_group > 1) {
             const int n_seqs = n_rows/q_group;
-            const dim3 block(WARP_SIZE, std::max(2, (q_group*gqa + 7)/8));
+            const dim3 block(WARP_SIZE, fattn_rel_runs_grouped_warps(q_group, gqa));
             const auto kernel = use_log2
                 ? (query_first ? fattn_rel_runs_rows_grouped<type, true,  true,  swa_c, dir_c>
                                : fattn_rel_runs_rows_grouped<type, false, true,  swa_c, dir_c>)
@@ -1581,13 +1626,33 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
                     q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
                     hot_kv_d, hot_row, hot_head, hot_map);
         } else {
+            const int priv_warps = fattn_rel_runs_private_warps_for(query_first, use_log2, swa_c, dir_c);
+            const dim3 grid = query_first ? dim3(n_rows, n_kv_heads, parts) : dim3(parts, n_kv_heads, n_rows);
+            if constexpr (!swa_c && !dir_c) {
+                if (query_first && use_log2 && priv_warps == 2) {
+                    fattn_rel_runs_rows<type, true, true, false, false, 2><<<grid, dim3(WARP_SIZE, 2), 0, ctx.stream()>>>(
+                            (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
+                            scale, n_entries, table_stride, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
+                            q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
+                            hot_kv_d, hot_row, hot_head, hot_map);
+                    return;
+                }
+                if (query_first && use_log2 && priv_warps == 8) {
+                    fattn_rel_runs_rows<type, true, true, false, false, 8><<<grid, dim3(WARP_SIZE, 8), 0, ctx.stream()>>>(
+                            (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
+                            scale, n_entries, table_stride, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
+                            q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
+                            hot_kv_d, hot_row, hot_head, hot_map);
+                    return;
+                }
+            }
             const auto kernel = use_log2
                 ? (query_first ? fattn_rel_runs_rows<type, true,  true,  swa_c, dir_c>
                                : fattn_rel_runs_rows<type, false, true,  swa_c, dir_c>)
                 : (query_first ? fattn_rel_runs_rows<type, true,  false, swa_c, dir_c>
                                : fattn_rel_runs_rows<type, false, false, swa_c, dir_c>);
             const dim3 block(WARP_SIZE, fattn_rel_runs_private_warps);
-            kernel<<<query_first ? dim3(n_rows, n_kv_heads, parts) : dim3(parts, n_kv_heads, n_rows), block, 0, ctx.stream()>>>(
+            kernel<<<grid, block, 0, ctx.stream()>>>(
                     (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
                     scale, n_entries, table_stride, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
                     q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,

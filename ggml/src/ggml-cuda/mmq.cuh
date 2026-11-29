@@ -1790,6 +1790,15 @@ void ggml_cuda_mmq_route_evaluation(const ggml_cuda_mmq_route_log & log, cudaStr
 // the knob that measures the width against a routing's spread
 int64_t ggml_cuda_mmq_moe_ncols();
 
+// GGML_CUDA_MMQ_DENSE_NCOLS=N: dense MMQ tile width override (0: auto)
+int64_t ggml_cuda_mmq_dense_ncols();
+
+// GGML_CUDA_MMQ_STREAM_K_SM_MULT=N: Stream-K blocks per SM multiplier (0: auto)
+int ggml_cuda_mmq_stream_k_sm_mult();
+
+// GGML_CUDA_MMQ_FIXUP_WARPS=N: Stream-K fixup warps per block (0: auto -> 4)
+int ggml_cuda_mmq_fixup_warps();
+
 // GGML_CUDA_MMQ_L2_PF=N: the weight rows of the chunk N ahead are prefetched into L2 while a chunk is computed
 // (unset: 1, 0: off)
 int ggml_cuda_mmq_l2_prefetch();
@@ -1838,9 +1847,13 @@ static void launch_mul_mat_q_one(
 
     // Stream-K adds scheduling and fixup overhead when regular tiling already provides enough parallel work.
     const int ntiles_dst = args.ntj * nti * ntzw;
-    const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
-    const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const int stream_k_blocks = GGML_CUDA_CC_IS_GCN(cc) ? nsm * config.occupancy : nsm;
+    const int sm_mult = ggml_cuda_mmq_stream_k_sm_mult();
+    const int stream_k_blocks = sm_mult > 0
+        ? nsm * sm_mult
+        : (GGML_CUDA_CC_IS_GCN(cc) ? nsm * config.occupancy : nsm);
+    const int eff_blocks = sm_mult > 0 ? stream_k_blocks : nsm;
+    const int tiles_nwaves = (ntiles_dst + eff_blocks - 1) / eff_blocks;
+    const int tiles_efficiency_percent = 100 * ntiles_dst / (eff_blocks*tiles_nwaves);
 
     const int k_chunks = (args.ncols_x + config.K_vram - 1) / config.K_vram;
     // Use tiling when Stream-K is unlikely to improve performance:

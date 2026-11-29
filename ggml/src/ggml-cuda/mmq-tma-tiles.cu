@@ -510,6 +510,10 @@ static int mmq_tma_prewait_tiles_per_cta(const int device, const int grid_x, con
     if (dose_mib <= 0.0) {
         return 0;
     }
+    const int64_t k_blocks = ggml_env_int("GGML_CUDA_L2_WARM_K_BLOCKS");
+    if (k_blocks > 0) {
+        return (int) k_blocks;
+    }
     const auto & dev      = ggml_cuda_info().devices[device];
     const double l2_frac  = ggml_env_float("GGML_CUDA_L2_ISSUE_L2_FRAC");
     const int64_t l2_cap  = dev.l2_bytes > 0 ? (int64_t) (l2_frac * (double) dev.l2_bytes) : (int64_t) (dose_mib * 1024.0 * 1024.0);
@@ -1398,8 +1402,25 @@ static bool mmq_tma_arch_ok(const int device) {
     return cc == GGML_CUDA_CC_BLACKWELL && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_BLACKWELL;
 }
 
+static int mmq_tma_narrow_max() {
+    if (ggml_env_switch("GGML_CUDA_MMQ_TMA_NARROW_LEGACY")) {
+        return 0;
+    }
+    return (int) ggml_env_int("GGML_CUDA_MOE_BANKS_NARROW_MAX");
+}
+
 static bool mmq_tma_narrow_tiles() {
-    return !ggml_env_switch("GGML_CUDA_MMQ_TMA_NARROW_LEGACY");
+    return mmq_tma_narrow_max() > 0;
+}
+
+static int mmq_tma_banks_work_threads() {
+    const int t = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_WORK_THREADS");
+    return t > 0 ? t : 256;
+}
+
+static int mmq_tma_banks_eff_nsm(const int nsm) {
+    const int cap = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_SM_CAP");
+    return cap > 0 ? std::min(nsm, cap) : nsm;
 }
 
 template <int WORDS>
@@ -1656,24 +1677,27 @@ static __global__ void mmq_tma_banks_build_work(
 }
 
 // Persistent Q3_K gate/up + SITU over rotated base and strided bonus slices, sharing y fragments across both banks.
-static __global__ __launch_bounds__(MMQ_TMA_Q3K_NWARPS*WARP_SIZE, 1)
+template <int NWARPS>
+static __global__ __launch_bounds__(NWARPS*WARP_SIZE, 1)
 void mul_mat_q_tma_q3_K_banks_gate_up_situ(
         const __grid_constant__ CUtensorMap map_base,
         const __grid_constant__ CUtensorMap map_bonus,
-        const int4 * GGML_CUDA_RESTRICT q8_tokens,
-        float * GGML_CUDA_RESTRICT glu_base,
-        float * GGML_CUDA_RESTRICT glu_bonus,
-        const mmq_tma_bank_group * GGML_CUDA_RESTRICT groups,
-        const int32_t * GGML_CUDA_RESTRICT slices,
-        const int32_t * GGML_CUDA_RESTRICT meta_counts,
+        const int4 * q8_tokens,
+        float * glu_base,
+        float * glu_bonus,
+        const mmq_tma_bank_group * groups,
+        const int32_t * slices,
+        const int32_t * meta_counts,
         const int n_ff_base, const int n_ff_slice, const uint3 tps_fd,
         const int64_t expert_chunks_base, const int64_t half_chunks_base,
         const int64_t expert_chunks_bonus, const int64_t half_chunks_bonus,
         const float beta, const float lb,
-        const int max_warm_tiles, unsigned int * l2_issue_stop, const bool narrow_tiles) {
+        const int max_warm_tiles, unsigned int * l2_issue_stop, const int narrow_max) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
-    constexpr int NWARPS        = MMQ_TMA_Q3K_NWARPS;
-    constexpr int REDUCE_FLOATS = NWARPS*4*WARP_SIZE;
+    static_assert(NWARPS >= 4, "gate/up epilogue requires at least 4 warps");
+    constexpr int  REDUCE_FLOATS = NWARPS*4*WARP_SIZE;
+    constexpr int  MAX_UPW       = (MMQ_TMA_UNITS + NWARPS - 1) / NWARPS;
+    constexpr bool CACHE_Y       = MAX_UPW <= 3;
 
     extern __shared__ __align__(128) char s_dyn[];
     char *     s_gate   = s_dyn;
@@ -1777,7 +1801,7 @@ void mul_mat_q_tma_q3_K_banks_gate_up_situ(
     uint32_t p0 = 0;
     uint32_t p1 = 0;
     int cached_g = -1;
-    mmq_tma_y_frag yf0, yf1;
+    mmq_tma_y_frag yf_cache[CACHE_Y ? MAX_UPW : 1];
 
     for (int t = t_begin; t < t_end; ++t) {
         const uint2 sr     = fast_div_modulo(t, tps_fd);
@@ -1787,36 +1811,59 @@ void mul_mat_q_tma_q3_K_banks_gate_up_situ(
         const int  g_idx   = sv >> 4;
         const mmq_tma_bank_group grp = groups[g_idx];
         const int  ncols   = grp.ncols;
+        const bool use_narrow = ncols <= narrow_max;
         const int  row0    = (is_b ? (int) sr.y : (sub * tps + (int) sr.y)) * MMQ_TMA_TILE_ROWS;
         const int  n_ff_cur = is_b ? n_ff_slice : n_ff_base;
         float *    dst_cur  = is_b ? glu_bonus : glu_base;
         const int  slot0    = is_b ? grp.bonus_slot0 : grp.base_slot0;
 
-        if (g_idx != cached_g) {
-            mmq_tma_load_y_token_d4(yf0, q8_tokens, grp, warp);
-            mmq_tma_load_y_token_d4(yf1, q8_tokens, grp, warp + NWARPS);
-            cached_g = g_idx;
+        if constexpr (CACHE_Y) {
+            if (g_idx != cached_g) {
+#pragma unroll
+                for (int u = 0; u < MAX_UPW; ++u) {
+                    const int iu = warp + u*NWARPS;
+                    if (iu < MMQ_TMA_UNITS) {
+                        mmq_tma_load_y_token_d4(yf_cache[u], q8_tokens, grp, iu);
+                    }
+                }
+                cached_g = g_idx;
+            }
+        } else {
+            GGML_UNUSED(cached_g);
         }
 
         mmq_tma_mbar_wait(&bar[0], p0);
         p0 ^= 1;
 
         float sum_g[4] = {0.0f};
-        {
-            const char * const xg0[2] = {
-                s_gate + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + warp*MMQ_TMA_UNIT_BYTES,
-                s_gate + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + warp*MMQ_TMA_UNIT_BYTES,
-            };
-            const char * const xg1[2] = {
-                s_gate + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + (warp + NWARPS)*MMQ_TMA_UNIT_BYTES,
-                s_gate + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + (warp + NWARPS)*MMQ_TMA_UNIT_BYTES,
-            };
-            if (narrow_tiles && ncols == 1) {
-                mmq_tma_vec_dot_q3_K<1>(xg0, yf0, sum_g);
-                mmq_tma_vec_dot_q3_K<1>(xg1, yf1, sum_g);
-            } else {
-                mmq_tma_vec_dot_q3_K<8>(xg0, yf0, sum_g);
-                mmq_tma_vec_dot_q3_K<8>(xg1, yf1, sum_g);
+        if constexpr (CACHE_Y) {
+#pragma unroll
+            for (int u = 0; u < MAX_UPW; ++u) {
+                const int iu = warp + u*NWARPS;
+                if (iu < MMQ_TMA_UNITS) {
+                    const char * const xg[2] = {
+                        s_gate + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                        s_gate + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                    };
+                    if (use_narrow && ncols == 1) {
+                        mmq_tma_vec_dot_q3_K<1>(xg, yf_cache[u], sum_g);
+                    } else {
+                        mmq_tma_vec_dot_q3_K<8>(xg, yf_cache[u], sum_g);
+                    }
+                }
+            }
+        } else {
+            for (int iu = warp; iu < MMQ_TMA_UNITS; iu += NWARPS) {
+                mmq_tma_load_y_token_d4(yf_cache[0], q8_tokens, grp, iu);
+                const char * const xg[2] = {
+                    s_gate + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                    s_gate + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                };
+                if (use_narrow && ncols == 1) {
+                    mmq_tma_vec_dot_q3_K<1>(xg, yf_cache[0], sum_g);
+                } else {
+                    mmq_tma_vec_dot_q3_K<8>(xg, yf_cache[0], sum_g);
+                }
             }
         }
         __syncthreads();
@@ -1829,25 +1876,38 @@ void mul_mat_q_tma_q3_K_banks_gate_up_situ(
         p1 ^= 1;
 
         float sum_u[4] = {0.0f};
-        {
-            const char * const xu0[2] = {
-                s_up + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + warp*MMQ_TMA_UNIT_BYTES,
-                s_up + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + warp*MMQ_TMA_UNIT_BYTES,
-            };
-            const char * const xu1[2] = {
-                s_up + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + (warp + NWARPS)*MMQ_TMA_UNIT_BYTES,
-                s_up + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + (warp + NWARPS)*MMQ_TMA_UNIT_BYTES,
-            };
-            if (narrow_tiles && ncols == 1) {
-                mmq_tma_vec_dot_q3_K<1>(xu0, yf0, sum_u);
-                mmq_tma_vec_dot_q3_K<1>(xu1, yf1, sum_u);
-            } else {
-                mmq_tma_vec_dot_q3_K<8>(xu0, yf0, sum_u);
-                mmq_tma_vec_dot_q3_K<8>(xu1, yf1, sum_u);
+        if constexpr (CACHE_Y) {
+#pragma unroll
+            for (int u = 0; u < MAX_UPW; ++u) {
+                const int iu = warp + u*NWARPS;
+                if (iu < MMQ_TMA_UNITS) {
+                    const char * const xu[2] = {
+                        s_up + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                        s_up + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                    };
+                    if (use_narrow && ncols == 1) {
+                        mmq_tma_vec_dot_q3_K<1>(xu, yf_cache[u], sum_u);
+                    } else {
+                        mmq_tma_vec_dot_q3_K<8>(xu, yf_cache[u], sum_u);
+                    }
+                }
+            }
+        } else {
+            for (int iu = warp; iu < MMQ_TMA_UNITS; iu += NWARPS) {
+                mmq_tma_load_y_token_d4(yf_cache[0], q8_tokens, grp, iu);
+                const char * const xu[2] = {
+                    s_up + (lane/4 + 0)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                    s_up + (lane/4 + 8)*MMQ_TMA_ROW_BYTES + iu*MMQ_TMA_UNIT_BYTES,
+                };
+                if (use_narrow && ncols == 1) {
+                    mmq_tma_vec_dot_q3_K<1>(xu, yf_cache[0], sum_u);
+                } else {
+                    mmq_tma_vec_dot_q3_K<8>(xu, yf_cache[0], sum_u);
+                }
             }
         }
 
-        if (narrow_tiles) {
+        if (use_narrow) {
             const int g     = lane >> 2;
             const int t_sub = lane & 3;
             if (2*t_sub < ncols) {
@@ -1881,7 +1941,7 @@ void mul_mat_q_tma_q3_K_banks_gate_up_situ(
             issue_up(t + 1);
         }
 
-        if (narrow_tiles) {
+        if (use_narrow) {
             if (2*warp < ncols) {
                 const int col = 2*warp + (lane >> 4);
                 const int row = lane & 15;
@@ -1918,7 +1978,7 @@ void mul_mat_q_tma_q3_K_banks_gate_up_situ(
 #else
     GGML_UNUSED_VARS(map_base, map_bonus, q8_tokens, glu_base, glu_bonus, groups, slices, meta_counts,
         n_ff_base, n_ff_slice, tps_fd, expert_chunks_base, half_chunks_base, expert_chunks_bonus, half_chunks_bonus,
-        beta, lb, max_warm_tiles, l2_issue_stop, narrow_tiles);
+        beta, lb, max_warm_tiles, l2_issue_stop, narrow_max);
     NO_DEVICE_CODE;
 #endif
 }
@@ -1977,7 +2037,7 @@ static __global__ void quantize_mmq_banks_down_q8_1(
         int4 * GGML_CUDA_RESTRICT src1_q_bonus,
         const mmq_tma_bank_group * GGML_CUDA_RESTRICT groups,
         const int32_t * GGML_CUDA_RESTRICT meta_counts,
-        const int n_ff_base, const int n_ff_slice, const bool narrow_tiles) {
+        const int n_ff_base, const int n_ff_slice, const int narrow_max) {
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
 
@@ -1990,6 +2050,7 @@ static __global__ void quantize_mmq_banks_down_q8_1(
     if (ncols <= 0) {
         return;
     }
+    const bool use_narrow = ncols <= narrow_max;
 
     __shared__ int4 s_q[2][MMQ_FEW_Q8_1_INT4];
     const int tid   = threadIdx.x;
@@ -2010,9 +2071,9 @@ static __global__ void quantize_mmq_banks_down_q8_1(
         __syncthreads();
 
         int4 * dst = src1_q_base + (int64_t(p)*base_units + u0)*MMQ_FEW_Q8_1_INT4;
-        mmq_tma_flush_ds4_unit(s_q[0], dst, tid, ncols, narrow_tiles);
+        mmq_tma_flush_ds4_unit(s_q[0], dst, tid, ncols, use_narrow);
         if (has_u1) {
-            mmq_tma_flush_ds4_unit(s_q[1], dst + MMQ_FEW_Q8_1_INT4, tid, ncols, narrow_tiles);
+            mmq_tma_flush_ds4_unit(s_q[1], dst + MMQ_FEW_Q8_1_INT4, tid, ncols, use_narrow);
         }
         if (u0 + 2 < base_units || grp.bonus_pair >= 0) {
             __syncthreads();
@@ -2028,13 +2089,13 @@ static __global__ void quantize_mmq_banks_down_q8_1(
         __syncthreads();
 
         int4 * dst_b = src1_q_bonus + int64_t(grp.bonus_pair)*MMQ_FEW_Q8_1_INT4;
-        mmq_tma_flush_ds4_unit(s_q[0], dst_b, tid, ncols, narrow_tiles);
+        mmq_tma_flush_ds4_unit(s_q[0], dst_b, tid, ncols, use_narrow);
     }
 }
 
-// Persistent Q4_K/Q5_K down projection over dn_base (16 rows x 2 units) and dn_bonus (32 rows x 1 unit).
-template <ggml_type type, int OCC>
-static __global__ __launch_bounds__(2*WARP_SIZE, OCC)
+// Persistent Q4_K/Q5_K down projection over dn_base (16*WGROUPS rows x 2 units) and dn_bonus (32*WGROUPS rows x 1 unit).
+template <ggml_type type, int NWARPS, int OCC>
+static __global__ __launch_bounds__(NWARPS*WARP_SIZE, OCC)
 void mul_mat_q_tma_q45_K_banks_down(
         const __grid_constant__ CUtensorMap map_base,
         const __grid_constant__ CUtensorMap map_bonus,
@@ -2047,24 +2108,28 @@ void mul_mat_q_tma_q45_K_banks_down(
         const int32_t * meta_counts,
         const int nrows_x, const uint3 sub_tiles_dn,
         const int64_t expert_rows_base, const int64_t expert_rows_bonus,
-        const int max_warm_tiles, unsigned int * l2_issue_stop, const bool narrow_tiles) {
+        const int max_warm_tiles, unsigned int * l2_issue_stop,
+        const int narrow_max, const int nstages) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+    static_assert(NWARPS >= 2 && (NWARPS % 2) == 0, "down kernel warps must be a positive even count");
+    constexpr int WGROUPS       = NWARPS / 2;
     constexpr int UNIT_BYTES    = type == GGML_TYPE_Q4_K ? MMQ_TMA_Q4K_UNIT_BYTES : MMQ_TMA_Q5K_UNIT_BYTES;
-    constexpr int TILE_BYTES    = 32 * UNIT_BYTES;
+    constexpr int GROUP_BYTES   = 32 * UNIT_BYTES;
+    constexpr int TILE_BYTES    = WGROUPS * GROUP_BYTES;
     constexpr int TILE_STRIDE   = ((TILE_BYTES + 127) / 128) * 128;
-    constexpr int REDUCE_FLOATS = 4 * WARP_SIZE;
+    constexpr int REDUCE_FLOATS = WGROUPS * 4 * WARP_SIZE;
 
     extern __shared__ __align__(128) char s_dyn[];
-    char *     s_buf0   = s_dyn;
-    char *     s_buf1   = s_dyn + TILE_STRIDE;
-    uint64_t * bar      = reinterpret_cast<uint64_t *>(s_dyn + 2*TILE_STRIDE);
-    float *    buf_sum0 = reinterpret_cast<float *>(bar + 2);
+    uint64_t * bar      = reinterpret_cast<uint64_t *>(s_dyn + nstages*TILE_STRIDE);
+    float *    buf_sum0 = reinterpret_cast<float *>(bar + nstages);
     float *    buf_sum1 = buf_sum0 + REDUCE_FLOATS;
 
-    const int warp = threadIdx.y;
-    const int lane = threadIdx.x;
-    const int tid  = warp*WARP_SIZE + lane;
-    const int tps  = (int) sub_tiles_dn.z;
+    const int warp  = threadIdx.y;
+    const int wg    = warp >> 1;
+    const int sub_w = warp & 1;
+    const int lane  = threadIdx.x;
+    const int tid   = warp*WARP_SIZE + lane;
+    const int tps   = (int) sub_tiles_dn.z;
 
     if (max_warm_tiles > 0 && tid == 0) {
         const int n_slices    = meta_counts[2];
@@ -2079,11 +2144,11 @@ void mul_mat_q_tma_q45_K_banks_down(
             const int  sub   = (sv >> 1) & 7;
             const mmq_tma_bank_group & grp = groups[sv >> 4];
             if (is_b) {
-                const int yr = (int) (int64_t(grp.bonus_local)*expert_rows_bonus + int64_t(sr.y)*32);
+                const int yr = (int) (int64_t(grp.bonus_local)*expert_rows_bonus + int64_t(sr.y)*(32*WGROUPS));
                 mmq_tma_prefetch_tile(&map_bonus, 0, yr);
             } else {
                 const int rt_full = sub * tps + (int) sr.y;
-                const int yr = (int) (int64_t(grp.expert)*expert_rows_base + int64_t(rt_full)*16);
+                const int yr = (int) (int64_t(grp.expert)*expert_rows_base + int64_t(rt_full)*(16*WGROUPS));
                 mmq_tma_prefetch_tile(&map_base, 0, yr);
             }
         }
@@ -2106,8 +2171,9 @@ void mul_mat_q_tma_q45_K_banks_down(
 
     const uint64_t policy = mmq_tma_evict_first();
     if (tid == 0) {
-        mmq_tma_mbar_init(&bar[0]);
-        mmq_tma_mbar_init(&bar[1]);
+        for (int s = 0; s < nstages; ++s) {
+            mmq_tma_mbar_init(&bar[s]);
+        }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
@@ -2120,29 +2186,33 @@ void mul_mat_q_tma_q45_K_banks_down(
         const mmq_tma_bank_group & grp = groups[sv >> 4];
         mmq_tma_mbar_expect(bar_dst, (uint32_t) TILE_BYTES);
         if (is_b) {
-            const int yr = (int) (int64_t(grp.bonus_local)*expert_rows_bonus + int64_t(sr.y)*32);
+            const int yr = (int) (int64_t(grp.bonus_local)*expert_rows_bonus + int64_t(sr.y)*(32*WGROUPS));
             mmq_tma_load(s_dst, &map_bonus, 0, yr, bar_dst, policy);
         } else {
             const int rt_full = sub * tps + (int) sr.y;
-            const int yr = (int) (int64_t(grp.expert)*expert_rows_base + int64_t(rt_full)*16);
+            const int yr = (int) (int64_t(grp.expert)*expert_rows_base + int64_t(rt_full)*(16*WGROUPS));
             mmq_tma_load(s_dst, &map_base, 0, yr, bar_dst, policy);
         }
     };
 
+    const int prefill_stages = min(nstages - 1, t_end - t_begin);
     if (tid == 0) {
-        issue_tile(t_begin, s_buf0, &bar[0]);
+        for (int s = 0; s < prefill_stages; ++s) {
+            issue_tile(t_begin + s, s_dyn + s*TILE_STRIDE, &bar[s]);
+        }
     }
     __syncthreads();
 
-    uint32_t par0 = 0;
-    uint32_t par1 = 0;
-    int cur = 0;
+    uint32_t par_bits = 0;
+    int slot = 0;
+    int buf_cur = 0;
     int cached_y_key = -1;
     mmq_tma_y_frag yf;
 
     for (int t = t_begin; t < t_end; ++t) {
-        if (tid == 0 && t + 1 < t_end) {
-            issue_tile(t + 1, cur == 0 ? s_buf1 : s_buf0, cur == 0 ? &bar[1] : &bar[0]);
+        if (tid == 0 && t + nstages - 1 < t_end) {
+            const int nxt = (slot + nstages - 1) % nstages;
+            issue_tile(t + nstages - 1, s_dyn + nxt*TILE_STRIDE, &bar[nxt]);
         }
 
         const uint2 sr   = fast_div_modulo(t, sub_tiles_dn);
@@ -2152,13 +2222,14 @@ void mul_mat_q_tma_q45_K_banks_down(
         const int  g_idx = sv >> 4;
         const mmq_tma_bank_group grp = groups[g_idx];
         const int  ncols = grp.ncols;
+        const bool use_narrow = ncols <= narrow_max;
         const int  y_key = (g_idx << 1) | int(is_b);
 
         if (y_key != cached_y_key) {
             const int4 * y_ptr = is_b ?
                 (src1_q_bonus + int64_t(grp.bonus_pair)*MMQ_FEW_Q8_1_INT4) :
-                (src1_q_base  + (int64_t(g_idx)*2 + warp)*MMQ_FEW_Q8_1_INT4);
-            if (narrow_tiles) {
+                (src1_q_base  + (int64_t(g_idx)*2 + sub_w)*MMQ_FEW_Q8_1_INT4);
+            if (use_narrow) {
                 mmq_tma_load_y_cols(yf, y_ptr, ncols);
             } else {
                 mmq_tma_load_y(yf, y_ptr);
@@ -2166,58 +2237,55 @@ void mul_mat_q_tma_q45_K_banks_down(
             cached_y_key = y_key;
         }
 
-        if (cur == 0) {
-            mmq_tma_mbar_wait(&bar[0], par0);
-            par0 ^= 1;
-        } else {
-            mmq_tma_mbar_wait(&bar[1], par1);
-            par1 ^= 1;
-        }
+        mmq_tma_mbar_wait(&bar[slot], (par_bits >> slot) & 1u);
+        par_bits ^= (1u << slot);
 
         float sum[4] = {0.0f};
-        const char * s_cur = cur == 0 ? s_buf0 : s_buf1;
-        float *    buf_sum = cur == 0 ? buf_sum0 : buf_sum1;
+        const char * s_cur = s_dyn + slot*TILE_STRIDE;
+        float *    buf_sum = buf_cur == 0 ? buf_sum0 : buf_sum1;
 
         if (!is_b) {
+            const char * s_wg = s_cur + wg*GROUP_BYTES;
             const char * const xr[2] = {
-                s_cur + (lane/4 + 0)*(2*UNIT_BYTES) + warp*UNIT_BYTES,
-                s_cur + (lane/4 + 8)*(2*UNIT_BYTES) + warp*UNIT_BYTES,
+                s_wg + (lane/4 + 0)*(2*UNIT_BYTES) + sub_w*UNIT_BYTES,
+                s_wg + (lane/4 + 8)*(2*UNIT_BYTES) + sub_w*UNIT_BYTES,
             };
-            if (narrow_tiles && ncols == 1) {
+            if (use_narrow && ncols == 1) {
                 mmq_tma_vec_dot_q45_K<type, 1>(xr, yf, sum);
             } else {
                 mmq_tma_vec_dot_q45_K<type, 8>(xr, yf, sum);
             }
 
-            const int row0 = (sub * tps + (int) sr.y) * 16;
-            if (narrow_tiles) {
+            const int row0 = (sub * tps + (int) sr.y) * (16*WGROUPS) + wg * 16;
+            float * buf_wg = buf_sum + wg*128;
+            if (use_narrow) {
                 const int g     = lane >> 2;
                 const int t_sub = lane & 3;
                 const int p00   = mmq_tma_smem_pos8(2*t_sub + 0, g + 0);
                 const int p08   = mmq_tma_smem_pos8(2*t_sub + 0, g + 8);
                 const int p10   = mmq_tma_smem_pos8(2*t_sub + 1, g + 0);
                 const int p18   = mmq_tma_smem_pos8(2*t_sub + 1, g + 8);
-                if (warp == 1 && 2*t_sub < ncols) {
-                    buf_sum[p00] = sum[0];
-                    buf_sum[p08] = sum[2];
+                if (sub_w == 1 && 2*t_sub < ncols) {
+                    buf_wg[p00] = sum[0];
+                    buf_wg[p08] = sum[2];
                     if (2*t_sub + 1 < ncols) {
-                        buf_sum[p10] = sum[1];
-                        buf_sum[p18] = sum[3];
+                        buf_wg[p10] = sum[1];
+                        buf_wg[p18] = sum[3];
                     }
                 }
                 __syncthreads();
 
-                if (warp == 0) {
+                if (sub_w == 0) {
                     if (2*t_sub < ncols) {
-                        sum[0] += buf_sum[p00];
-                        sum[2] += buf_sum[p08];
-                        buf_sum[p00] = sum[0];
-                        buf_sum[p08] = sum[2];
+                        sum[0] += buf_wg[p00];
+                        sum[2] += buf_wg[p08];
+                        buf_wg[p00] = sum[0];
+                        buf_wg[p08] = sum[2];
                         if (2*t_sub + 1 < ncols) {
-                            sum[1] += buf_sum[p10];
-                            sum[3] += buf_sum[p18];
-                            buf_sum[p10] = sum[1];
-                            buf_sum[p18] = sum[3];
+                            sum[1] += buf_wg[p10];
+                            sum[3] += buf_wg[p18];
+                            buf_wg[p10] = sum[1];
+                            buf_wg[p18] = sum[3];
                         }
                     }
                     __syncwarp();
@@ -2227,22 +2295,22 @@ void mul_mat_q_tma_q45_K_banks_down(
                         const int row = lane & 15;
                         if (col < ncols && row0 + row < nrows_x) {
                             const int pos = (pr << 5) | (lane ^ (pr << 3));
-                            tmp_down_base[int64_t(grp.base_slot0 + col)*nrows_x + row0 + row] = buf_sum[pos];
+                            tmp_down_base[int64_t(grp.base_slot0 + col)*nrows_x + row0 + row] = buf_wg[pos];
                         }
                     }
                 }
             } else {
-                if (warp == 1) {
+                if (sub_w == 1) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        buf_sum[i*WARP_SIZE + lane] = sum[i];
+                        buf_wg[i*WARP_SIZE + lane] = sum[i];
                     }
                 }
                 __syncthreads();
-                if (warp == 0) {
+                if (sub_w == 0) {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        sum[i] += buf_sum[i*WARP_SIZE + lane];
+                        sum[i] += buf_wg[i*WARP_SIZE + lane];
                     }
 #pragma unroll
                     for (int l = 0; l < 4; ++l) {
@@ -2260,15 +2328,15 @@ void mul_mat_q_tma_q45_K_banks_down(
                 s_w + (lane/4 + 0)*UNIT_BYTES,
                 s_w + (lane/4 + 8)*UNIT_BYTES,
             };
-            if (narrow_tiles && ncols == 1) {
+            if (use_narrow && ncols == 1) {
                 mmq_tma_vec_dot_q45_K<type, 1>(xr, yf, sum);
             } else {
                 mmq_tma_vec_dot_q45_K<type, 8>(xr, yf, sum);
             }
 
-            const int row_w = (int) sr.y * 32 + warp * 16;
+            const int row_w = (int) sr.y * (32*WGROUPS) + warp * 16;
             __syncthreads();
-            if (narrow_tiles) {
+            if (use_narrow) {
                 float * bw      = buf_sum + warp*64;
                 const int g     = lane >> 2;
                 const int t_sub = lane & 3;
@@ -2323,14 +2391,15 @@ void mul_mat_q_tma_q45_K_banks_down(
                 }
             }
         }
-        cur ^= 1;
+        slot = (slot + 1 == nstages) ? 0 : (slot + 1);
+        buf_cur ^= 1;
     }
 
     ggml_cuda_pdl_lc();
 #else
     GGML_UNUSED_VARS(map_base, map_bonus, src1_q_base, src1_q_bonus, tmp_down_base, tmp_down_bonus,
         groups, slices, meta_counts, nrows_x, sub_tiles_dn, expert_rows_base, expert_rows_bonus,
-        max_warm_tiles, l2_issue_stop, narrow_tiles);
+        max_warm_tiles, l2_issue_stop, narrow_max, nstages);
     NO_DEVICE_CODE;
 #endif
 }
@@ -2814,9 +2883,22 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
         return false;
     }
 
+    const int req_gu_warps = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_GU_WARPS");
+    const int gu_warps     = req_gu_warps > 0 ? req_gu_warps : MMQ_TMA_Q3K_NWARPS;
+    const int req_dn_warps = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_DN_WARPS");
+    int       dn_warps     = req_dn_warps > 0 ? req_dn_warps : 2;
+    if (dn_warps > 2 && (n_embd % (32 * (dn_warps / 2))) != 0) {
+        dn_warps = 2;
+    }
+    const int dn_wgroups   = dn_warps / 2;
+    const int req_stages   = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_STAGES");
+    const int cta_mult     = (int) ggml_env_int("GGML_CUDA_MOE_BANKS_CTA_MULT");
+    const int work_threads = mmq_tma_banks_work_threads();
+    const int narrow_max   = mmq_tma_narrow_max();
+
     const CUtensorMap * map_gu_base = mmq_tma_map_of(ctx.device, gu_base->data, MMQ_TMA_CHUNK, MMQ_TMA_BOX,
         (int64_t) gu_base->ne[2]*gu_base->nb[2]/MMQ_TMA_CHUNK);
-    const CUtensorMap * map_dn_base = mmq_tma_map_of(ctx.device, dn_base->data, row_bytes_dn_b, MMQ_TMA_TILE_ROWS,
+    const CUtensorMap * map_dn_base = mmq_tma_map_of(ctx.device, dn_base->data, row_bytes_dn_b, 16*dn_wgroups,
         (int64_t) dn_base->ne[2]*dn_base->nb[2]/row_bytes_dn_b);
     if (!map_gu_base || !map_dn_base) {
         return false;
@@ -2826,7 +2908,7 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
     if (has_bonus) {
         map_gu_bonus = mmq_tma_map_of(ctx.device, gu_bonus->data, MMQ_TMA_CHUNK, MMQ_TMA_BOX,
             (int64_t) gu_bonus->ne[2]*gu_bonus->nb[2]/MMQ_TMA_CHUNK);
-        map_dn_bonus = mmq_tma_map_of(ctx.device, dn_bonus->data, row_bytes_dn_n, 32,
+        map_dn_bonus = mmq_tma_map_of(ctx.device, dn_bonus->data, row_bytes_dn_n, 32*dn_wgroups,
             (int64_t) dn_bonus->ne[2]*dn_bonus->nb[2]/row_bytes_dn_n);
         if (!map_gu_bonus || !map_dn_bonus) {
             return false;
@@ -2849,7 +2931,6 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
     const int     n_slices_max = base_slices * npairs_max + npairs_bon_max;
 
     cudaStream_t stream = ctx.stream();
-    const bool narrow_tiles = mmq_tma_narrow_tiles();
 
     ggml_cuda_pool_alloc<mmq_tma_bank_group> groups(ctx.pool(), (size_t) npairs_max);
     ggml_cuda_pool_alloc<int32_t>            slices(ctx.pool(), (size_t) n_slices_max);
@@ -2869,7 +2950,7 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
     // 1. Build unified expert groups, slice schedule, and compact slot maps from ids.
     const uint3 n_used_fd = init_fastdiv_values((uint32_t) n_used);
     {
-        const ggml_cuda_kernel_launch_params p_work(dim3(1, 1, 1), dim3(256, 1, 1), 0, stream);
+        const ggml_cuda_kernel_launch_params p_work(dim3(1, 1, 1), dim3((unsigned) work_threads, 1, 1), 0, stream);
         ggml_cuda_kernel_launch(mmq_tma_banks_build_work, p_work,
             (const int32_t *) ids->data, groups.get(), slices.get(), base_slot_map, bonus_slot_map, meta_counts,
             (int) n_entries, n_used_fd, (int64_t) (ids->nb[1]/sizeof(int32_t)),
@@ -2885,29 +2966,42 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
     }
 
     // 3. Persistent Q3_K gate/up + SITU over base and bonus slices.
-    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const auto & dev     = ggml_cuda_info().devices[ctx.device];
+    const int    nsm     = dev.nsm;
+    const int    eff_nsm = mmq_tma_banks_eff_nsm(nsm);
     {
-        constexpr size_t smem_gu = (size_t) (2*MMQ_TMA_TILE_STRIDE) + 2*sizeof(uint64_t) +
-            (size_t) (2*MMQ_TMA_Q3K_NWARPS*4*WARP_SIZE)*sizeof(float);
-        static std::atomic<int> max_smem_banks_gu[GGML_CUDA_MAX_DEVICES];
-        mmq_tma_ensure_smem(ctx.device, mul_mat_q_tma_q3_K_banks_gate_up_situ, max_smem_banks_gu, smem_gu);
+        const int   tps_gu       = (int) (n_ff_slice / MMQ_TMA_TILE_ROWS);
+        const uint3 tps_gu_fd    = init_fastdiv_values((uint32_t) tps_gu);
+        const int   max_tiles_gu = n_slices_max * tps_gu;
+        const int   gu_mult      = cta_mult > 0 ? cta_mult : 1;
+        const int   grid_gu      = std::max(1, std::min(eff_nsm * gu_mult, max_tiles_gu));
+        const int   warm_gu      = mmq_tma_prewait_tiles_per_cta(ctx.device, grid_gu, 2*MMQ_TMA_TILE_BYTES, true, (int) n_experts);
 
-        const int tps_gu       = (int) (n_ff_slice / MMQ_TMA_TILE_ROWS);
-        const uint3 tps_gu_fd  = init_fastdiv_values((uint32_t) tps_gu);
-        const int max_tiles_gu = n_slices_max * tps_gu;
-        const int grid_gu      = std::max(1, std::min(nsm, max_tiles_gu));
-        const int warm_gu      = mmq_tma_prewait_tiles_per_cta(ctx.device, grid_gu, 2*MMQ_TMA_TILE_BYTES, true, (int) n_experts);
-        const ggml_cuda_kernel_launch_params p_gu(
-            dim3((unsigned) grid_gu, 1, 1), dim3(WARP_SIZE, MMQ_TMA_Q3K_NWARPS, 1), smem_gu, stream);
-        ggml_cuda_kernel_launch(mul_mat_q_tma_q3_K_banks_gate_up_situ, p_gu,
-            *map_gu_base, *map_gu_bonus, (const int4 *) q8_tokens.get(),
-            glu_base.get(), has_bonus ? glu_bonus.get() : (float *) nullptr,
-            (const mmq_tma_bank_group *) groups.get(), (const int32_t *) slices.get(), (const int32_t *) meta_counts,
-            (int) n_ff_base, (int) n_ff_slice, tps_gu_fd,
-            (int64_t) (gu_base->nb[2]/MMQ_TMA_CHUNK), (int64_t) (n_ff_base*MMQ_TMA_ROW_BYTES/MMQ_TMA_CHUNK),
-            has_bonus ? (int64_t) (gu_bonus->nb[2]/MMQ_TMA_CHUNK) : 0,
-            has_bonus ? (int64_t) (n_ff_slice*MMQ_TMA_ROW_BYTES/MMQ_TMA_CHUNK) : 0,
-            situ_beta, situ_lb, warm_gu, ctx.l2_issue_stop.ptr, narrow_tiles);
+        auto launch_gu = [&](auto warps_tag) {
+            constexpr int NW = decltype(warps_tag)::value;
+            constexpr size_t smem_gu = (size_t) (2*MMQ_TMA_TILE_STRIDE) + 2*sizeof(uint64_t) +
+                (size_t) (2*NW*4*WARP_SIZE)*sizeof(float);
+            static std::atomic<int> max_smem_banks_gu[GGML_CUDA_MAX_DEVICES];
+            mmq_tma_ensure_smem(ctx.device, mul_mat_q_tma_q3_K_banks_gate_up_situ<NW>, max_smem_banks_gu, smem_gu);
+            const ggml_cuda_kernel_launch_params p_gu(
+                dim3((unsigned) grid_gu, 1, 1), dim3(WARP_SIZE, NW, 1), smem_gu, stream);
+            ggml_cuda_kernel_launch(mul_mat_q_tma_q3_K_banks_gate_up_situ<NW>, p_gu,
+                *map_gu_base, *map_gu_bonus, (const int4 *) q8_tokens.get(),
+                glu_base.get(), has_bonus ? glu_bonus.get() : (float *) nullptr,
+                (const mmq_tma_bank_group *) groups.get(), (const int32_t *) slices.get(), (const int32_t *) meta_counts,
+                (int) n_ff_base, (int) n_ff_slice, tps_gu_fd,
+                (int64_t) (gu_base->nb[2]/MMQ_TMA_CHUNK), (int64_t) (n_ff_base*MMQ_TMA_ROW_BYTES/MMQ_TMA_CHUNK),
+                has_bonus ? (int64_t) (gu_bonus->nb[2]/MMQ_TMA_CHUNK) : 0,
+                has_bonus ? (int64_t) (n_ff_slice*MMQ_TMA_ROW_BYTES/MMQ_TMA_CHUNK) : 0,
+                situ_beta, situ_lb, warm_gu, ctx.l2_issue_stop.ptr, narrow_max);
+        };
+        switch (gu_warps) {
+            case  4: launch_gu(std::integral_constant<int,  4>{}); break;
+            case  6: launch_gu(std::integral_constant<int,  6>{}); break;
+            case  8: launch_gu(std::integral_constant<int,  8>{}); break;
+            case 18: launch_gu(std::integral_constant<int, 18>{}); break;
+            default: launch_gu(std::integral_constant<int,  9>{}); break;
+        }
     }
 
     // 4. Quantize glu_base and glu_bonus in DS4 layout for down TMA.
@@ -2917,59 +3011,69 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
             (const float *) glu_base.get(), has_bonus ? (const float *) glu_bonus.get() : (const float *) nullptr,
             src1_q_base.get(), has_bonus ? src1_q_bonus.get() : (int4 *) nullptr,
             (const mmq_tma_bank_group *) groups.get(), (const int32_t *) meta_counts,
-            (int) n_ff_base, (int) n_ff_slice, narrow_tiles);
+            (int) n_ff_base, (int) n_ff_slice, narrow_max);
     }
 
     // 5. Persistent Q4_K/Q5_K down projection over dn_base and dn_bonus slices.
     {
-        const int tps_dn      = (int) (n_embd / 32);
-        const uint3 tps_dn_fd = init_fastdiv_values((uint32_t) tps_dn);
-        const int max_tiles_dn = n_slices_max * tps_dn;
-        const int tile_bytes_dn  = 32 * unit_bytes_dn;
-        const int tile_stride_dn = ((tile_bytes_dn + 127) / 128) * 128;
-        const size_t smem_dn = (size_t) (2*tile_stride_dn) + 2*sizeof(uint64_t) + (size_t) (2*4*WARP_SIZE)*sizeof(float);
+        const int   tps_dn         = (int) (n_embd / (32 * dn_wgroups));
+        const uint3 tps_dn_fd      = init_fastdiv_values((uint32_t) tps_dn);
+        const int   max_tiles_dn   = n_slices_max * tps_dn;
+        const int   tile_bytes_dn  = 32 * dn_wgroups * unit_bytes_dn;
+        const int   tile_stride_dn = ((tile_bytes_dn + 127) / 128) * 128;
+        int nstages = req_stages > 0 ? req_stages : 2;
+        while (nstages > 2) {
+            const size_t need = (size_t) (nstages * tile_stride_dn) + (size_t) nstages * sizeof(uint64_t) +
+                (size_t) (2 * dn_wgroups * 4 * WARP_SIZE) * sizeof(float);
+            if (need <= dev.smpbo) {
+                break;
+            }
+            --nstages;
+        }
+        const size_t smem_dn = (size_t) (nstages * tile_stride_dn) + (size_t) nstages * sizeof(uint64_t) +
+            (size_t) (2 * dn_wgroups * 4 * WARP_SIZE) * sizeof(float);
 
+        auto launch_dn = [&](auto type_tag, auto warps_tag, auto occ_tag) {
+            constexpr ggml_type T   = decltype(type_tag)::value;
+            constexpr int       NW  = decltype(warps_tag)::value;
+            constexpr int       OCC = decltype(occ_tag)::value;
+            static std::atomic<int> max_smem_dn[GGML_CUDA_MAX_DEVICES];
+            mmq_tma_ensure_smem(ctx.device, mul_mat_q_tma_q45_K_banks_down<T, NW, OCC>, max_smem_dn, smem_dn);
+            const int smem_occ = std::max(1, (int) ((100 * 1024) / (smem_dn + 1024)));
+            const int eff_occ  = cta_mult > 0 ? cta_mult : std::min(OCC, smem_occ);
+            const int grid_dn  = std::max(1, std::min(eff_nsm * eff_occ, max_tiles_dn));
+            const int warm_dn  = mmq_tma_prewait_tiles_per_cta(ctx.device, grid_dn, tile_bytes_dn, true, (int) n_experts);
+            const ggml_cuda_kernel_launch_params p_dn(
+                dim3((unsigned) grid_dn, 1, 1), dim3(WARP_SIZE, NW, 1), smem_dn, stream);
+            ggml_cuda_kernel_launch(mul_mat_q_tma_q45_K_banks_down<T, NW, OCC>, p_dn,
+                *map_dn_base, *map_dn_bonus,
+                (const int4 *) src1_q_base.get(), has_bonus ? (const int4 *) src1_q_bonus.get() : (const int4 *) nullptr,
+                tmp_down_base.get(), has_bonus ? tmp_down_bonus.get() : (float *) nullptr,
+                (const mmq_tma_bank_group *) groups.get(), (const int32_t *) slices.get(), (const int32_t *) meta_counts,
+                (int) n_embd, tps_dn_fd,
+                (int64_t) (dn_base->nb[2]/row_bytes_dn_b),
+                has_bonus ? (int64_t) (dn_bonus->nb[2]/row_bytes_dn_n) : 0,
+                warm_dn, ctx.l2_issue_stop.ptr, narrow_max, nstages);
+        };
+        auto dispatch_dn = [&](auto type_tag) {
+            constexpr ggml_type T = decltype(type_tag)::value;
+            switch (dn_warps) {
+                case 4:  launch_dn(type_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}); break;
+                case 8:  launch_dn(type_tag, std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{}); break;
+                default: launch_dn(type_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, mmq_tma_q45_occ<T, 2>()>{}); break;
+            }
+        };
         if (dn_base->type == GGML_TYPE_Q4_K) {
-            constexpr int occ_q4 = mmq_tma_q45_occ<GGML_TYPE_Q4_K, 2>();
-            static std::atomic<int> max_smem_dn_q4[GGML_CUDA_MAX_DEVICES];
-            mmq_tma_ensure_smem(ctx.device, mul_mat_q_tma_q45_K_banks_down<GGML_TYPE_Q4_K, occ_q4>, max_smem_dn_q4, smem_dn);
-            const int grid_dn = std::max(1, std::min(nsm * occ_q4, max_tiles_dn));
-            const int warm_dn = mmq_tma_prewait_tiles_per_cta(ctx.device, grid_dn, tile_bytes_dn, true, (int) n_experts);
-            const ggml_cuda_kernel_launch_params p_dn(
-                dim3((unsigned) grid_dn, 1, 1), dim3(WARP_SIZE, 2, 1), smem_dn, stream);
-            ggml_cuda_kernel_launch(mul_mat_q_tma_q45_K_banks_down<GGML_TYPE_Q4_K, occ_q4>, p_dn,
-                *map_dn_base, *map_dn_bonus,
-                (const int4 *) src1_q_base.get(), has_bonus ? (const int4 *) src1_q_bonus.get() : (const int4 *) nullptr,
-                tmp_down_base.get(), has_bonus ? tmp_down_bonus.get() : (float *) nullptr,
-                (const mmq_tma_bank_group *) groups.get(), (const int32_t *) slices.get(), (const int32_t *) meta_counts,
-                (int) n_embd, tps_dn_fd,
-                (int64_t) (dn_base->nb[2]/row_bytes_dn_b),
-                has_bonus ? (int64_t) (dn_bonus->nb[2]/row_bytes_dn_n) : 0,
-                warm_dn, ctx.l2_issue_stop.ptr, narrow_tiles);
+            dispatch_dn(std::integral_constant<ggml_type, GGML_TYPE_Q4_K>{});
         } else {
-            constexpr int occ_q5 = mmq_tma_q45_occ<GGML_TYPE_Q5_K, 2>();
-            static std::atomic<int> max_smem_dn_q5[GGML_CUDA_MAX_DEVICES];
-            mmq_tma_ensure_smem(ctx.device, mul_mat_q_tma_q45_K_banks_down<GGML_TYPE_Q5_K, occ_q5>, max_smem_dn_q5, smem_dn);
-            const int grid_dn = std::max(1, std::min(nsm * occ_q5, max_tiles_dn));
-            const int warm_dn = mmq_tma_prewait_tiles_per_cta(ctx.device, grid_dn, tile_bytes_dn, true, (int) n_experts);
-            const ggml_cuda_kernel_launch_params p_dn(
-                dim3((unsigned) grid_dn, 1, 1), dim3(WARP_SIZE, 2, 1), smem_dn, stream);
-            ggml_cuda_kernel_launch(mul_mat_q_tma_q45_K_banks_down<GGML_TYPE_Q5_K, occ_q5>, p_dn,
-                *map_dn_base, *map_dn_bonus,
-                (const int4 *) src1_q_base.get(), has_bonus ? (const int4 *) src1_q_bonus.get() : (const int4 *) nullptr,
-                tmp_down_base.get(), has_bonus ? tmp_down_bonus.get() : (float *) nullptr,
-                (const mmq_tma_bank_group *) groups.get(), (const int32_t *) slices.get(), (const int32_t *) meta_counts,
-                (int) n_embd, tps_dn_fd,
-                (int64_t) (dn_base->nb[2]/row_bytes_dn_b),
-                has_bonus ? (int64_t) (dn_bonus->nb[2]/row_bytes_dn_n) : 0,
-                warm_dn, ctx.l2_issue_stop.ptr, narrow_tiles);
+            dispatch_dn(std::integral_constant<ggml_type, GGML_TYPE_Q5_K>{});
         }
     }
 
     // 6. Deterministic slot-order weighted sum combining base and bonus partials.
     {
-        const dim3 sum_grid((unsigned) ((n_embd/4 + 255)/256), (unsigned) n_tokens, 1);
-        const ggml_cuda_kernel_launch_params p_sum(sum_grid, dim3(256, 1, 1), 0, stream);
+        const dim3 sum_grid((unsigned) ((n_embd/4 + work_threads - 1)/work_threads), (unsigned) n_tokens, 1);
+        const ggml_cuda_kernel_launch_params p_sum(sum_grid, dim3((unsigned) work_threads, 1, 1), 0, stream);
         ggml_cuda_kernel_launch(mmq_tma_banks_weighted_sum_kernel, p_sum,
             (const float *) tmp_down_base.get(), has_bonus ? (const float *) tmp_down_bonus.get() : (const float *) nullptr,
             (const int32_t *) base_slot_map, (const int32_t *) bonus_slot_map,
