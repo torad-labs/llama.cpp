@@ -227,7 +227,7 @@ param = [
   { name = "LLAMA_STATE_RESTORE_ASYNC", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", output = "same", about = "slot state is restored off the decode thread" },
   { name = "LLAMA_STATE_SAVE_ASYNC", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", output = "same", about = "slot state is saved off the decode thread" },
 
-  # ---- Shared: llama-server flags (52)
+  # ---- Shared: llama-server flags (55)
   { name = "--threads", available = true, set = "cli", type = "int", default = -1, kind = "knob", scope = "shared", layer = "common", about = "CPU threads for generation (-1: chosen from the cores)" },
   { name = "--threads-batch", available = true, set = "cli", type = "int", default = -1, kind = "knob", scope = "shared", layer = "common", about = "CPU threads for prompts and batches (-1: as --threads)" },
   { name = "--threads-http", available = true, set = "cli", type = "int", default = -1, kind = "knob", scope = "shared", layer = "server", about = "threads that serve HTTP requests" },
@@ -273,6 +273,7 @@ param = [
   { name = "--cache-prompt", available = true, set = "cli", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", about = "a slot keeps its prompt's cells for the next request" },
   { name = "--cache-reuse", available = true, set = "cli", type = "int", default = 0, kind = "knob", scope = "shared", layer = "server", about = "smallest chunk reused from the cache by shifting cells (0: off)" },
   { name = "--prefix-cache-pins", available = true, set = "cli", type = "int", default = 0, kind = "knob", scope = "shared", layer = "server", launcher = "--prefix-cache-pins", about = "maximum persistent shared prefixes in the host prompt cache (0: off)" },
+  { name = "--kv-unified-growth-reserve", available = true, set = "cli", type = "int", default = 16384, min = 0, kind = "knob", scope = "shared", layer = "server", about = "most cells a unified-pool admission keeps for each request's generated tokens (0: one row)" },
   { name = "--slot-idle-offload", available = true, set = "cli", type = "int", default = 0, kind = "knob", scope = "shared", layer = "server", launcher = "--slot-idle-offload", about = "idle seconds before offloading a slot to the host prompt cache (0: off)" },
   { name = "--cache-ram", available = true, set = "cli", type = "int", default = 8192, kind = "knob", scope = "shared", layer = "server", launcher = "--cache-ram", about = "host prompt cache in MiB (-1: no limit, 0: off)" },
   { name = "--cache-idle-slots", available = true, set = "cli", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", about = "idle slots are saved to the prompt cache when a task needs room" },

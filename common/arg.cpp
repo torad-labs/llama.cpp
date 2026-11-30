@@ -1726,6 +1726,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_PREFIX_CACHE_PINS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--kv-unified-growth-reserve"}, "N",
+        string_format("with --kv-unified, admit a request only if the pool keeps, for it and for every running request, "
+            "room for its remaining generated tokens up to N each, so a running stream is never cut for room "
+            "(default: %d, 0 = one row each)", params.kv_unified_growth_reserve),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-unified-growth-reserve must be non-negative");
+            }
+            params.kv_unified_growth_reserve = value;
+        }
+    ).set_env("LLAMA_ARG_KV_UNIFIED_GROWTH_RESERVE").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--slot-idle-offload"}, "SECONDS",
         string_format("move an idle slot to the host prompt cache after SECONDS (requires --kv-unified and --cache-ram; default: %d, 0 = off)",
             params.slot_idle_offload),

@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <list>
 #include <map>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -183,6 +184,16 @@ struct server_task {
     int id_target = -1;
     int id_slot   = -1;
     bool deferred_need_children = false; // parent pinned to a free slot waiting for child slots
+
+    // Set on every task of one streaming HTTP response that carries more than one of them (several prompts, or
+    // n_cmpl choices): one error ends the whole response, so pool pressure is judged for the response, not for
+    // each task [kv-unified-growth-reserve]. Left unset for a response that is one object, where an error
+    // replaces it and nothing was delivered.
+    int id_request = -1;
+
+    // true once any task of this response has sent a token. Shared, so it still reads true after the task that
+    // sent it has released its slot.
+    std::shared_ptr<std::atomic<bool>> response_sent_tokens;
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;

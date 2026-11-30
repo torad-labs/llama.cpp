@@ -454,9 +454,12 @@ def test_completion_unified(n_ctx, n_slots, n_predict_vals, expected_success):
     results = parallel_function_calls(tasks)
     for res, n_predict, expect_ok in zip(results, n_predict_vals, expected_success):
         if expect_ok:
-            # the pool is aborted as a whole, so a request that fits on its own
-            # is still dropped when the slots overlap, and it says so explicitly
+            # a request that fits on its own can still be refused when the others' growth leaves it no room, and
+            # it says so explicitly: up front and retryable when admission keeps room for that growth, or when
+            # the pool is aborted as a whole
             assert res.status_code == 200 or (
+                res.status_code == 503 and res.body["error"]["type"] == "pool_pressure_error"
+            ) or (
                 res.status_code == 500
                 and "context size has been exceeded" in res.body["error"]["message"].lower()
             )
