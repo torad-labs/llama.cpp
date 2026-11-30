@@ -3312,7 +3312,11 @@ private:
 
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
-            bool use_backend_sampling = task.params.sampling.backend_sampling;
+            const bool candidates_enabled = !common_output_candidates_legacy();
+            static const bool compact_greedy = ggml_env_switch("LLAMA_INKLING2_COMPACT_GREEDY");
+            const bool compact_verify = compact_greedy && candidates_enabled && slot.can_speculate() &&
+                    llama_supports_seq_greedy_candidates(ctx_tgt);
+            bool use_backend_sampling = task.params.sampling.backend_sampling && !compact_verify;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
@@ -3346,16 +3350,16 @@ private:
             // the chain reads on the CPU, a penalty window before its top-k included (common_sampler_n_candidates), so
             // no row is gathered or copied whole and no sampler graph is built a row. One k a context: the largest a
             // slot has asked for. LLAMA_OUTPUT_CANDIDATES_LEGACY=1: off
-            const bool candidates_enabled = !common_output_candidates_legacy();
-            int32_t n_cand = candidates_enabled ? common_sampler_n_candidates(slot.smpl.get()) : 0;
-            slot.cand_rows = !slot.backend_sampler && n_cand > 0 && n_cand <= cand_k_max && !need_pre_sample_logits &&
-                pull_k.empty() && !lens_on && common_sampler_backend_passive(slot.smpl.get());
-            static const bool compact_greedy = ggml_env_switch("LLAMA_INKLING2_COMPACT_GREEDY");
-            const int32_t n_greedy = compact_greedy && candidates_enabled && !slot.backend_sampler && !slot.cand_rows &&
-                    !slot.can_speculate() && !need_pre_sample_logits && pull_k.empty() && !lens_on &&
-                    common_sampler_backend_passive(slot.smpl.get()) ? common_sampler_n_greedy_candidates(slot.smpl.get()) : 0;
+            const bool can_cut = candidates_enabled && !slot.backend_sampler && !need_pre_sample_logits &&
+                    pull_k.empty() && !lens_on && common_sampler_backend_passive(slot.smpl.get());
+            const bool synthetic = slot.can_speculate() && !common_speculative_get_synth_probs(spec.get()).empty();
+            const int32_t n_greedy = compact_greedy && can_cut && !synthetic ?
+                    common_sampler_n_greedy_candidates(slot.smpl.get()) : 0;
             const bool greedy = n_greedy > 0 && n_greedy <= cand_k_max &&
                     llama_set_seq_greedy_candidates(ctx_tgt, slot.id);
+            // Speculative Inkling slots use exact compact greedy or whole rows, not a truncated distribution.
+            int32_t n_cand = can_cut && !compact_verify && !greedy ? common_sampler_n_candidates(slot.smpl.get()) : 0;
+            slot.cand_rows = n_cand > 0 && n_cand <= cand_k_max;
             const float pure_temp = candidates_enabled && !slot.backend_sampler && !slot.cand_rows && !greedy &&
                     !slot.can_speculate() && !need_pre_sample_logits && pull_k.empty() && !lens_on &&
                     common_sampler_backend_passive(slot.smpl.get()) ? common_sampler_pure_temp(slot.smpl.get()) : 0.0f;
@@ -3376,7 +3380,7 @@ private:
                 llama_set_output_candidates(ctx_tgt, cand_k);
             }
 
-            if (!slot.backend_sampler && !slot.cand_rows && top_k > 0 && pre_probs_in_k && pull_k.empty() && !lens_on &&
+            if (!compact_verify && !slot.backend_sampler && !slot.cand_rows && top_k > 0 && pre_probs_in_k && pull_k.empty() && !lens_on &&
                     common_sampler_backend_passive(slot.smpl.get())) {
                 slot.smpl_top_k.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
                 if (need_pre_sample_logits) {
@@ -7274,7 +7278,7 @@ private:
                 }
                 verify.results[slot.id].smpl_save.reset(common_sampler_clone(slot.smpl.get()));
             }
-            if (!parallel || slot.backend_sampler || slot.cand_rows || slot.task->params.sampling.n_probs > 0 ||
+            if (!parallel || slot.backend_sampler || slot.task->params.sampling.n_probs > 0 ||
                     (slot.use_spec_rejection() && slot.spec_is_replay)) {
                 continue;
             }
@@ -7284,7 +7288,7 @@ private:
             seq.draft       = &slot.spec_draft;
             seq.n_remaining = slot.n_remaining();
             seq.draft_q     = reject ? &slot.spec_draft_q : nullptr;
-            seq.rows.reserve(slot.spec_i_batch.size());
+            seq.rows.reserve(common_speculative_n_check(seq.draft->size(), seq.n_remaining) + 1);
             verify.ids.push_back(slot.id);
             verify.seqs.push_back(std::move(seq));
         }
@@ -7303,14 +7307,17 @@ private:
             const auto & slot = slots[ids[i]];
             auto & seq = seqs[i];
             const bool passive = common_sampler_backend_passive(seq.smpl);
-            for (const auto idx : slot.spec_i_batch) {
-                const auto row = llama_get_sampling_row_ith(ctx_tgt, idx - off);
-                if (!row.logits || row.token != LLAMA_TOKEN_NULL || (!passive && row.sampled_logits != nullptr)) {
+            const size_t n_check = common_speculative_n_check(seq.draft->size(), seq.n_remaining);
+            GGML_ASSERT(slot.spec_i_batch.size() == seq.draft->size() + 1);
+            for (size_t j = 0; j <= n_check; ++j) {
+                const auto row = llama_get_sampling_row_ith(ctx_tgt, slot.spec_i_batch[j] - off);
+                const bool compact = row.greedy_candidates && passive && !seq.draft_q;
+                if ((!row.logits && !compact) || row.token != LLAMA_TOKEN_NULL) {
                     break;
                 }
                 seq.rows.push_back(row);
             }
-            if (seq.rows.size() != seq.draft->size() + 1) {
+            if (seq.rows.size() != n_check + 1) {
                 continue;
             }
             n_rows += seq.rows.size();

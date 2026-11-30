@@ -2307,10 +2307,14 @@ void llama_context::set_seq_candidates(llama_seq_id seq_id, bool enable) {
     }
 }
 
-bool llama_context::set_seq_greedy_candidates(llama_seq_id seq_id) {
+bool llama_context::supports_seq_greedy_candidates() const {
     const float cap = model.hparams.f_final_logit_softcapping;
-    if (model.arch != LLM_ARCH_INKLING2 || cparams.n_logits_parts <= 1 || cparams.embeddings ||
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || !(cap > 0.0f && std::isfinite(cap))) {
+    return model.arch == LLM_ARCH_INKLING2 && cparams.n_logits_parts > 1 && !cparams.embeddings &&
+            cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && cap > 0.0f && std::isfinite(cap);
+}
+
+bool llama_context::set_seq_greedy_candidates(llama_seq_id seq_id) {
+    if (!supports_seq_greedy_candidates()) {
         return false;
     }
     cand.seqs[seq_id] = candidates_info::SEQ_GREEDY;
@@ -4211,6 +4215,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             rows_whole = false;
             rows_cand  = true;
             const bool compact_only = model.arch == LLM_ARCH_INKLING2 && !t_logits;
+            uint32_t n_greedy = 0;
             uint32_t row = n_outputs_prev;
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 if (!ubatch.output[i]) {
@@ -4230,6 +4235,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     res->t_draft_draw ? candidates_info::ROW_DSPARK_DRAW :
                     res->t_logits_draft ? candidates_info::ROW_DRAFT_RECORDS : candidates_info::ROW_RECORDS;
                 rows_whole |= !as_cand;
+                n_greedy += is_greedy;
+            }
+            if (n_greedy > 0) {
+                static const int rows = ggml_ledger_slot("spec.compact.rows");
+                static const int bytes = ggml_ledger_slot("spec.compact.record_bytes");
+                ggml_ledger_add(rows, n_greedy);
+                ggml_ledger_add(bytes, (int64_t) n_greedy*cand.n_record*sizeof(int64_t));
+                if (rows_whole) {
+                    static const int mixed = ggml_ledger_slot("spec.compact.mixed_ubatches");
+                    ggml_ledger_add(mixed, 1);
+                }
             }
 
             ggml_backend_t backend_cand = ggml_backend_sched_get_tensor_backend(sched_res, t_cand);
@@ -7383,6 +7399,10 @@ void llama_set_output_candidates(llama_context * ctx, int32_t k) {
 
 void llama_set_seq_candidates(llama_context * ctx, llama_seq_id seq_id, bool enable) {
     ctx->set_seq_candidates(seq_id, enable);
+}
+
+bool llama_supports_seq_greedy_candidates(const llama_context * ctx) {
+    return ctx->supports_seq_greedy_candidates();
 }
 
 bool llama_set_seq_greedy_candidates(llama_context * ctx, llama_seq_id seq_id) {

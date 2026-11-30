@@ -1314,6 +1314,8 @@ extern "C" {
     LLAMA_API void llama_set_output_candidates(struct llama_context * ctx, int32_t k);
     LLAMA_API void llama_set_seq_candidates(struct llama_context * ctx, llama_seq_id seq_id, bool enable);
 
+    LLAMA_API bool llama_supports_seq_greedy_candidates(const struct llama_context * ctx);
+
     // Mark a sequence for strict greedy sampling from a bounded shortlist. Returns false if the context does not
     // support it. A batch uses the compact head only when every output sequence has opted in.
     LLAMA_API bool llama_set_seq_greedy_candidates(struct llama_context * ctx, llama_seq_id seq_id);

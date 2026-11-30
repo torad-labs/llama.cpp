@@ -351,6 +351,7 @@ public:
 
     void set_output_candidates(int32_t k);
     void set_seq_candidates(llama_seq_id seq_id, bool enable);
+    bool supports_seq_greedy_candidates() const;
     bool set_seq_greedy_candidates(llama_seq_id seq_id);
     bool set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_t seed);
     void set_seq_sample_seed(llama_seq_id seq_id, uint32_t seed);
