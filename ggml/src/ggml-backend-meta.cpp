@@ -4076,6 +4076,7 @@ struct ggml_backend_meta_context {
         ggml_backend_graph_capturable_t          graph_capturable     = nullptr;
         ggml_backend_capture_begin_t             begin                = nullptr;
         ggml_backend_capture_end_t               end                  = nullptr;
+        ggml_backend_capture_end_ranked_t        end_ranked           = nullptr;
         ggml_backend_capture_no_memory_t         no_memory            = nullptr; // null: a capture is never put off
         ggml_backend_capture_launch_t            launch               = nullptr;
         ggml_backend_capture_free_t              free                 = nullptr;
@@ -4273,6 +4274,10 @@ struct ggml_backend_meta_context {
         auto gen = capture.generations.find(parent);
         if (gen == capture.generations.end()) {
             return;
+        }
+        if (trace_graphs) {
+            GGML_LOG_INFO("graph_trace layer=meta event=retire context=%p uid=%llu parent_uid=%llu fragments=%zu\n",
+                (void *) this, (unsigned long long) uid_cgraph, (unsigned long long) parent, gen->second.fragments.size());
         }
         for (uint64_t retired_uid : gen->second.fragments) {
             if (uid == retired_uid) {
@@ -4547,6 +4552,8 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_capturable");
             capture.begin  = (ggml_backend_capture_begin_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_begin");
             capture.end    = (ggml_backend_capture_end_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_end");
+            capture.end_ranked = (ggml_backend_capture_end_ranked_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_end_ranked");
             capture.no_memory = (ggml_backend_capture_no_memory_t)
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_no_memory");
             capture.launch = (ggml_backend_capture_launch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_launch");
@@ -5728,7 +5735,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             // turn, four devices' executables of a target decode took 40 ms of host (Nov 10, 2026 box trace)
             std::vector<void *> execs(n_backends);
             backend_ctx->device_run([&](size_t j) {
-                execs[j] = cap.end(backend_ctx->backend_configs[j].backend);
+                auto * rank_backend = backend_ctx->backend_configs[j].backend;
+                execs[j] = cap.end_ranked ? cap.end_ranked(rank_backend, (int) j, cgraph->uid_parent, cgraph->uid) :
+                    cap.end(rank_backend);
             });
             bool captured = true;
             for (size_t j = 0; j < n_backends; j++) {

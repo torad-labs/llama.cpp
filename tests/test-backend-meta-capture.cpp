@@ -17,6 +17,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-ledger.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 #if __has_include(<nvtx3/nvToolsExt.h>)
@@ -66,6 +68,8 @@ struct log_counts {
     bool p2p_unsupported = false;
     bool p2p_failed = false;
     bool capture_details = false;
+    uint64_t replay_uid = 0;
+    uint64_t retire_uid = 0;
 };
 
 static void log_cb(ggml_log_level level, const char * text, void * user_data) {
@@ -73,6 +77,14 @@ static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     if (strstr(text, "captured LL collective + HC_POST") != nullptr) { counts->hc_fused++; }
     if (strstr(text, "layer=meta event=capture ") != nullptr) {
         counts->captures++;
+    }
+    if (strstr(text, "layer=meta event=replay ") != nullptr) {
+        const char * uid = strstr(text, " uid=");
+        if (uid) { counts->replay_uid = strtoull(uid + 5, nullptr, 10); }
+    }
+    if (strstr(text, "layer=meta event=retire ") != nullptr) {
+        const char * uid = strstr(text, " uid=");
+        if (uid) { counts->retire_uid = strtoull(uid + 5, nullptr, 10); }
     }
     if (strstr(text, "layer=meta event=evict") != nullptr) {
         const char * size = strstr(text, "executables=");
@@ -275,6 +287,142 @@ static bool check_collective_hint_scope(const std::vector<ggml_backend_dev_t> & 
     return ok;
 }
 
+static int64_t ledger_count(const char * name) {
+    std::string json(ggml_ledger_json(nullptr, 0), '\0');
+    ggml_ledger_json(json.data(), json.size());
+    const std::string key = std::string("\"") + name + "\":{\"n\":";
+    const auto pos = json.find(key);
+    return pos == std::string::npos ? 0 : strtoll(json.c_str() + pos + key.size(), nullptr, 10);
+}
+
+static bool check_donor_outcomes(ggml_backend_dev_t gpu) {
+    const auto reg = ggml_backend_dev_backend_reg(gpu);
+    const auto proc = [&](const char * name) { return ggml_backend_reg_get_proc_address(reg, name); };
+    const auto begin = (ggml_backend_capture_begin_t) proc("ggml_backend_capture_begin");
+    const auto end = (ggml_backend_capture_end_t) proc("ggml_backend_capture_end");
+    const auto launch = (ggml_backend_capture_launch_t) proc("ggml_backend_capture_launch");
+    const auto release = (ggml_backend_capture_free_t) proc("ggml_backend_capture_free");
+    if (!begin || !end || !launch || !release || !ggml_ledger_on()) {
+        return true;
+    }
+
+    const auto backend = ggml_backend_dev_init(gpu, nullptr);
+    auto * ctx = ggml_init({6*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true});
+    ggml_tensor * x[2], * y[2];
+    ggml_cgraph * graphs[2];
+    for (int i = 0; i < 2; ++i) {
+        x[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
+        y[i] = ggml_scale(ctx, x[i], float(2 + i));
+        graphs[i] = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graphs[i], y[i]);
+    }
+    auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buffer);
+    const int64_t cold = ledger_count("cuda.outer.fresh.no_eligible_donor[0]");
+    const int64_t success = ledger_count("cuda.outer.update.success[0]");
+    const int64_t rejected = ledger_count("cuda.outer.fresh.attempted_and_rejected[0]");
+    const int64_t topology = ledger_count("cuda.outer.update.topology_changed[0]") + ledger_count("cuda.outer.update.code_3[0]");
+    for (int i = 0; i < 3; ++i) {
+        const int slot = i == 0 ? 0 : 1;
+        std::vector<float> input(128, float(i + 1)), output(128);
+        ggml_backend_tensor_set(x[slot], input.data(), 0, ggml_nbytes(x[slot]));
+        begin(backend);
+        if (i < 2) {
+            GGML_ASSERT(ggml_backend_graph_compute_async(backend, graphs[slot]) == GGML_STATUS_SUCCESS);
+        } else {
+            ggml_backend_tensor_copy_async(backend, backend, x[slot], y[slot]);
+        }
+        auto * exec = end(backend);
+        GGML_ASSERT(exec);
+        launch(backend, exec);
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_get(y[slot], output.data(), 0, ggml_nbytes(y[slot]));
+        const float expected = float((i + 1) * (i < 2 ? 2 + slot : 1));
+        GGML_ASSERT(std::all_of(output.begin(), output.end(), [&](float v) { return v == expected; }));
+        release(backend, exec);
+    }
+    const bool legacy = ggml_env_switch("GGML_CUDA_GRAPH_RECYCLE_LEGACY");
+    const int64_t n_cold = ledger_count("cuda.outer.fresh.no_eligible_donor[0]") - cold;
+    const int64_t n_success = ledger_count("cuda.outer.update.success[0]") - success;
+    const int64_t n_rejected = ledger_count("cuda.outer.fresh.attempted_and_rejected[0]") - rejected;
+    const int64_t n_topology = ledger_count("cuda.outer.update.topology_changed[0]") + ledger_count("cuda.outer.update.code_3[0]") - topology;
+    const bool ok = n_cold == (legacy ? 3 : 1) && n_success == (legacy ? 0 : 1) &&
+        n_rejected == (legacy ? 0 : 1) && n_topology == (legacy ? 0 : 1);
+    printf("%s CUDA donor outcomes: no_eligible=%lld updated=%lld rejected=%lld incompatible=%lld\n", ok ? "ok" : "FAIL",
+        (long long) n_cold, (long long) n_success, (long long) n_rejected, (long long) n_topology);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    return ok;
+}
+
+static bool check_reset_and_free(std::vector<ggml_backend_dev_t> gpus) {
+    int n_devices = (int) gpus.size();
+    auto * dev = ggml_backend_meta_device(gpus.data(), n_devices, split_by_name, &n_devices);
+    auto * meta = ggml_backend_dev_init(dev, nullptr);
+    if (!ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(gpus[0]), "ggml_backend_capture_end")) {
+        ggml_backend_free(meta);
+        return true;
+    }
+
+    auto * cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t backends[] = { meta, cpu };
+    auto * sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    ggml_context * ctx[2];
+    ggml_backend_buffer_t buffers[2];
+    ggml_cgraph * graph[2];
+    ggml_tensor * x[2], * y[2];
+    for (int i = 0; i < 2; ++i) {
+        ctx[i] = ggml_init({4*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+        x[i] = ggml_new_tensor_1d(ctx[i], GGML_TYPE_F32, 128);
+        ggml_set_input(x[i]);
+        y[i] = ggml_scale(ctx[i], x[i], float(i + 2));
+        ggml_set_output(y[i]);
+        graph[i] = ggml_new_graph(ctx[i]);
+        ggml_build_forward_expand(graph[i], y[i]);
+        buffers[i] = ggml_backend_alloc_ctx_tensors(ctx[i], meta);
+        GGML_ASSERT(buffers[i]);
+    }
+    GGML_ASSERT(x[0]->data != x[1]->data && y[0]->data != y[1]->data);
+    log_counts counts;
+    ggml_log_set(log_cb, &counts);
+    bool ok = true;
+    uint64_t uid[2] = {};
+    const bool legacy = ggml_env_switch("GGML_META_CAPTURE_LEGACY");
+    for (int i = 0; i < 2; ++i) {
+        ggml_backend_sched_set_tensor_backend(sched, y[i], meta);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph[i]));
+        uid[i] = ggml_backend_sched_get_split_uid(sched, 0);
+        for (int rep = 0; rep < 3; ++rep) {
+            counts.replay_uid = 0;
+            const float v = float(1 + rep + 10*i);
+            std::vector<float> input(128, v), output(128);
+            ggml_backend_tensor_set(x[i], input.data(), 0, ggml_nbytes(x[i]));
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph[i]) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(y[i], output.data(), 0, ggml_nbytes(y[i]));
+            ok &= std::all_of(output.begin(), output.end(), [=](float f) { return f == v*(i + 2); });
+            ok &= counts.replay_uid == (!legacy && rep == 2 ? uid[i] : 0);
+        }
+        if (i == 0) {
+            ggml_backend_sched_reset(sched);
+            ok &= legacy || counts.retire_uid == uid[0];
+        }
+    }
+    ggml_backend_sched_free(sched);
+    ok &= uid[0] != 0 && uid[1] != 0 && uid[0] != uid[1];
+    ok &= legacy || (counts.captures == 2 && counts.retire_uid == uid[1]);
+    for (int i = 0; i < 2; ++i) {
+        ggml_backend_buffer_free(buffers[i]);
+        ggml_free(ctx[i]);
+    }
+    ggml_backend_free(cpu);
+    ggml_backend_free(meta);
+    ggml_log_set(nullptr, nullptr);
+    printf("%s reset and free retire split UIDs %llu and %llu; new bindings replay only the new UID\n",
+        ok ? "ok" : "FAIL", (unsigned long long) uid[0], (unsigned long long) uid[1]);
+    return ok;
+}
+
 // CPU bridges split each identity chain into multiple meta graphs that must survive together in the capture cache.
 static bool check_split_capture(std::vector<ggml_backend_dev_t> gpus, int n_fragments, bool stress = false, bool transition = false) {
     constexpr int width = 128;
@@ -450,8 +598,10 @@ int main(int argc, char ** argv) {
     // Count successful meta captures whether the CUDA executable was created or recycled.
 #ifdef _WIN32
     _putenv_s("GGML_GRAPH_TRACE", "1");
+    _putenv_s("GGML_LEDGER", "1");
 #else
     setenv("GGML_GRAPH_TRACE", "1", 1);
+    setenv("GGML_LEDGER", "1", 0);
 #endif
     // tests below expect 4-slot LRU eviction unless caller overrides GGML_META_CAPTURE_GRAPHS
     if (getenv("GGML_META_CAPTURE_GRAPHS") == nullptr) {
@@ -490,9 +640,9 @@ int main(int argc, char ** argv) {
         gpus.push_back(gpus[rank % n_physical]);
     }
     printf("meta backend over %d ranks on %zu physical GPUs\n", n_devices, n_physical);
-    if (transition) { return check_split_capture(gpus, 11, false, true) ? 0 : 1; }
+    if (transition) { return check_reset_and_free(gpus) && check_split_capture(gpus, 11, false, true) ? 0 : 1; }
     if (stress) { return check_split_capture(gpus, 11, true) ? 0 : 1; }
-    bool split_ok = true;
+    bool split_ok = check_donor_outcomes(gpus[0]);
     for (int fragments : {5, 11}) { split_ok = check_split_capture(gpus, fragments) && split_ok; }
     if (split_only) { return split_ok ? 0 : 1; }
 

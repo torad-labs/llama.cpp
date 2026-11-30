@@ -249,6 +249,7 @@ extern "C" {
     typedef bool   (*ggml_backend_graph_capturable_t)(ggml_backend_t backend, struct ggml_cgraph * cgraph);
     typedef void   (*ggml_backend_capture_begin_t)(ggml_backend_t backend);
     typedef void * (*ggml_backend_capture_end_t)(ggml_backend_t backend);
+    typedef void * (*ggml_backend_capture_end_ranked_t)(ggml_backend_t backend, int rank, uint64_t parent_uid, uint64_t split_uid);
     // optional: whether the backend's device has no room for a capture's executable now. Asked before begin: the
     // caller puts the capture off and evaluates its steps, since a backend may be unable to fail end's instantiation
     // safely once the device is full.
@@ -399,6 +400,7 @@ extern "C" {
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+    GGML_API uint64_t             ggml_backend_sched_get_split_uid(ggml_backend_sched_t sched, int split);
     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);

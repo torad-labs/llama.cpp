@@ -471,7 +471,7 @@ public:
         return mode;
     }
 
-    bool can_reuse(const llm_graph_params & params) override {
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) override {
         const auto * memory = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
         cache[0] = memory->get_attn()->get_base();
         cache[1] = memory->get_attn()->get_swa();
@@ -479,14 +479,21 @@ public:
         const int64_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
         for (int i = 0; i < 2; ++i) {
             const int64_t want_planes = (i == 0 && cells && cache[0]->has_kv_mixed()) ? 2 : 1;
-            if (pos[i]->ne[0] != cache[i]->get_n_kv() || pos[i]->ne[1] != (cells ? n_stream : params.ubatch.n_tokens) ||
-                    pos[i]->ne[2] != want_planes ||
-                    (cells && mask_mode[i] != classify_mask(params, i))) {
-                return false;
+            if (pos[i]->ne[0] != cache[i]->get_n_kv()) {
+                return i == 0 ? graph_miss_reason::kv_extent_base : graph_miss_reason::kv_extent_swa;
+            }
+            if (pos[i]->ne[1] != (cells ? n_stream : params.ubatch.n_tokens)) {
+                return graph_miss_reason::position_layout;
+            }
+            if (pos[i]->ne[2] != want_planes) {
+                return graph_miss_reason::position_planes;
+            }
+            if (cells && mask_mode[i] != classify_mask(params, i)) {
+                return graph_miss_reason::inkling_mask_kind;
             }
             if ((runs[i] != nullptr) != classify_runs(params, i) ||
                     (runs[i] && runs[i]->ne[2] != params.ubatch.n_tokens + 1)) {
-                return false;
+                return graph_miss_reason::kv_runs;
             }
         }
         int64_t next_tail = 0, next_out = 0;
@@ -494,9 +501,10 @@ public:
         if (next_prune != prune_last_moe || (next_prune && (next_tail != prune_tail ||
                 (pruned_out_ids != nullptr) != (next_out > 0) ||
                 (pruned_out_ids && pruned_out_ids->ne[0] != next_out)))) {
-            return false;
+            return graph_miss_reason::prune_layout;
         }
-        return use_tau == needs_tau(params);
+        if (use_tau != needs_tau(params)) { return graph_miss_reason::tau_mode; }
+        return {};
     }
 
     void set_input(const llama_ubatch * ubatch) override {

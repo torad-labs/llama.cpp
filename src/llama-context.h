@@ -553,8 +553,6 @@ private:
 
     std::vector<swap_info> output_swaps;
 
-    ggml_backend_sched_ptr sched;
-
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
@@ -616,8 +614,8 @@ private:
     // more to launch its kernels uncaptured while the backend's CUDA graph warms up again (27B hybrid on a 5080, whose
     // verify round takes ~15 ms)
     struct graph_slot {
-        ggml_backend_sched_ptr sched;
         llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
         uint64_t               t_used = 0;
     };
     static constexpr uint32_t graph_slot_max_tokens = 32;
@@ -670,6 +668,7 @@ private:
     // built in the main scheduler's buffer over the one before, already relied on. Not with pipeline parallelism.
     // LLAMA_GRAPH_BUFFER_SHARED_LEGACY=1: a buffer a scheduler
     ggml_gallocr_shared_ptr graph_shared;
+    ggml_backend_sched_ptr sched;
     std::vector<graph_slot> graph_slots;
     // The device memory a context leaves free: LLAMA_GRAPH_DEVICE_RESERVE_MIB, default 256; 0: none. It retains one
     // more graph only while every device it computes on has this much free, and before it builds a graph on a device

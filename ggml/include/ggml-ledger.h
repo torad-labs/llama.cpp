@@ -34,6 +34,7 @@ extern "C" {
 
     GGML_API void ggml_ledger_add(int slot, int64_t value); // one more of this value: microseconds, bytes, rows
     GGML_API void ggml_ledger_set(int slot, int64_t value); // a gauge's value now
+    GGML_API void ggml_ledger_gauge_add(int slot, int64_t delta); // change a shared gauge and update its high water mark
 
     // A decode begins. True when this one's device time is read (one in GGML_LEDGER_PERIOD).
     GGML_API bool ggml_ledger_step(void);

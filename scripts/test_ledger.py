@@ -55,6 +55,21 @@ class LedgerTest(unittest.TestCase):
         # 100,000 us over 25 timed decodes is 4,000 us a decode, of the 10,000 us a decode took: 40%
         self.assertIn("4000.0 us a decode, 40% of a decode's wall time", out.getvalue())
 
+    def test_lookup_reasons_and_build_destinations_have_exact_totals(self):
+        after = snapshot(3_000_000, 300, 38, {
+            "graph.kept.reason.inkling_target.verify_8.kv_extent_swa": {"n": 2, "sum": 360, "max": 184, "h": {"8": 2}},
+            "graph.build.route.inkling_target.verify_8.main_slot_limit": {"n": 1, "sum": 184, "max": 184, "h": {"8": 1}},
+            "graph.build.route.inkling_target.verify_8.kept_slot": {"n": 1, "sum": 176, "max": 176, "h": {"8": 1}},
+        })
+        out = io.StringIO()
+        ledger.render(ledger.difference(None, after), out)
+        report = out.getvalue()
+        self.assertIn("Graph lookup misses by lane, shape and reason", report)
+        self.assertIn("Graph builds by lane, shape and route", report)
+        self.assertRegex(report, r"inkling_target\.verify_8\.kv_extent_swa\s+2\s+360")
+        self.assertRegex(report, r"inkling_target\.verify_8\.main_slot_limit\s+1\s+184")
+        self.assertRegex(report, r"inkling_target\.verify_8\.kept_slot\s+1\s+176")
+
     def test_one_snapshot_reads_as_everything_since_the_process_began(self):
         diff = ledger.difference(None, AFTER)
         self.assertIsNone(diff["seconds"])

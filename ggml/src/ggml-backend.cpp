@@ -2798,6 +2798,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    ggml_backend_sched_retire_meta(sched);
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2910,6 +2911,11 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_LOG_INFO("graph_trace layer=sched event=alloc sched=%p nodes=%d leafs=%d splits=%d split_us=%lld place_us=%lld sync_us=%lld plan_us=%lld place_new_us=%lld\n",
             (void *) sched, graph->n_nodes, graph->n_leafs, sched->n_splits, (long long) sched_alloc_us.split, (long long) sched_alloc_us.place,
             (long long) sched_alloc_us.sync, (long long) sched_alloc_us.plan, (long long) sched_alloc_us.place_new);
+        for (int i = 0; i < sched->n_splits; ++i) {
+            const auto & split = sched->splits[i].graph;
+            GGML_LOG_INFO("graph_trace layer=sched event=split sched=%p parent_uid=%llu split_uid=%llu split=%d\n",
+                (void *) sched, (unsigned long long) split.uid_parent, (unsigned long long) split.uid, i);
+        }
     }
 
     return true;
@@ -2975,6 +2981,10 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     return sched->n_splits;
+}
+
+uint64_t ggml_backend_sched_get_split_uid(ggml_backend_sched_t sched, int split) {
+    return sched->is_alloc && split >= 0 && split < sched->n_splits ? sched->splits[split].graph.uid : 0;
 }
 
 int ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched) {

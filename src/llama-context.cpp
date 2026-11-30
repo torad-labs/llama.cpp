@@ -493,6 +493,88 @@ struct llama_nextn_store {
     }
 };
 
+namespace {
+
+enum class graph_build_route {
+    kept_slot, main_ineligible, main_shared_no_fit, main_no_slot,
+    main_slot_limit, main_alloc_failed, main_private_buffer, error, count,
+};
+
+enum class graph_lane { inkling_target, dspark_feed, dspark_draft, other, count };
+enum class graph_shape { prompt_single, prompt_128, prompt_other, verify_1, verify_8, verify_short, feed_full, feed_tail, count };
+
+constexpr const char * graph_lanes[] = { "inkling_target", "dspark_feed", "dspark_draft", "other" };
+constexpr const char * graph_shapes[] = {
+    "prompt_single", "prompt_128", "prompt_other", "verify_1", "verify_8", "verify_short", "feed_full", "feed_tail",
+};
+constexpr const char * graph_routes[] = {
+    "kept_slot", "main_ineligible", "main_shared_no_fit", "main_no_slot",
+    "main_slot_limit", "main_alloc_failed", "main_private_buffer", "error",
+};
+static_assert(std::size(graph_lanes) == size_t(graph_lane::count));
+static_assert(std::size(graph_shapes) == size_t(graph_shape::count));
+static_assert(std::size(graph_routes) == size_t(graph_build_route::count));
+
+graph_lane graph_get_lane(const llama_model & model, const llm_graph_params & params) {
+    if (llama_model_is_inkling_draft(model)) {
+        return params.n_outputs == 0 ? graph_lane::dspark_feed : graph_lane::dspark_draft;
+    }
+    return model.arch == LLM_ARCH_INKLING2 ? graph_lane::inkling_target : graph_lane::other;
+}
+
+graph_shape graph_get_shape(graph_lane lane, const llm_graph_params & params, uint32_t n_ubatch) {
+    const auto & ub = params.ubatch;
+    if (lane == graph_lane::dspark_feed) {
+        return ub.n_tokens == n_ubatch ? graph_shape::feed_full : graph_shape::feed_tail;
+    }
+    const uint32_t width = ub.equal_seqs() ? ub.n_seq_tokens : 0;
+    if (width == 1) { return graph_shape::verify_1; }
+    if (width == 8 && params.n_outputs == ub.n_tokens) { return graph_shape::verify_8; }
+    if (width > 1 && width <= 8 && params.n_outputs == ub.n_tokens) { return graph_shape::verify_short; }
+    if (ub.n_seqs == 1) { return graph_shape::prompt_single; }
+    return width == 128 ? graph_shape::prompt_128 : graph_shape::prompt_other;
+}
+
+struct graph_ledger_slots {
+    struct shape_slots {
+        int reason[size_t(graph_miss_reason::count)];
+        int route[size_t(graph_build_route::count)];
+    };
+    shape_slots slots[size_t(graph_lane::count)][size_t(graph_shape::count)];
+    int legacy[3];
+
+    graph_ledger_slots() {
+        legacy[0] = ggml_ledger_slot("graph.kept.miss.refused");
+        legacy[1] = ggml_ledger_slot("graph.kept.miss.no_shape");
+        legacy[2] = ggml_ledger_slot("graph.kept.miss.main");
+        for (size_t lane = 0; lane < std::size(graph_lanes); ++lane) {
+            for (size_t fam = 0; fam < std::size(graph_shapes); ++fam) {
+                auto & entry = slots[lane][fam];
+                const bool feed = lane == size_t(graph_lane::dspark_feed);
+                if (feed != (fam >= size_t(graph_shape::feed_full))) {
+                    std::fill_n(entry.reason, std::size(entry.reason), -1);
+                    std::fill_n(entry.route, std::size(entry.route), -1);
+                    continue;
+                }
+                const std::string suffix = std::string(graph_lanes[lane]) + "." + graph_shapes[fam] + ".";
+                for (size_t r = 0; r < std::size(entry.reason); ++r) {
+                    entry.reason[r] = ggml_ledger_slot_of("graph.kept.reason", (suffix + graph_miss_reason_name(graph_miss_reason(r))).c_str());
+                }
+                for (size_t r = 0; r < std::size(entry.route); ++r) {
+                    entry.route[r] = ggml_ledger_slot_of("graph.build.route", (suffix + graph_routes[r]).c_str());
+                }
+            }
+        }
+    }
+};
+
+const graph_ledger_slots * graph_ledger() {
+    static const std::unique_ptr<graph_ledger_slots> slots = ggml_ledger_on() ? std::make_unique<graph_ledger_slots>() : nullptr;
+    return slots.get();
+}
+
+} // namespace
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -505,6 +587,8 @@ llama_context::llama_context(
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
+
+    graph_ledger();
 
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
@@ -2948,15 +3032,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool use_slots = !graph_reuse_disable &&
         (ubatch.n_tokens <= graph_slot_max_tokens || mtp_shape || prompt_shape || prompt_kept || draft_shape) && sampling_can_retain();
 
-    // Only a kept graph of the ubatch's shape is asked. Asking every slot counted each one of another shape as a
-    // rejection (graph.kept.reject), about half the slots for every reuse: 15.45 a step on four RTX PRO 6000 with 32
-    // kept graphs (Nov 24, 2026), where 23% of steps built a graph. A build is counted once, by cause, in graph.kept.miss
-    bool reuse   = false;
-    bool refused = false;            // a kept graph of this shape turned it down
-    size_t slot_refused = SIZE_MAX;  // the slot that holds it
+    std::optional<graph_miss_reason> first_refusal;
+    uint64_t refused_uid = 0;
+    const auto candidate = [&](llm_graph_result * result, const llm_graph_params & params) {
+        const auto refusal = result->reuse_error(params);
+        if (refusal && !first_refusal) {
+            first_refusal = refusal;
+            if (graph_trace) {
+                refused_uid = result->get_gf()->uid;
+            }
+        }
+        return !refusal;
+    };
+    bool reuse = false;
+    size_t slot_refused = SIZE_MAX;
     if (!graph_reuse_disable && gf_res_prev_active == res && res->same_shape(gparams)) {
-        reuse   = res->can_reuse(gparams);
-        refused = !reuse;
+        reuse = candidate(res, gparams);
         if (reuse) {
             ggml_backend_sched_set_no_capture(sched_gf, res->get_gf(), false);
         }
@@ -2967,38 +3058,58 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             continue;
         }
         auto gparams_slot = graph_params(slot.res.get(), ubatch, mctx, gtype, slot.sched.get());
-        if (slot.res->can_reuse(gparams_slot)) {
+        if (candidate(slot.res.get(), gparams_slot)) {
             res      = slot.res.get();
             sched_gf = slot.sched.get();
             t_used   = &slot.t_used;
             reuse    = true;
         } else {
-            refused      = true;
             slot_refused = i;
         }
     }
     t_search.stop();
-    if (!reuse && !graph_reuse_disable) {
-        static const int slot_miss[3] = {
-            ggml_ledger_slot_of("graph.kept.miss", "refused"), // a kept graph of the shape whose inputs moved (n_kv, mask kind)
-            ggml_ledger_slot_of("graph.kept.miss", "no_shape"), // a shape the slots take, and none holds
-            ggml_ledger_slot_of("graph.kept.miss", "main"),     // a shape the slots do not take: the main scheduler's one graph
-        };
-        ggml_ledger_add(slot_miss[refused ? 0 : use_slots ? 1 : 2], ubatch.n_tokens);
-    }
-
     auto * gf = res->get_gf();
 
     // the parts of a build's host time, for the graph trace's build line (GGML_GRAPH_TRACE): the reserve check and
     // the slot made, the measure pass, the build, the allocation
     int64_t us_slot = 0, us_measure = 0, us_build = 0, us_alloc = 0;
-    int64_t t_part = graph_trace ? ggml_time_us() : 0;
+    int64_t t_part = graph_trace && !reuse ? ggml_time_us() : 0;
     const auto part = [&](int64_t & us) {
         if (graph_trace) {
             const int64_t t = ggml_time_us();
             us += t - t_part;
             t_part = t;
         }
+    };
+
+    graph_lane lane = graph_lane::other;
+    graph_shape family = graph_shape::prompt_other;
+    graph_miss_reason miss_reason = graph_miss_reason::reuse_disabled;
+    graph_build_route route = graph_build_route::main_ineligible;
+    const graph_ledger_slots::shape_slots * build_slots = nullptr;
+    const auto trace_build = [&](const char * event, uint64_t uid, uint64_t split_uid, double buf_mib, bool buf_shared) {
+        if (graph_trace) {
+            LLAMA_LOG_INFO("graph_trace layer=llama event=%s context=%p result=%p uid=%" PRIu64 " parent_uid=%" PRIu64 " split_uid=%" PRIu64
+                " candidate_uid=%" PRIu64 " phase=%s rows=%u seqs=%u outputs=%u rows_per_set=%u sets=%u family=%s reason=%s route=%s slots=%zu slots_allowed=%d nodes=%d buf_mib=%.1f buf_shared=%d host_us=slot:%lld,measure:%lld,build:%lld,alloc:%lld\n",
+                event, (void *) this, (void *) res, uid, uid, split_uid, refused_uid,
+                lane == graph_lane::dspark_feed || lane == graph_lane::dspark_draft ? "dspark" :
+                    cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "draft" : "target",
+                ubatch.n_tokens, ubatch.n_seqs_unq, gparams.n_outputs, ubatch.n_seq_tokens, ubatch.n_seqs, graph_shapes[size_t(family)],
+                reuse ? "none" : graph_miss_reason_name(miss_reason), reuse ? "none" : graph_routes[size_t(route)],
+                graph_slots.size(), (int) use_slots, gf ? ggml_graph_n_nodes(gf) : 0, buf_mib, (int) buf_shared,
+                (long long) us_slot, (long long) us_measure, (long long) us_build, (long long) us_alloc);
+        }
+    };
+    const auto record_route = [&](graph_build_route actual) {
+        if (build_slots) {
+            ggml_ledger_add(build_slots->route[size_t(actual)], ubatch.n_tokens);
+        }
+    };
+    const auto build_error = [&]() -> llm_graph_result * {
+        route = graph_build_route::error;
+        record_route(route);
+        trace_build("build_error", 0, 0, 0.0, false);
+        return nullptr;
     };
 
     if (reuse) {
@@ -3013,6 +3124,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         n_reused++;
     } else {
+        miss_reason = first_refusal.value_or(graph_reuse_disable ? graph_miss_reason::reuse_disabled :
+                use_slots ? graph_miss_reason::no_shape : graph_miss_reason::ineligible);
+        const auto * ledger = graph_ledger();
+        if (ledger || graph_trace) {
+            lane = graph_get_lane(model, gparams);
+            family = graph_get_shape(lane, gparams, cparams.n_ubatch);
+        }
+        if (ledger) {
+            build_slots = &ledger->slots[size_t(lane)][size_t(family)];
+            if (!graph_reuse_disable) {
+                ggml_ledger_add(ledger->legacy[first_refusal ? 0 : use_slots ? 1 : 2], ubatch.n_tokens);
+                ggml_ledger_add(build_slots->reason[size_t(miss_reason)], ubatch.n_tokens);
+            }
+        }
         // Each retained shape owns its scheduler and input copies. Other shapes use the main scheduler. One more is
         // retained only while the devices keep their reserve (graph_devices_low); with none retained and none to add,
         // the shape uses the main scheduler too.
@@ -3024,6 +3149,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // (a plan they do not take would get a buffer of its own, a prompt step's memory a slot). Backends of one
         // buffer type (the CPU's and BLAS's) have one buffer, whose size a scheduler gives at the first of them only.
         bool take_slot = use_slots;
+        route = take_slot ? graph_build_route::main_no_slot : graph_build_route::main_ineligible;
         if (take_slot && prompt_kept) {
             if (!graph_measure_res) {
                 graph_measure_res.reset(new llm_graph_result(sched_max_nodes));
@@ -3040,7 +3166,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (gf_measure == nullptr) {
                 LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
                 ret = GGML_STATUS_FAILED;
-                return nullptr;
+                return build_error();
             }
             std::vector<size_t> sizes(backend_ptrs.size(), 0);
             ggml_backend_sched_reserve_size(measure.get(), gf_measure, sizes.data());
@@ -3057,6 +3183,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 take_slot = take_slot && sizes[i] <= limit;
             }
             if (!take_slot) {
+                route = graph_build_route::main_shared_no_fit;
                 graph_prompt_seen[prompt_seen].no_slot = true;
                 LLAMA_LOG_WARN("process_ubatch: retained shape with %u rows uses the main scheduler (the shared buffers do "
                         "not take it)\n", ubatch.n_tokens);
@@ -3070,9 +3197,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (graph_slots.size() < graph_slots_max && !devices_low) {
                 llama_decode_phase_timer t(LLAMA_DECODE_PHASE_GRAPH_NEW);
                 graph_slots.push_back({
+                    llm_graph_result_ptr(new llm_graph_result(sched_max_nodes)),
                     ggml_backend_sched_ptr(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                             sched_max_nodes, false, cparams.op_offload)),
-                    llm_graph_result_ptr(new llm_graph_result(sched_max_nodes)),
                 });
                 // a slot copies host experts as the main scheduler does (sched_new)
                 ggml_backend_sched_set_copy_callback(graph_slots.back().sched.get(), sched_copy_experts, this);
@@ -3086,6 +3213,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
         }
         if (take_slot && !graph_slots.empty()) {
+            route = graph_build_route::kept_slot;
             auto & slot = rebuild_refused ? graph_slots[slot_refused] : *std::min_element(graph_slots.begin(), graph_slots.end(),
                     [](const graph_slot & a, const graph_slot & b) { return a.t_used < b.t_used; });
             res      = slot.res.get();
@@ -3099,8 +3227,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (sched_gf == sched.get()) {
                 gf_res_prev_active = nullptr;
             }
-            res->reset();
             ggml_backend_sched_reset(sched_gf);
+            res->reset();
             if (!cparams.cb_eval && llama_loop_diag()) {
                 ggml_backend_sched_set_eval_callback(sched_gf, llama_loop_diag_eval, nullptr);
             } else {
@@ -3115,7 +3243,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             return gf != nullptr;
         };
-        const auto fallback = [&](const char * why) {
+        const auto fallback = [&](graph_build_route destination, const char * why) {
+            route = destination;
             const auto it = std::find_if(graph_slots.begin(), graph_slots.end(),
                     [&](const graph_slot & slot) { return slot.res.get() == res; });
             GGML_ASSERT(it != graph_slots.end());
@@ -3170,7 +3299,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             if (graph_trace) {
                 LLAMA_LOG_INFO("graph_trace layer=llama event=evict context=%p reason=%s phase=%s rows=%u slots=%zu\n",
-                        (void *) this, why, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "draft" : "target",
+                        (void *) this, why, graph_lanes[size_t(lane)],
                         ubatch.n_tokens, graph_slots.size());
             }
             return true;
@@ -3196,7 +3325,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (!build()) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
-            return nullptr;
+            return build_error();
         }
 
         if (measure) {
@@ -3206,10 +3335,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             for (size_t i = 0; i < sizes.size(); ++i) { fits &= sizes[i] <= graph_slot_buf_limit[i]; }
             sched_gf = retained_sched;
             gparams = graph_params(res, ubatch, mctx, gtype, sched_gf);
-            if (!fits) { fallback("graph slot memory limit"); }
+            if (!fits) { fallback(graph_build_route::main_slot_limit, "graph slot memory limit"); }
             part(us_measure);
             // Measurement rewrites sources to scheduler copies. Rebuild before allocation.
-            if (!build()) { ret = GGML_STATUS_FAILED; return nullptr; }
+            if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
         }
         part(us_build);
 
@@ -3219,12 +3348,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         llama_decode_phase_timer t_alloc(LLAMA_DECODE_PHASE_ALLOC_GRAPH);
         bool allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
         while (!allocated && evict("no_memory")) {
-            if (!build()) { ret = GGML_STATUS_FAILED; return nullptr; }
+            if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
             allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
         }
         if (!allocated && t_used) {
-            fallback("no device memory");
-            if (!build()) { ret = GGML_STATUS_FAILED; return nullptr; }
+            fallback(graph_build_route::main_alloc_failed, "no device memory");
+            if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
             allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
         }
         // a kept prompt graph stays only in the shared buffers: with a buffer of its own a slot would hold a prompt
@@ -3241,21 +3370,22 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 for (ggml_backend_t backend : backend_ptrs) {
                     ggml_backend_synchronize(backend);
                 }
-                fallback("a kept prompt graph did not fit the shared buffers");
-                if (!build()) { ret = GGML_STATUS_FAILED; return nullptr; }
+                fallback(graph_build_route::main_private_buffer, "a kept prompt graph did not fit the shared buffers");
+                if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
                 allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
             }
         }
         if (!allocated) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            return build_error();
         }
         // the main scheduler holds this graph now (a slot's scheduler holds the slot's)
         if (sched_gf == sched.get()) {
             gf_res_prev_active = res;
         }
         part(us_alloc);
+        record_route(route);
     }
 
     if (t_used) {
@@ -3264,14 +3394,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     sched_res = sched_gf;
 
     if (graph_trace) {
-        std::string owners;
-        if (cparams.n_seq_devices > 1) {
-            for (auto rows : ubatch.device_rows(cparams.n_seq_devices, true)) {
-                owners += (owners.empty() ? "" : ",") + std::to_string(rows);
-            }
-        }
-        // a built graph's buffer, the largest of its backends' (a meta backend's is a device's): what a retained graph holds
-        // (buf_shared=1: in the context's shared buffers, graph_shared, whose size it is then)
         double buf_mib = 0.0;
         bool buf_shared = false;
         if (!reuse) {
@@ -3279,12 +3401,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 buf_mib = std::max(buf_mib, ggml_backend_sched_get_buffer_size(sched_res, backend)/1048576.0);
                 buf_shared = buf_shared || ggml_backend_sched_buffer_is_shared(sched_res, backend);
             }
+        } else {
+            lane = graph_get_lane(model, gparams);
+            family = graph_get_shape(lane, gparams, cparams.n_ubatch);
         }
-        LLAMA_LOG_INFO("graph_trace layer=llama event=%s context=%p result=%p uid=%llu phase=%s rows=%u seqs=%u outputs=%u owners=%s slots=%zu slots_allowed=%d nodes=%d buf_mib=%.1f buf_shared=%d host_us=slot:%lld,measure:%lld,build:%lld,alloc:%lld\n",
-            reuse ? "reuse" : "build", (void *) this, (void *) res, (unsigned long long) gf->uid,
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "draft" : "target", ubatch.n_tokens, ubatch.n_seqs, gparams.n_outputs,
-            owners.empty() ? "none" : owners.c_str(), graph_slots.size(), (int) use_slots, ggml_graph_n_nodes(gf), buf_mib, (int) buf_shared,
-            (long long) us_slot, (long long) us_measure, (long long) us_build, (long long) us_alloc);
+        trace_build(reuse ? "reuse" : "build", gf->uid, ggml_backend_sched_get_split_uid(sched_res, 0), buf_mib, buf_shared);
     }
 
     // set the input data for the input tensors
@@ -4782,11 +4903,13 @@ llm_graph_result * llama_context::get_gf_res_prev() {
 
 void llama_context::graph_results_reset() {
     mtp_index.tensor = nullptr;
+    ggml_backend_sched_reset(sched.get());
     for (auto & res : gf_res_prev) {
         res->reset();
     }
     gf_res_prev_active = nullptr;
     for (auto & slot : graph_slots) {
+        ggml_backend_sched_reset(slot.sched.get());
         slot.res->reset();
     }
 }
@@ -4861,9 +4984,6 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
-    ggml_backend_sched_reset(sched.get());
-
-    // when the scheduler is reset, we cannot reuse the old graph, so we reset the previous graph result to prevent that
     graph_results_reset();
 
     // store the n_outputs as it is, and restore it afterwards
