@@ -80,6 +80,7 @@ struct llama_cparams {
     bool logits_gather = false; // -sm tensor: the logits are split by vocab, and backend sampling gathers them first
     int32_t n_logits_parts = 1;   // devices that each hold a share of the vocab's logits: 1 unless -sm tensor
     int32_t n_out_candidates = 0; // each output row as its k largest logits, 0 for the row (llama_set_output_candidates)
+    int32_t n_out_skip       = 0; // skip list width of compact greedy rows, 0 for off (llama_set_output_skip)
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

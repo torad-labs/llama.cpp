@@ -1316,6 +1316,14 @@ extern "C" {
 
     LLAMA_API bool llama_supports_seq_greedy_candidates(const struct llama_context * ctx);
 
+    // Width of the skip list of compact greedy rows, fixed for the context (0: off). With it on, each vocab part of a
+    // greedy row returns its best token outside the sequence's list and the raw logits of the listed tokens.
+    LLAMA_API void llama_set_output_skip(struct llama_context * ctx, int32_t n);
+
+    // The token IDs a greedy sequence's next rows return as raw logits: every ID its sampler can change. With skip lists
+    // on, the rows of a greedy sequence with no list, or a list wider than the context's, are read whole.
+    LLAMA_API void llama_set_seq_greedy_skip(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * ids, int32_t n_ids);
+
     // Mark a sequence for strict greedy sampling from a bounded shortlist. Returns false if the context does not
     // support it. A batch uses the compact head only when every output sequence has opted in.
     LLAMA_API bool llama_set_seq_greedy_candidates(struct llama_context * ctx, llama_seq_id seq_id);

@@ -2292,6 +2292,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     candidates_first_nan (params.candidates_first_nan),
     candidates_sample    (params.candidates_sample),
     cand_draw            (params.cand_draw),
+    cand_skip            (params.cand_skip),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
@@ -6217,6 +6218,50 @@ ggml_tensor * llm_graph_context::build_inp_cand_draw() const {
     return static_cast<llm_graph_input_cand_draw *>(res->add_input(std::move(inp)))->draw;
 }
 
+void llm_graph_input_cand_skip::set_input(const llama_ubatch * ubatch) {
+    if (!ids || !ids->buffer) {
+        return;
+    }
+    const int64_t width = ids->ne[0];
+    const int64_t n_out = ids->ne[1];
+    std::vector<int32_t> data((size_t) (width*n_out), -1);
+    int64_t row = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens && row < n_out; ++i) {
+        if (ubatch->output && !ubatch->output[i]) {
+            continue;
+        }
+        if (cand_skip && ubatch->seq_id && ubatch->n_seq_id && ubatch->n_seq_id[i] == 1) {
+            const auto it = cand_skip->find(ubatch->seq_id[i][0]);
+            if (it != cand_skip->end() && (int64_t) it->second.size() <= width) {
+                std::copy(it->second.begin(), it->second.end(), data.begin() + row*width);
+            }
+        }
+        ++row;
+    }
+    set_input_tensor(ids, data.data(), 0, data.size() * sizeof(int32_t));
+}
+
+bool llm_graph_input_cand_skip::can_reuse(const llm_graph_params & params) {
+    cand_skip = params.cand_skip;
+    return ids && ids->ne[0] == params.cparams.n_out_skip && ids->ne[1] == params.n_outputs;
+}
+
+ggml_tensor * llm_graph_context::build_inp_cand_skip() const {
+    auto inp = std::make_unique<llm_graph_input_cand_skip>(cand_skip);
+    inp->ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, cparams.n_out_skip, n_outputs);
+    ggml_set_input(inp->ids);
+    ggml_set_name(inp->ids, "inp_cand_skip");
+    return static_cast<llm_graph_input_cand_skip *>(res->add_input(std::move(inp)))->ids;
+}
+
+ggml_tensor * llm_graph_context::build_cand_records(ggml_tensor * logits, int k, int n_vocab, bool first_nan) const {
+    if (cand_skip && cparams.n_out_skip > 0) {
+        return ggml_top_k_candidates_sample(ctx0, logits, nullptr, build_inp_cand_skip(), 1, cparams.n_logits_parts, n_vocab, true);
+    }
+    ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
+    return ggml_top_k_candidates_sample(ctx0, logits, draw, nullptr, k, cparams.n_logits_parts, n_vocab, first_nan);
+}
+
 // llama_set_output_candidates: one node takes the k largest logits of every output row, and the host reads those in place
 // of the rows. -sm tensor: each device takes them from its share of the vocab, a part a device, so no row is gathered
 void llm_graph_context::build_candidates() const {
@@ -6231,8 +6276,7 @@ void llm_graph_context::build_candidates() const {
     const int k = res->t_logits_draft ? cparams.n_out_candidates :
         (int) std::min<int64_t>(cparams.n_out_candidates, logits->ne[0]);
 
-    ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
-    res->t_cand = ggml_top_k_candidates_sample(ctx0, logits, draw, nullptr, k, cparams.n_logits_parts, 0, candidates_first_nan);
+    res->t_cand = build_cand_records(logits, k, 0, candidates_first_nan);
     cb(res->t_cand, "result_candidates", -1);
 
     ggml_build_forward_expand(gf, res->t_cand);

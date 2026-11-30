@@ -688,6 +688,7 @@ struct server_slot {
     // the context gives this slot's rows as the candidates its chain reads (llama_set_seq_candidates)
     bool cand_rows = false;
     bool cand_temp_sample = false;
+    bool cand_skip = false; // compact greedy rows with this slot's skip list, refreshed before each decode
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -761,6 +762,7 @@ struct server_slot {
         llama_set_seq_candidates(ctx_tgt, id, false);
         cand_rows = false;
         cand_temp_sample = false;
+        cand_skip = false;
 
         // clear alora start
         alora_invocation_start = -1;
@@ -790,6 +792,7 @@ struct server_slot {
             llama_set_seq_candidates(ctx_tgt, id, false);
             cand_rows = false;
             cand_temp_sample = false;
+            cand_skip = false;
             SLT_INF(*this, "%s", "grammar or reasoning budget constrains the next token, reading every logit\n");
         }
     }
@@ -1506,6 +1509,8 @@ public:
     // the candidates a row the context gives for the slots that read theirs so (launch_slot_with_task)
     int32_t cand_k = 0;
     static constexpr int32_t cand_k_max = 1024;
+    // the skip list width of compact greedy rows: the largest bound a slot has needed (llama_set_output_skip)
+    int32_t skip_k = 0;
     std::unordered_map<int, pull_rec> pull_recs; // batch index -> record, for the current decode only
     std::unordered_map<int, pull_src> pull_srcs; // slot id -> its current task's prompt
 
@@ -3353,10 +3358,23 @@ private:
             const bool can_cut = candidates_enabled && !slot.backend_sampler && !need_pre_sample_logits &&
                     pull_k.empty() && !lens_on && common_sampler_backend_passive(slot.smpl.get());
             const bool synthetic = slot.can_speculate() && !common_speculative_get_synth_probs(spec.get()).empty();
-            const int32_t n_greedy = compact_greedy && can_cut && !synthetic ?
+            // A greedy chain with a bias and penalties reads each row as its parts' best tokens outside a skip list plus
+            // the raw logits of the list: the IDs the chain can change, with this step's draft. The width covers the
+            // chain's bound and the longest draft, so a list always fits. LLAMA_INKLING2_COMPACT_SKIP_LEGACY=1: the
+            // shortlist of the k largest, for chains without penalties or finite biases only
+            static const bool skip_legacy = ggml_env_switch("LLAMA_INKLING2_COMPACT_SKIP_LEGACY");
+            const int32_t n_adjust = !skip_legacy && compact_greedy && can_cut && !synthetic &&
+                    llama_supports_seq_greedy_candidates(ctx_tgt) ? common_sampler_greedy_adjusted_max(slot.smpl.get()) : -1;
+            const int32_t n_skip = std::max(1, n_adjust + (slot.can_speculate() ? common_speculative_n_max(&params_base.speculative) : 0));
+            slot.cand_skip = n_adjust >= 0 && n_skip <= cand_k_max && llama_set_seq_greedy_candidates(ctx_tgt, slot.id);
+            if (slot.cand_skip && n_skip > skip_k) {
+                skip_k = n_skip;
+                llama_set_output_skip(ctx_tgt, skip_k);
+            }
+            const int32_t n_greedy = slot.cand_skip ? 1 : !skip_legacy ? 0 : compact_greedy && can_cut && !synthetic ?
                     common_sampler_n_greedy_candidates(slot.smpl.get()) : 0;
-            const bool greedy = n_greedy > 0 && n_greedy <= cand_k_max &&
-                    llama_set_seq_greedy_candidates(ctx_tgt, slot.id);
+            const bool greedy = slot.cand_skip || (n_greedy > 0 && n_greedy <= cand_k_max &&
+                    llama_set_seq_greedy_candidates(ctx_tgt, slot.id));
             // Speculative Inkling slots use exact compact greedy or whole rows, not a truncated distribution.
             int32_t n_cand = can_cut && !compact_verify && !greedy ? common_sampler_n_candidates(slot.smpl.get()) : 0;
             slot.cand_rows = n_cand > 0 && n_cand <= cand_k_max;
@@ -5674,6 +5692,8 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
+        set_greedy_skip_lists();
+
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -7159,6 +7179,26 @@ private:
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
             }
+        }
+    }
+
+    // Each compact greedy slot's rows return the raw logits of every ID its chain can change in this decode: the bias
+    // IDs, the penalty window, and the draft, which joins the window row by row as verify accepts it.
+    void set_greedy_skip_lists() {
+        if (skip_k <= 0) {
+            return;
+        }
+        std::vector<llama_token> ids;
+        for (auto & slot : slots) {
+            if (!slot.cand_skip || !slot.is_processing() || !slot.smpl) {
+                continue;
+            }
+            ids.clear();
+            common_sampler_greedy_adjusted(slot.smpl.get(), ids);
+            ids.insert(ids.end(), slot.spec_draft.begin(), slot.spec_draft.end());
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            llama_set_seq_greedy_skip(ctx_tgt, slot.id, ids.data(), (int32_t) ids.size());
         }
     }
 

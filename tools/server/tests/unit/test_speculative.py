@@ -686,7 +686,8 @@ def test_inkling_dspark_tp4_compact_verify_keeps_whole_row_outputs(inkling_tp4, 
     n_predict = (1, 2, 18, 21, 19, 20, 22, 24)
     options = (
         {}, {"n_probs": 2}, {}, {"logit_bias": [[7, False], [8, False]]}, {},
-        {"repeat_penalty": 1.1}, {"logit_bias": [[7, False], [8, 0.125]]}, {"repeat_penalty": 1.2},
+        {"repeat_penalty": 1.1, "repeat_last_n": 256}, {"logit_bias": [[7, False], [8, 0.125]]},
+        {"repeat_penalty": 0.9, "repeat_last_n": 64, "frequency_penalty": -0.5},
     )
     n_slots = len(n_predict)
     n_rounds = 3
@@ -743,7 +744,8 @@ def test_inkling_dspark_tp4_compact_verify_keeps_whole_row_outputs(inkling_tp4, 
     rows = compact_ledger["spec.compact.rows"]["sum"]
     nbytes = compact_ledger["spec.compact.record_bytes"]["sum"]
     mixed = compact_ledger["spec.compact.mixed_ubatches"]["sum"]
-    assert rows > sum(n_predict[i] for i in (0, 2, 3, 4)) * n_rounds
+    # every slot but the one that reads probabilities, penalized and biased ones included (skip lists)
+    assert rows > sum(n_predict[i] for i in (0, 2, 3, 4, 5, 6, 7)) * n_rounds
     assert mixed > 0
     if require_accepts:
         assert compact_accepted > 0 and whole_accepted > 0

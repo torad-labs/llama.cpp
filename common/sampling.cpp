@@ -354,6 +354,8 @@ struct common_sampler {
     // that only lower logits, their window too (sampler_top_k_first)
     int32_t n_candidates = 0;
     int32_t n_greedy_candidates = 0;
+    // the most token IDs a greedy chain's bias and penalties change, -1 when it is not such a chain
+    int32_t n_greedy_adjusted = -1;
     float   pure_temp = 0.0f;
 
     // common_sampler_sample_coupled's copy of the chain, the tokens a drafter proposed that the copy has accepted since
@@ -788,6 +790,7 @@ struct common_sampler * common_sampler_init(
     result->n_candidates = top_k > 0 ? top_k + window : 0;
     if (params.n_probs == 0 && params.temp == 0.0f) {
         result->n_greedy_candidates = llama_sampler_chain_greedy_candidates(chain);
+        result->n_greedy_adjusted   = llama_sampler_chain_greedy_adjusted_max(chain);
     }
     if (params.n_probs == 0 && !params.coupled && !sampler_coupled()) {
         result->pure_temp = llama_sampler_chain_pure_temp(chain);
@@ -857,6 +860,14 @@ int32_t common_sampler_n_candidates(const struct common_sampler * gsmpl) {
 
 int32_t common_sampler_n_greedy_candidates(const struct common_sampler * gsmpl) {
     return gsmpl && !top_k_prefilter_legacy() ? gsmpl->n_greedy_candidates : 0;
+}
+
+int32_t common_sampler_greedy_adjusted_max(const struct common_sampler * gsmpl) {
+    return gsmpl && !top_k_prefilter_legacy() ? gsmpl->n_greedy_adjusted : -1;
+}
+
+void common_sampler_greedy_adjusted(const struct common_sampler * gsmpl, std::vector<llama_token> & ids) {
+    llama_sampler_chain_greedy_adjusted(gsmpl->chain, ids);
 }
 
 float common_sampler_pure_temp(const struct common_sampler * gsmpl) {
@@ -944,6 +955,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->top_k_first  = gsmpl->top_k_first;
     result->n_candidates = gsmpl->n_candidates;
     result->n_greedy_candidates = gsmpl->n_greedy_candidates;
+    result->n_greedy_adjusted   = gsmpl->n_greedy_adjusted;
     result->pure_temp    = gsmpl->pure_temp;
     return result;
 }
@@ -964,6 +976,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->top_k_first  = src->top_k_first;
     dst->n_candidates = src->n_candidates;
     dst->n_greedy_candidates = src->n_greedy_candidates;
+    dst->n_greedy_adjusted   = src->n_greedy_adjusted;
     dst->pure_temp    = src->pure_temp;
     dst->prev         = src->prev;
     dst->cur          = src->cur;
@@ -1058,7 +1071,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
     // takes it. Not while something before the chain changes logits (every_token): the budget, when it does not force,
     // changes none.
     if (row.greedy_candidates) {
-        GGML_ASSERT(gsmpl->n_greedy_candidates > 0 && common_sampler_backend_passive(gsmpl));
+        GGML_ASSERT((gsmpl->n_greedy_candidates > 0 || gsmpl->n_greedy_adjusted >= 0) && common_sampler_backend_passive(gsmpl));
         id = llama_sampler_chain_sample_greedy_candidates(chain, row);
     } else if (token_only && !every_token && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
             row.sampled_probs == nullptr) {

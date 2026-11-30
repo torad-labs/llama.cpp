@@ -148,6 +148,10 @@ int32_t common_sampler_backend_top_k(const struct common_sampler * gsmpl);
 // included; 0 when it reads every token's. A context may give the rows as that many candidates (llama_set_output_candidates)
 int32_t common_sampler_n_candidates(const struct common_sampler * gsmpl);
 int32_t common_sampler_n_greedy_candidates(const struct common_sampler * gsmpl);
+// the most token IDs a temperature-zero greedy chain changes with its bias and penalties, -1 for other chains
+int32_t common_sampler_greedy_adjusted_max(const struct common_sampler * gsmpl);
+// append the token IDs the chain changes now (llama_sampler_chain_greedy_adjusted)
+void    common_sampler_greedy_adjusted(const struct common_sampler * gsmpl, std::vector<llama_token> & ids);
 float   common_sampler_pure_temp(const struct common_sampler * gsmpl);
 uint32_t common_sampler_next_seed(struct common_sampler * gsmpl);
 
