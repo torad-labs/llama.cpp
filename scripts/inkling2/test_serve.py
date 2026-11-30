@@ -316,6 +316,33 @@ class OptionTest(unittest.TestCase):
             tuned.write_text("{}")
             env = plan("--tuned", str(tuned))[1]
             self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
+
+    def test_saved_graph_counts_resolve_once(self):
+        def counts(env):
+            return env.get("LLAMA_GRAPH_SLOTS"), env.get("GGML_META_CAPTURE_GRAPHS")
+        with tempfile.TemporaryDirectory() as root:
+            out, tuned = Path(root), Path(root) / "tuned.json"
+            def apply(settings):
+                (out / "best.json").write_text(json.dumps({"settings": settings, "tokens_per_second": 100,
+                                                           "baseline_tokens_per_second": 99}))
+                subprocess.run([sys.executable, str(serve.ROOT / "scripts/inkling2/search.py"), "apply", "--out", root,
+                                "--tuned", str(tuned)], check=True, stdout=subprocess.DEVNULL)
+            apply({"LLAMA_GRAPH_SLOTS": "48", "GGML_META_CAPTURE_GRAPHS": "62"})
+            apply({"--keep-graphs": "32"})
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), (None, None))
+            tuned.write_text(json.dumps({"tensor-4": {"--keep-graphs": "40", "LLAMA_GRAPH_SLOTS": "48"}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("40", "54"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "0", "GGML_META_CAPTURE_GRAPHS": "62"}}))
+            off = plan("--tuned", str(tuned))[1]
+            self.assertEqual(off, plan("--keep-graphs", "0")[1])
+            self.assertEqual((counts(off), off["LLAMA_GRAPH_ANY_SEQS"]), (("3", "4"), "0"))
+            for bad in ("-1", "x"):
+                tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "257"}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("257", "271"))
+            self.assertEqual(counts(plan("--tuned", str(tuned), "--keep-graphs", "16")[1]), ("16", "30"))
         env = plan("--keep-graphs", "32")[1]
         self.assertEqual(env, plan("--kept-graphs", "32")[1])
         self.assertNotIn("LLAMA_GRAPH_SLOTS", env)

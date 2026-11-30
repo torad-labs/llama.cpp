@@ -244,17 +244,17 @@ def arguments(argv=None):
     text = cli_args.tuned.read_text() if cli_args.tuned.exists() else ""
     tuned = json.loads(text).get(cli_args.profile, {}) if text.strip() else {}
     # The search's options go first, so the same option on the command line replaces them
-    args = parser.parse_args([word for name, value in tuned.items() if name.startswith("--")
+    args = parser.parse_args([word for name, value in tuned.items() if name.startswith("--") and name not in GRAPH_OPTIONS
                               for word in option_words(name, value)] + argv)
     args.explicit = explicit
-    args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--")}
+    args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--") and name not in GRAPH_ENV}
     profile = PROFILES[args.profile]
-    args.from_profile = set()
+    args.keep_graphs, args.meta_graphs = graph_count(cli_args.keep_graphs, tuned, profile)
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
                           ("mean_mask_decode", True), ("reduction_route", "host"),
                           ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
-                          ("keep_graphs", 0), ("keep_prompt_graphs", False), ("prompt_shapes", None),
+                          ("keep_prompt_graphs", False), ("prompt_shapes", None),
                           ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
                           ("stable_prefill", False), ("sort_expert_rows", True), ("query_first_decode", True),
                           ("compact_greedy", True), ("kv_runs", True), ("packed_prefill", True),
@@ -264,11 +264,6 @@ def arguments(argv=None):
                           ("ar_copy_capture", True), ("prompt_step", 256)):
         if getattr(args, key) is None:
             setattr(args, key, profile.get(key, fallback))
-            args.from_profile.add(key)
-    # a saved graph count is the search's setting, so the meta capture count follows it, not the profile's
-    saved_slots = args.tuned_env.get("LLAMA_GRAPH_SLOTS", "")
-    if "keep_graphs" in args.from_profile and saved_slots.isdigit() and int(saved_slots) > 0:
-        args.keep_graphs = int(saved_slots)
     if args.draft is None and args.model is None:
         args.draft = profile.get("draft", False)
     args.kv_mixed_explicit = args.kv_mixed is not None
@@ -282,6 +277,39 @@ def arguments(argv=None):
         args.host_owner_rows = (profile.get("host_owner_rows", False) and args.reduction_route == profile["reduction_route"]
                                 and args.reduction_wire == "bf16")
     return args
+
+
+GRAPH_OPTIONS = ("--keep-graphs", "--kept-graphs")
+GRAPH_ENV = ("LLAMA_GRAPH_SLOTS", "GGML_META_CAPTURE_GRAPHS")
+ENGINE_GRAPHS, ENGINE_META_GRAPHS = 32, 46  # the engine's defaults when neither variable is set
+MAX_GRAPHS = 1024  # the engine's range for LLAMA_GRAPH_SLOTS (tunables.toml)
+
+
+def saved_int(name, value, low, high):
+    """A saved setting as an integer in low..high, or None with a warning."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = None
+    if number is None or not low <= number <= high:
+        print(f"serve.py: ignoring saved {name}={value!r}: not an integer in {low}..{high}", file=sys.stderr)
+        return None
+    return number
+
+
+def graph_count(cli, tuned, profile):
+    """Kept graphs and a saved meta capture count or None: CLI, saved option, saved env, profile, engine default.
+    A saved value means what the same option means: 0 turns graph reuse off."""
+    if cli is not None:
+        return cli, None
+    for name in GRAPH_OPTIONS:
+        if name in tuned and (count := saved_int(name, tuned[name], 0, MAX_GRAPHS)) is not None:
+            return count, None
+    if "LLAMA_GRAPH_SLOTS" in tuned and (count := saved_int("LLAMA_GRAPH_SLOTS", tuned["LLAMA_GRAPH_SLOTS"], 0, MAX_GRAPHS)) is not None:
+        meta = tuned.get("GGML_META_CAPTURE_GRAPHS")
+        # the meta count the search measured beside this count
+        return count, saved_int("GGML_META_CAPTURE_GRAPHS", meta, 2, MAX_GRAPHS) if meta is not None and count > 0 else None
+    return profile.get("keep_graphs", ENGINE_GRAPHS), None
 
 
 def option_words(name, value):
@@ -326,7 +354,7 @@ def make_plan(args):
         ubatch_size = profile.get("ubatch_size", BATCH_SIZE)
     if not 1 <= ubatch_size <= BATCH_SIZE:
         raise ValueError(f"ubatch-size must be 1..{BATCH_SIZE}")
-    if not 0 <= args.keep_graphs <= 256:
+    if "keep_graphs" in args.explicit and not 0 <= args.keep_graphs <= 256:
         raise ValueError("keep-graphs must be 0..256")
     if not 0 <= args.checkpoint_rows <= 64:
         raise ValueError("checkpoint-rows must be 0..64")
@@ -469,17 +497,11 @@ def make_plan(args):
         env.pop("LLAMA_INKLING2_KV_MIXED_HOT", None)
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
-        meta_graphs = args.keep_graphs + prompt_headroom + args.checkpoint_rows
-        # the profile's count only fills what neither the command line nor a saved search set
-        put = env.setdefault if "keep_graphs" in args.from_profile else env.__setitem__
-        if args.keep_graphs != 32:
-            put("LLAMA_GRAPH_SLOTS", str(args.keep_graphs))
-        elif "keep_graphs" in args.explicit:
-            env.pop("LLAMA_GRAPH_SLOTS", None)
-        if meta_graphs != 46:
-            put("GGML_META_CAPTURE_GRAPHS", str(meta_graphs))
-        elif "keep_graphs" in args.explicit:
-            env.pop("GGML_META_CAPTURE_GRAPHS", None)
+        meta_graphs = args.meta_graphs or args.keep_graphs + prompt_headroom + args.checkpoint_rows
+        if args.keep_graphs != ENGINE_GRAPHS:
+            env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
+        if meta_graphs != ENGINE_META_GRAPHS:
+            env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
         set_default_on("LLAMA_GRAPH_PROMPT_KEPT", args.keep_prompt_graphs, "keep_prompt_graphs")
     else:
         env.update({"LLAMA_GRAPH_SLOTS": "3", "GGML_META_CAPTURE_GRAPHS": "4",
