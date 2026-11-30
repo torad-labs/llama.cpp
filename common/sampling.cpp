@@ -1262,7 +1262,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     const auto row = [&](size_t i) -> const llama_sampling_row & {
         return rows[i];
     };
-    return sample_and_accept_n(gsmpl, vocab, row, draft, grammar_first, true, on_sample);
+    return sample_and_accept_n(gsmpl, vocab, row, draft, grammar_first, !on_sample, on_sample);
 }
 
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {

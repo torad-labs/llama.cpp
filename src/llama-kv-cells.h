@@ -547,6 +547,24 @@ public:
         assert(seq_id < LLAMA_MAX_SEQ);
 
         const auto & sp = seq_pos[seq_id];
+        if (sp.empty()) {
+            return 0;
+        }
+
+        const llama_pos p_first = sp.begin()->first;
+        if (p_min <= p_first) {
+            return sp.size();
+        }
+
+        const llama_pos p_last = sp.rbegin()->first;
+        if (p_min > p_last) {
+            return 0;
+        }
+
+        // exact in O(1) when [p_first, p_last] holds one cell per position
+        if (sp.size() == seq_pd[seq_id] && (int64_t) p_last - (int64_t) p_first + 1 == (int64_t) seq_pd[seq_id]) {
+            return (uint32_t) ((int64_t) p_last - (int64_t) p_min + 1);
+        }
 
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }

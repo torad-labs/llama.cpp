@@ -1596,6 +1596,28 @@ struct ggml_cuda_graph_cluster {
     }
 };
 #endif
+struct ggml_cuda_outer_exec {
+    cudaGraphExec_t exec     = nullptr;
+    cudaGraph_t     source   = nullptr;
+    cudaEvent_t     done     = nullptr;
+    bool            launched = false;
+    size_t          n_nodes  = 0;
+    uint64_t        epoch    = 0;
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    std::vector<ggml_cuda_graph_cluster> clusters;
+#endif
+    ~ggml_cuda_outer_exec() {
+        if (done != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(done));
+        }
+        if (exec != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+        }
+        if (source != nullptr) {
+            CUDA_CHECK(cudaGraphDestroy(source));
+        }
+    }
+};
 #endif // USE_CUDA_GRAPH
 
 struct ggml_cuda_graph {
@@ -2743,6 +2765,19 @@ struct ggml_backend_cuda_context {
     // with none left is not survivable: it returns cudaErrorMemoryAllocation, and an instantiate after that has ended
     // the process inside the driver (a segfault in cuGraphInstantiateWithFlags, CUDA 13.3). So a graph gets an
     // executable only while this holds, and is evaluated directly otherwise.
+    std::vector<std::unique_ptr<ggml_cuda_outer_exec>> outer_donors;
+
+    bool cuda_graph_has_donor_room() {
+        static const size_t floor_bytes = (size_t) ggml_env_int("GGML_CUDA_GRAPH_MEM_FLOOR_MIB") * 1024 * 1024;
+        if (floor_bytes == 0) {
+            return true;
+        }
+        size_t free_bytes = 0;
+        size_t total      = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+        return free_bytes >= floor_bytes + 512ULL * 1024 * 1024;
+    }
+
     bool cuda_graph_has_room() {
         static const size_t floor_bytes = (size_t) ggml_env_int("GGML_CUDA_GRAPH_MEM_FLOOR_MIB") * 1024 * 1024;
         if (floor_bytes == 0) {
@@ -2753,6 +2788,14 @@ struct ggml_backend_cuda_context {
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
         if (free_bytes >= floor_bytes) {
             return true;
+        }
+        if (!outer_donors.empty()) {
+            ggml_cuda_set_device(device);
+            outer_donors.clear();
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+            if (free_bytes >= floor_bytes) {
+                return true;
+            }
         }
         if (cuda_graph_no_room++ == 0) {
             GGML_LOG_WARN("%s: %s: %.0f MiB of device memory free, under the %.0f MiB a CUDA graph executable is made "

@@ -836,6 +836,10 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
         }
         ctx.cuda_graphs.clear();
+        if (!ctx.outer_donors.empty()) {
+            ggml_cuda_set_device(device);
+            ctx.outer_donors.clear();
+        }
 #endif // USE_CUDA_GRAPH
     }
 
@@ -1233,6 +1237,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaEventDestroy(l2_issue_fork));
         CUDA_CHECK(cudaEventDestroy(l2_issue_join));
     }
+#ifdef USE_CUDA_GRAPH
+    if (!outer_donors.empty()) {
+        ggml_cuda_set_device(device);
+        outer_donors.clear();
+    }
+#endif // USE_CUDA_GRAPH
 #if defined(GGML_CUDA_USE_L2_WINDOW)
     if (l2_persisting) {
         ggml_cuda_l2_persist_release(device); // the last on the device returns the persisting lines and the set-aside
@@ -6125,7 +6135,11 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
     CUDA_CHECK(cudaGraphGetNodes(cuda_graph, nodes.data(), &n_nodes));
     for (size_t i = 0; i < n_nodes; ++i) {
         cudaGraphNodeType type;
-        CUDA_CHECK(cudaGraphNodeGetType(nodes[i], &type));
+        const cudaError_t err = cudaGraphNodeGetType(nodes[i], &type);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError(); // driver-only nodes (e.g. stream mem-ops) have no runtime node type
+            continue;
+        }
         if (type != cudaGraphNodeTypeKernel) {
             continue;
         }
@@ -12256,18 +12270,92 @@ static void * ggml_backend_cuda_capture_end(ggml_backend_t backend) {
 
     size_t n_nodes = 0;
     CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n_nodes));
+    const uint64_t cur_epoch = cuda_ctx->capture_epoch.load(std::memory_order_acquire);
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(graph, cuda_ctx->device);
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+
+    if (ggml_backend_cuda_context::cuda_graph_recycle()) {
+        for (auto it = cuda_ctx->outer_donors.begin(); it != cuda_ctx->outer_donors.end(); ) {
+            if ((*it)->epoch != cur_epoch) {
+                it = cuda_ctx->outer_donors.erase(it);
+                continue;
+            }
+            if ((*it)->n_nodes != n_nodes) {
+                ++it;
+                continue;
+            }
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+            if ((*it)->clusters != clusters) {
+                ++it;
+                continue;
+            }
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+            if ((*it)->launched) {
+                const cudaError_t q = cudaEventQuery((*it)->done);
+                if (q == cudaErrorNotReady) {
+                    ++it;
+                    continue;
+                }
+                CUDA_CHECK(q);
+                (*it)->launched = false;
+            }
+            const int64_t t_recycle_start = ggml_time_us();
+#if CUDART_VERSION >= 12000
+            cudaGraphExecUpdateResultInfo result_info;
+            const cudaError_t stat = cudaGraphExecUpdate((*it)->exec, graph, &result_info);
+#else
+            cudaGraphNode_t error_node;
+            cudaGraphExecUpdateResult result_info;
+            const cudaError_t stat = cudaGraphExecUpdate((*it)->exec, graph, &error_node, &result_info);
+#endif // CUDART_VERSION >= 12000
+            if (stat == cudaSuccess) {
+                const int64_t t_recycle_us = ggml_time_us() - t_recycle_start;
+                if (ggml_ledger_on()) {
+                    ggml_ledger_add(ggml_ledger_slot_at("cuda.outer.recycle_us", cuda_ctx->device), t_recycle_us);
+                }
+                std::unique_ptr<ggml_cuda_outer_exec> oe = std::move(*it);
+                cuda_ctx->outer_donors.erase(it);
+                oe->epoch = cur_epoch;
+                CUDA_CHECK(cudaGraphDestroy(graph));
+                if (cuda_ctx->graph_trace_enabled()) {
+                    GGML_LOG_INFO("graph_trace layer=cuda_outer event=recycle context=%p device=%d exec=%p nodes=%zu host_us=%lld\n",
+                        (void *) cuda_ctx, cuda_ctx->device, (void *) oe->exec, n_nodes, (long long) t_recycle_us);
+                }
+                return oe.release();
+            }
+            (void) cudaGetLastError();
+            ++it;
+        }
+    }
+
+    if (!cuda_ctx->outer_donors.empty() && !cuda_ctx->cuda_graph_has_donor_room()) {
+        cuda_ctx->outer_donors.clear();
+    }
     const bool mem_stats = cuda_ctx->graph_mem_stats_enabled();
     size_t free_before = 0, free_after = 0, total = 0;
     if (mem_stats) { CUDA_CHECK(cudaMemGetInfo(&free_before, &total)); }
+    auto oe = std::make_unique<ggml_cuda_outer_exec>();
+    oe->n_nodes = n_nodes;
+    oe->epoch   = cur_epoch;
+    oe->source  = graph;
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    oe->clusters = std::move(clusters);
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+    CUDA_CHECK(cudaEventCreateWithFlags(&oe->done, cudaEventDisableTiming));
     const int64_t t_start_us = ggml_time_us();
-    cudaGraphExec_t exec = nullptr;
-    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, NULL, NULL, 0));
+    cudaError_t inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
+    if (inst_err == cudaErrorMemoryAllocation && !cuda_ctx->outer_donors.empty()) {
+        (void) cudaGetLastError();
+        cuda_ctx->outer_donors.clear();
+        inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
+    }
+    CUDA_CHECK(inst_err);
     const int64_t t_instantiate_us = ggml_time_us() - t_start_us;
     if (ggml_ledger_on()) {
         ggml_ledger_add(ggml_ledger_slot_at("cuda.outer.instantiate_us", cuda_ctx->device), t_instantiate_us);
     }
     if (mem_stats) { CUDA_CHECK(cudaMemGetInfo(&free_after, &total)); }
-    CUDA_CHECK(cudaGraphDestroy(graph));
     if (mem_stats) {
         GGML_LOG_DEBUG("%s: %s: %zu nodes, instantiating took %.2f MiB and %.2f ms\n", __func__, cuda_ctx->name.c_str(),
             n_nodes, (free_before > free_after ? free_before - free_after : 0) / 1024.0 / 1024.0, t_instantiate_us / 1e3);
@@ -12277,9 +12365,9 @@ static void * ggml_backend_cuda_capture_end(ggml_backend_t backend) {
     }
     if (cuda_ctx->graph_trace_enabled()) {
         GGML_LOG_INFO("graph_trace layer=cuda_outer event=instantiate context=%p device=%d exec=%p nodes=%zu host_us=%lld\n",
-            (void *) cuda_ctx, cuda_ctx->device, (void *) exec, n_nodes, (long long) t_instantiate_us);
+            (void *) cuda_ctx, cuda_ctx->device, (void *) oe->exec, n_nodes, (long long) t_instantiate_us);
     }
-    return exec;
+    return oe.release();
 }
 
 // whether the backend's device has no room for a capture's executable now (cuda_graph_has_room): asked before
@@ -12297,6 +12385,7 @@ static uint64_t ggml_backend_cuda_capture_epoch(ggml_backend_t backend) {
 
 static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    auto * oe = (ggml_cuda_outer_exec *) exec;
     ggml_cuda_set_device(cuda_ctx->device);
     if (ggml_ledger_on() && !ggml_cuda_count_inflight() && !ggml_cuda_time_launch()) {
         // a whole step of this device in one launch: counted, and on a timed decode its span on the device
@@ -12310,33 +12399,44 @@ static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec
         }
         {
             const ggml_ledger_timer ledger_timer(led.launch_outer);
-            CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t) exec, cuda_ctx->stream()));
+            CUDA_CHECK(cudaGraphLaunch(oe->exec, cuda_ctx->stream()));
         }
         if (timed) {
             ggml_cuda_ledger_span_end(led, span, cuda_ctx->stream());
         }
+        CUDA_CHECK(cudaEventRecord(oe->done, cuda_ctx->stream()));
+        oe->launched = true;
         return;
     }
     if (ggml_cuda_count_inflight()) {
         ggml_cuda_count_inflight_before(cuda_ctx->device);
-        CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t) exec, cuda_ctx->stream()));
+        CUDA_CHECK(cudaGraphLaunch(oe->exec, cuda_ctx->stream()));
         ggml_cuda_count_inflight_after(cuda_ctx->device, cuda_ctx->stream());
     } else if (ggml_cuda_time_launch()) {
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t) exec, cuda_ctx->stream()));
+        CUDA_CHECK(cudaGraphLaunch(oe->exec, cuda_ctx->stream()));
         clock_gettime(CLOCK_MONOTONIC, &t1);
         ggml_cuda_time_launch_record(cuda_ctx->device,
             (t1.tv_sec - t0.tv_sec)*1e6 + (t1.tv_nsec - t0.tv_nsec)/1e3);
     } else {
-        CUDA_CHECK(cudaGraphLaunch((cudaGraphExec_t) exec, cuda_ctx->stream()));
+        CUDA_CHECK(cudaGraphLaunch(oe->exec, cuda_ctx->stream()));
     }
+    CUDA_CHECK(cudaEventRecord(oe->done, cuda_ctx->stream()));
+    oe->launched = true;
 }
 
 static void ggml_backend_cuda_capture_free(ggml_backend_t backend, void * exec) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
-    CUDA_CHECK(cudaGraphExecDestroy((cudaGraphExec_t) exec));
+    std::unique_ptr<ggml_cuda_outer_exec> oe((ggml_cuda_outer_exec *) exec);
+    const uint64_t cur_epoch = cuda_ctx->capture_epoch.load(std::memory_order_acquire);
+    if (ggml_backend_cuda_context::cuda_graph_recycle() && oe->epoch == cur_epoch && cuda_ctx->cuda_graph_has_donor_room()) {
+        if (cuda_ctx->outer_donors.size() >= 4) {
+            cuda_ctx->outer_donors.erase(cuda_ctx->outer_donors.begin());
+        }
+        cuda_ctx->outer_donors.push_back(std::move(oe));
+    }
 }
 #endif // USE_CUDA_GRAPH
 

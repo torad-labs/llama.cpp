@@ -1335,6 +1335,8 @@ public:
         static const bool feed_wait = ggml_env_switch("LLAMA_SPEC_FEED_WAIT_LEGACY");
         std::vector<bool> fed(n_seq, false);
         if (use_dev_features && !feed_per_seq && feed_together()) {
+            const int32_t n_feed_max = llama_supports_chunked_draft_feed(ctx_dft) ?
+                std::max(n_ubatch, (int32_t) llama_n_batch(ctx_dft)) : n_ubatch;
             std::vector<feed_span> spans;
             const auto flush = [&](bool last) {
                 if (spans.empty()) {
@@ -1360,10 +1362,10 @@ public:
                 }
                 const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
                 const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
-                if (n_rows > n_ubatch || (has_embeddings && n_rows > 1 && pos_pinned)) {
-                    continue; // a prompt longer than a ubatch, or a pinned image: the loop below
+                if (n_rows > n_feed_max || (has_embeddings && n_rows > 1 && pos_pinned)) {
+                    continue; // a prompt longer than the draft batch, or a pinned image: the loop below
                 }
-                if ((int32_t) batch_inject.size() + n_rows > n_ubatch) {
+                if ((int32_t) batch_inject.size() + n_rows > n_feed_max) {
                     if (!flush(false)) {
                         return false;
                     }
