@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <condition_variable>
@@ -334,11 +335,29 @@ static ggml_backend_dev_t ggml_backend_meta_dev_simple_dev(ggml_backend_dev_t me
     return meta_dev_ctx->simple_devs[index];
 }
 
+static int64_t ggml_backend_meta_steady_now_ns() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static uint64_t ggml_backend_meta_rank_all_mask(size_t n_ranks) {
+    if (n_ranks == 0) {
+        return 0;
+    }
+    return n_ranks >= 64 ? ~uint64_t(0) : ((uint64_t(1) << n_ranks) - 1);
+}
+
 // A meta event is an event of each simple device, recorded on its simple backend after the work the meta backend queued
-// there: it has completed once each of them has.
+// there: it has completed once each participating rank has completed without failure.
 struct ggml_backend_meta_event_context {
     std::vector<ggml_backend_event_t> simple_events;
+    mutable std::mutex                fold_mtx;
+    ggml_backend_meta_event_fold      fold = {};
 };
+
+static bool ggml_backend_meta_event_is_meta(ggml_backend_event_t event) {
+    return event != nullptr && ggml_backend_dev_is_meta(event->device) && event->context != nullptr;
+}
 
 static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_t dev) {
     const size_t n_devs = ggml_backend_meta_dev_n_devs(dev);
@@ -355,6 +374,8 @@ static ggml_backend_event_t ggml_backend_meta_device_event_new(ggml_backend_dev_
         }
         event_ctx->simple_events.push_back(simple_event);
     }
+    event_ctx->fold = {};
+    event_ctx->fold.n_ranks = (uint32_t) n_devs;
     return new ggml_backend_event {
         /* .device  = */ dev,
         /* .context = */ event_ctx,
@@ -373,10 +394,208 @@ static void ggml_backend_meta_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_meta_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
-    const ggml_backend_meta_event_context * event_ctx = (const ggml_backend_meta_event_context *) event->context;
-    for (ggml_backend_event_t simple_event : event_ctx->simple_events) {
-        ggml_backend_event_synchronize(simple_event);
+    ggml_backend_meta_event_context * event_ctx = (ggml_backend_meta_event_context *) event->context;
+    const size_t n_ranks = event_ctx->simple_events.size();
+    int64_t done_ns[GGML_BACKEND_META_MAX_DEVICES] = {};
+    for (size_t j = 0; j < n_ranks; j++) {
+        ggml_backend_event_synchronize(event_ctx->simple_events[j]);
+        done_ns[j] = ggml_backend_meta_steady_now_ns();
     }
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    for (size_t j = 0; j < n_ranks; j++) {
+        event_ctx->fold.completed_mask |= (uint64_t(1) << j);
+        event_ctx->fold.complete_ns[j] = done_ns[j];
+    }
+    if (event_ctx->fold.sealed && event_ctx->fold.failed_mask == 0 &&
+            event_ctx->fold.expected_mask != 0 &&
+            (event_ctx->fold.completed_mask & event_ctx->fold.expected_mask) == event_ctx->fold.expected_mask) {
+        event_ctx->fold.completed = true;
+    }
+}
+
+size_t ggml_backend_meta_event_n_ranks(ggml_backend_event_t event) {
+    if (!ggml_backend_meta_event_is_meta(event)) {
+        return 0;
+    }
+    const auto * event_ctx = (const ggml_backend_meta_event_context *) event->context;
+    return event_ctx->simple_events.size();
+}
+
+ggml_backend_event_t ggml_backend_meta_event_simple(ggml_backend_event_t event, size_t index) {
+    if (!ggml_backend_meta_event_is_meta(event)) {
+        return nullptr;
+    }
+    const auto * event_ctx = (const ggml_backend_meta_event_context *) event->context;
+    if (index >= event_ctx->simple_events.size()) {
+        return nullptr;
+    }
+    return event_ctx->simple_events[index];
+}
+
+bool ggml_backend_meta_event_arm(ggml_backend_event_t event, uint64_t step_generation, uint64_t expected_mask) {
+    if (!ggml_backend_meta_event_is_meta(event)) {
+        return false;
+    }
+    auto * event_ctx = (ggml_backend_meta_event_context *) event->context;
+    const size_t n_ranks = event_ctx->simple_events.size();
+    const uint64_t all_mask = ggml_backend_meta_rank_all_mask(n_ranks);
+    const uint64_t mask = expected_mask == 0 ? all_mask : expected_mask;
+    if (mask == 0 || (mask & ~all_mask) != 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    event_ctx->fold = {};
+    event_ctx->fold.step_generation = step_generation;
+    event_ctx->fold.expected_mask   = mask;
+    event_ctx->fold.n_ranks         = (uint32_t) n_ranks;
+    event_ctx->fold.sealed          = true;
+    return true;
+}
+
+bool ggml_backend_meta_event_record_ranks(ggml_backend_t meta_backend, ggml_backend_event_t event, uint64_t rank_mask) {
+    if (!ggml_backend_is_meta(meta_backend) || !ggml_backend_meta_event_is_meta(event)) {
+        return false;
+    }
+    const size_t n_backends = ggml_backend_meta_n_backends(meta_backend);
+    auto * event_ctx = (ggml_backend_meta_event_context *) event->context;
+    if (event_ctx->simple_events.size() != n_backends) {
+        return false;
+    }
+    const uint64_t all_mask = ggml_backend_meta_rank_all_mask(n_backends);
+    uint64_t mask = rank_mask;
+    {
+        std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+        if (mask == 0) {
+            mask = (event_ctx->fold.sealed && event_ctx->fold.expected_mask != 0) ? event_ctx->fold.expected_mask : all_mask;
+        }
+        if (mask == 0 || (mask & ~all_mask) != 0) {
+            return false;
+        }
+        if (!event_ctx->fold.sealed) {
+            event_ctx->fold = {};
+            event_ctx->fold.expected_mask = mask;
+            event_ctx->fold.n_ranks       = (uint32_t) n_backends;
+            event_ctx->fold.sealed        = true;
+        }
+    }
+    int64_t beg_ns[GGML_BACKEND_META_MAX_DEVICES] = {};
+    int64_t end_ns[GGML_BACKEND_META_MAX_DEVICES] = {};
+    for (size_t j = 0; j < n_backends; j++) {
+        if ((mask & (uint64_t(1) << j)) == 0) {
+            continue;
+        }
+        beg_ns[j] = ggml_backend_meta_steady_now_ns();
+        ggml_backend_event_record(event_ctx->simple_events[j], ggml_backend_meta_simple_backend(meta_backend, j));
+        end_ns[j] = ggml_backend_meta_steady_now_ns();
+    }
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    for (size_t j = 0; j < n_backends; j++) {
+        if ((mask & (uint64_t(1) << j)) == 0) {
+            continue;
+        }
+        event_ctx->fold.recorded_mask |= (uint64_t(1) << j);
+        event_ctx->fold.enqueue_begin_ns[j] = beg_ns[j];
+        event_ctx->fold.enqueue_end_ns[j]   = end_ns[j];
+    }
+    return true;
+}
+
+bool ggml_backend_meta_event_complete_rank(ggml_backend_event_t event, size_t rank, bool ok, int64_t complete_ns) {
+    if (!ggml_backend_meta_event_is_meta(event)) {
+        return false;
+    }
+    auto * event_ctx = (ggml_backend_meta_event_context *) event->context;
+    const size_t n_ranks = event_ctx->simple_events.size();
+    if (rank >= n_ranks) {
+        return false;
+    }
+    const uint64_t bit = uint64_t(1) << rank;
+    const int64_t ts = complete_ns != 0 ? complete_ns : ggml_backend_meta_steady_now_ns();
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    if (event_ctx->fold.sealed && (event_ctx->fold.expected_mask & bit) == 0) {
+        return false;
+    }
+    if (!ok) {
+        event_ctx->fold.failed_mask |= bit;
+        event_ctx->fold.completed = false;
+        event_ctx->fold.complete_ns[rank] = ts;
+        return false;
+    }
+    if (event_ctx->fold.failed_mask != 0) {
+        return false;
+    }
+    if ((event_ctx->fold.completed_mask & bit) != 0) {
+        return false;
+    }
+    event_ctx->fold.completed_mask |= bit;
+    event_ctx->fold.complete_ns[rank] = ts;
+    if (event_ctx->fold.sealed && event_ctx->fold.expected_mask != 0 &&
+            event_ctx->fold.completed_mask == event_ctx->fold.expected_mask &&
+            !event_ctx->fold.completed) {
+        event_ctx->fold.completed = true;
+        return true;
+    }
+    return false;
+}
+
+bool ggml_backend_meta_event_synchronize_fold(ggml_backend_event_t event, ggml_backend_meta_event_fold * out_fold) {
+    if (!ggml_backend_meta_event_is_meta(event)) {
+        return false;
+    }
+    auto * event_ctx = (ggml_backend_meta_event_context *) event->context;
+    const size_t n_ranks = event_ctx->simple_events.size();
+    const uint64_t all_mask = ggml_backend_meta_rank_all_mask(n_ranks);
+    uint64_t mask = all_mask;
+    {
+        std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+        if (event_ctx->fold.sealed) {
+            mask = event_ctx->fold.expected_mask;
+            const uint64_t missing = mask & ~event_ctx->fold.recorded_mask;
+            if (missing != 0) {
+                event_ctx->fold.failed_mask |= missing;
+                event_ctx->fold.completed = false;
+                if (out_fold != nullptr) {
+                    *out_fold = event_ctx->fold;
+                }
+                return false;
+            }
+        }
+    }
+    int64_t done_ns[GGML_BACKEND_META_MAX_DEVICES] = {};
+    for (size_t j = 0; j < n_ranks; j++) {
+        if ((mask & (uint64_t(1) << j)) == 0) {
+            continue;
+        }
+        ggml_backend_event_synchronize(event_ctx->simple_events[j]);
+        done_ns[j] = ggml_backend_meta_steady_now_ns();
+    }
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    event_ctx->fold.sealed        = true;
+    event_ctx->fold.expected_mask = mask;
+    for (size_t j = 0; j < n_ranks; j++) {
+        if ((mask & (uint64_t(1) << j)) == 0) {
+            continue;
+        }
+        event_ctx->fold.completed_mask |= (uint64_t(1) << j);
+        event_ctx->fold.complete_ns[j] = done_ns[j];
+    }
+    event_ctx->fold.completed = (event_ctx->fold.failed_mask == 0 &&
+            event_ctx->fold.expected_mask != 0 &&
+            (event_ctx->fold.completed_mask & event_ctx->fold.expected_mask) == event_ctx->fold.expected_mask);
+    if (out_fold != nullptr) {
+        *out_fold = event_ctx->fold;
+    }
+    return event_ctx->fold.completed;
+}
+
+bool ggml_backend_meta_event_get_fold(ggml_backend_event_t event, ggml_backend_meta_event_fold * out_fold) {
+    if (!ggml_backend_meta_event_is_meta(event) || out_fold == nullptr) {
+        return false;
+    }
+    const auto * event_ctx = (const ggml_backend_meta_event_context *) event->context;
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    *out_fold = event_ctx->fold;
+    return true;
 }
 
 ggml_backend_dev_t ggml_backend_meta_device(
@@ -5775,10 +5994,27 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
 static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
-    const ggml_backend_meta_event_context * event_ctx = (const ggml_backend_meta_event_context *) event->context;
+    ggml_backend_meta_event_context * event_ctx = (ggml_backend_meta_event_context *) event->context;
     GGML_ASSERT(event_ctx->simple_events.size() == n_backends);
+    int64_t beg_ns[GGML_BACKEND_META_MAX_DEVICES] = {};
+    int64_t end_ns[GGML_BACKEND_META_MAX_DEVICES] = {};
     for (size_t j = 0; j < n_backends; j++) {
+        beg_ns[j] = ggml_backend_meta_steady_now_ns();
         ggml_backend_event_record(event_ctx->simple_events[j], ggml_backend_meta_simple_backend(backend, j));
+        end_ns[j] = ggml_backend_meta_steady_now_ns();
+    }
+    const uint64_t all_mask = ggml_backend_meta_rank_all_mask(n_backends);
+    std::lock_guard<std::mutex> lock(event_ctx->fold_mtx);
+    const uint64_t gen = event_ctx->fold.step_generation;
+    event_ctx->fold = {};
+    event_ctx->fold.step_generation = gen;
+    event_ctx->fold.expected_mask   = all_mask;
+    event_ctx->fold.recorded_mask   = all_mask;
+    event_ctx->fold.n_ranks         = (uint32_t) n_backends;
+    event_ctx->fold.sealed          = true;
+    for (size_t j = 0; j < n_backends; j++) {
+        event_ctx->fold.enqueue_begin_ns[j] = beg_ns[j];
+        event_ctx->fold.enqueue_end_ns[j]   = end_ns[j];
     }
 }
 

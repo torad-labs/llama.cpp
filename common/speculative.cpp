@@ -12,6 +12,7 @@
 #include "sampling.h"
 
 #include "../src/llama-ext.h"
+#include "../src/llama-step-future.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1234,17 +1235,30 @@ protected:
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
-    // Called while h_nextn still holds the context features of batch_inject: the sequence's n_chunk rows begin at row first.
-    virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*first*/, int32_t /*n_chunk*/) {}
+    // Called while h_nextn holds the projected features of feed_step: n_chunk rows start at row first.
+    virtual void store_context_features(
+            llama_seq_id      /*seq_id*/,
+            int32_t           /*first*/,
+            int32_t           /*n_chunk*/,
+            const llama_pos * /*positions*/,
+            llama_step_id     /*feed_step*/) {}
 
-    // the sequences of the last feed whose context rows are not read yet, in batch_inject from row first
-    struct feed_span { llama_seq_id seq_id; int32_t first, n_rows; };
+    // Immutable pending feed span: owns frozen positions and a device handoff lease until settle().
+    struct feed_span {
+        llama_seq_id               seq_id    = -1;
+        int32_t                    first     = 0;
+        int32_t                    n_rows    = 0;
+        llama_step_id              feed_step = {};
+        std::vector<llama_pos>     positions;
+        llama_device_handoff_lease dev_lease;
+    };
     std::vector<feed_span> feed_pending;
 
 public:
     void settle() override {
-        for (const auto & sp : feed_pending) {
-            store_context_features(sp.seq_id, sp.first, sp.n_rows);
+        for (auto & sp : feed_pending) {
+            store_context_features(sp.seq_id, sp.first, sp.n_rows, sp.positions.data(), sp.feed_step);
+            sp.dev_lease.release();
         }
         feed_pending.clear();
     }
@@ -1342,11 +1356,23 @@ public:
                 if (spans.empty()) {
                     return true;
                 }
+                auto tgt_lease = llama_context_acquire_device_handoff(ctx_tgt, -1, 0, (int32_t) batch_inject.size());
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (tgt_lease.ok()) {
+                    tgt_lease.value().release();
+                }
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, sequences=%zu)\n",
                             __func__, rc, (int) batch_inject.size(), spans.size());
                     return false;
+                }
+                const llama_step_id dft_step = llama_context_last_step_id(ctx_dft);
+                for (auto & sp : spans) {
+                    sp.feed_step = dft_step;
+                    auto dft_lease = llama_context_acquire_device_handoff(ctx_dft, sp.seq_id, sp.first, sp.n_rows);
+                    if (dft_lease.ok()) {
+                        sp.dev_lease = std::move(dft_lease.value());
+                    }
                 }
                 feed_pending = std::move(spans);
                 spans.clear();
@@ -1371,13 +1397,19 @@ public:
                     }
                     batch_inject.clear();
                 }
-                spans.push_back({seq_id, (int32_t) batch_inject.size(), n_rows});
+                feed_span sp;
+                sp.seq_id = seq_id;
+                sp.first  = (int32_t) batch_inject.size();
+                sp.n_rows = n_rows;
+                sp.positions.reserve((size_t) n_rows);
                 for (int32_t i = 0; i < n_rows; ++i) {
                     const int32_t   row        = i_batch_beg[seq_id] + i;
                     const llama_pos p          = batch_in.tokens[row].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    sp.positions.push_back(p);
                 }
+                spans.push_back(std::move(sp));
                 fed[seq_id] = true;
             }
             if (!flush(true)) {
@@ -1404,21 +1436,32 @@ public:
 
                 if (use_dev_features) {
                     // the features are the target batch rows in the target's device buffer
+                    std::vector<llama_pos> chunk_pos;
+                    chunk_pos.reserve((size_t) n_chunk);
                     batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         const int32_t   row        = i_batch_beg[seq_id] + offset + i;
                         const llama_pos p          = batch_in.tokens[row].pos[0];
                         const llama_pos pos_arr[4] = { p, p, p, 0 };
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                        chunk_pos.push_back(p);
                     }
 
+                    auto tgt_lease = llama_context_acquire_device_handoff(ctx_tgt, seq_id, i_batch_beg[seq_id] + offset, n_chunk);
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (tgt_lease.ok()) {
+                        tgt_lease.value().release();
+                    }
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
-                    store_context_features(seq_id, 0, n_chunk);
+                    auto dft_lease = llama_context_acquire_device_handoff(ctx_dft, seq_id, 0, n_chunk);
+                    store_context_features(seq_id, 0, n_chunk, chunk_pos.data(), llama_context_last_step_id(ctx_dft));
+                    if (dft_lease.ok()) {
+                        dft_lease.value().release();
+                    }
                     continue;
                 }
 
@@ -1437,11 +1480,14 @@ public:
                     }
                 }
 
+                std::vector<llama_pos> chunk_pos;
+                chunk_pos.reserve((size_t) n_chunk);
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
                     const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    chunk_pos.push_back(p);
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
@@ -1449,7 +1495,7 @@ public:
                             __func__, rc, (int) n_chunk, (int) offset);
                     return false;
                 }
-                store_context_features(seq_id, 0, n_chunk);
+                store_context_features(seq_id, 0, n_chunk, chunk_pos.data(), llama_context_last_step_id(ctx_dft));
             }
         }
 
@@ -1604,6 +1650,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     int64_t ring_base = 0;
     size_t context_rows = 0;
     std::vector<llama_pos> context_pos;
+    std::vector<uint64_t>  context_ring_gen;
+    uint64_t               next_ring_write_gen = 1;
     std::vector<float> context_embd;
     std::vector<float> context_tail;
 
@@ -1636,6 +1684,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             // Keep enough rows for the accepted boundary after discarding a verification suffix.
             context_rows = block_size + 1;
             context_pos.assign(size_t(n_seq)*context_rows, -1);
+            context_ring_gen.assign(size_t(n_seq)*context_rows, 0);
             context_embd.resize(context_pos.size()*n_embd_dec);
             context_tail.resize(context_rows*n_embd_dec);
         }
@@ -1716,18 +1765,28 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
-    void store_context_features(llama_seq_id seq_id, int32_t first, int32_t n_chunk) override {
-        if (!inkling) {
+    void store_context_features(
+            llama_seq_id      seq_id,
+            int32_t           first,
+            int32_t           n_chunk,
+            const llama_pos * positions,
+            llama_step_id     feed_step) override {
+        if (!inkling || positions == nullptr || n_chunk <= 0) {
             return;
         }
         const int32_t keep = std::min<int32_t>(n_chunk, context_rows);
         const int32_t start = first + n_chunk - keep;
+        const int32_t pos_off = n_chunk - keep;
+        const uint64_t write_gen = feed_step.valid() ? feed_step.generation : next_ring_write_gen++;
+        if (write_gen >= next_ring_write_gen) {
+            next_ring_write_gen = write_gen + 1;
+        }
         if (context_ring_on_device) {
-            // Coalesce contiguous ring-slot runs (at most two copies per sequence for consecutive positions).
+            // Coalesce contiguous ring-slot runs using frozen positions and record each write generation.
             const size_t seq_base = size_t(seq_id)*context_rows;
             int32_t i = 0;
             while (i < keep) {
-                const llama_pos pos0 = batch_inject.tokens[start + i].pos[0];
+                const llama_pos pos0 = positions[pos_off + i];
                 if (pos0 < 0) {
                     ++i;
                     continue;
@@ -1735,7 +1794,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 const size_t slot0 = size_t(pos0) % context_rows;
                 int32_t run = 1;
                 while (i + run < keep && slot0 + (size_t) run < context_rows) {
-                    const llama_pos pos = batch_inject.tokens[start + i + run].pos[0];
+                    const llama_pos pos = positions[pos_off + i + run];
                     if (pos < 0 || size_t(pos) % context_rows != slot0 + (size_t) run) {
                         break;
                     }
@@ -1744,8 +1803,9 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 const bool ok = llama_copy_embeddings_nextn_rows(
                         params.ctx_dft, start + i, ring_base + (int64_t) (seq_base + slot0), run);
                 for (int32_t j = 0; j < run; ++j) {
-                    const llama_pos pos = batch_inject.tokens[start + i + j].pos[0];
-                    context_pos[seq_base + slot0 + j] = ok ? pos : -1;
+                    const llama_pos pos = positions[pos_off + i + j];
+                    context_pos[seq_base + slot0 + j]      = ok ? pos : -1;
+                    context_ring_gen[seq_base + slot0 + j] = ok ? write_gen : 0;
                 }
                 i += run;
             }
@@ -1760,12 +1820,13 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             tail = rows + size_t(start)*n_embd_dec;
         }
         for (int32_t i = 0; i < keep; ++i) {
-            const llama_pos pos = batch_inject.tokens[start + i].pos[0];
+            const llama_pos pos = positions[pos_off + i];
             if (pos < 0) {
                 continue;
             }
             const size_t row = size_t(seq_id)*context_rows + size_t(pos)%context_rows;
-            context_pos[row] = tail ? pos : -1;
+            context_pos[row]      = tail ? pos : -1;
+            context_ring_gen[row] = tail ? write_gen : 0;
             if (tail) {
                 std::memcpy(context_embd.data() + row*n_embd_dec, tail + size_t(i)*n_embd_dec, n_embd_dec*sizeof(float));
             }
@@ -1802,16 +1863,23 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         const size_t embd_bytes = context_rows*n_embd_dec*sizeof(float);
         if (data.size() == pos_bytes + embd_bytes) {
             std::memcpy(context_pos.data() + row, data.data(), pos_bytes);
+            bool restored = true;
             if (context_ring_on_device) {
                 if (!llama_set_embeddings_nextn_rows(params.ctx_dft, ring_base + (int64_t) row, (int64_t) context_rows,
                         reinterpret_cast<const float *>(data.data() + pos_bytes))) {
                     std::fill_n(context_pos.data() + row, context_rows, -1);
+                    restored = false;
                 }
             } else {
                 std::memcpy(context_embd.data() + row*n_embd_dec, data.data() + pos_bytes, embd_bytes);
             }
+            const uint64_t write_gen = next_ring_write_gen++;
+            for (size_t j = 0; j < context_rows; ++j) {
+                context_ring_gen[row + j] = (restored && context_pos[row + j] >= 0) ? write_gen : 0;
+            }
         } else {
             std::fill_n(context_pos.data() + row, context_rows, -1);
+            std::fill_n(context_ring_gen.data() + row, context_rows, 0);
         }
     }
 
@@ -1841,7 +1909,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 }
                 const llama_pos pos = n - 1;
                 context_row = size_t(seq_id)*context_rows + size_t(pos)%context_rows;
-                if (context_pos[context_row] != pos) {
+                if (context_pos[context_row] != pos || context_ring_gen[context_row] == 0) {
                     continue;
                 }
             }
@@ -1888,8 +1956,16 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             return;
         }
 
-        // decode all sequence's noise block in a single batch
+        // decode all sequence's noise block in a single batch; keep ring write step pinned across launch
+        llama_device_handoff_lease ring_lease;
+        if (context_ring_on_device) {
+            auto leased = llama_context_acquire_device_handoff(ctx_dft, -1, 0, batch.size(), ring_base);
+            if (leased.ok()) {
+                ring_lease = std::move(leased.value());
+            }
+        }
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        ring_lease.release();
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2155,14 +2231,22 @@ struct common_speculative_impl_draft_lilicorr final : public common_speculative_
     }
 
 protected:
-    void store_context_features(llama_seq_id seq_id, int32_t /*first*/, int32_t n_chunk) override {
+    void store_context_features(
+            llama_seq_id      seq_id,
+            int32_t           /*first*/,
+            int32_t           n_chunk,
+            const llama_pos * positions,
+            llama_step_id     /*feed_step*/) override {
+        if (positions == nullptr || n_chunk <= 0) {
+            return;
+        }
         // Ordinary DFlash can write to the KV cache, but LiliCorr needs to store embeddings across sequences.
         const float * projected = llama_get_embeddings_nextn(params.ctx_dft);
         if (projected) {
             const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
-            const llama_pos pos_min = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+            const llama_pos pos_min = std::max(0, positions[n_chunk - 1] - block_size);
             for (int32_t i = 0; i < n_chunk; ++i) {
-                const llama_pos pos = batch_inject.tokens[i].pos[0];
+                const llama_pos pos = positions[i];
                 if (pos < pos_min) {
                     continue;
                 }

@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-state-async.h"
+#include "llama-step-future.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
@@ -199,6 +200,23 @@ struct llama_context {
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+
+    // Decoupled GPU step future & event contract (internal, keeps public llama.h unchanged).
+    uint64_t                    step_context_epoch() const noexcept { return step_exec.context_epoch(); }
+    llama_step_id               last_step_id()       const noexcept { return last_submitted_step; }
+    llama_step_executor &       step_executor()            noexcept { return step_exec; }
+    const llama_step_executor & step_executor()      const noexcept { return step_exec; }
+    bool                        has_active_host_output_readers() const noexcept { return step_exec.has_active_host_readers(); }
+
+    llama_step_result<llama_step_future>          decode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key = 0);
+    llama_step_result<llama_step_future>          encode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key = 0);
+    llama_step_result<llama_device_handoff_lease> acquire_last_step_device_handoff(
+            llama_seq_id seq_id,
+            int32_t      first_row,
+            int32_t      n_rows,
+            int64_t      ring_dst_row    = -1,
+            uint64_t     ring_generation = 0);
+    bool finish_step_events();
 
     //
     // state save/load
@@ -730,6 +748,28 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // GPU step future executor, per-cut completion markers, and legacy C-ABI compatibility handles.
+    int decode_impl(const llama_batch_ext & batch_inp, uint64_t trace_key, llama_step_future * out_future);
+    int encode_impl(const llama_batch_ext & batch_inp, uint64_t trace_key, llama_step_future * out_future);
+    void ensure_step_events(ggml_backend_t compute_backend, ggml_backend_t readback_backend);
+    llama_step_host_payload build_step_host_payload();
+    void release_legacy_step_handles() noexcept;
+    void settle_step_on_sync();
+
+    llama_step_executor                      step_exec;
+    ggml_backend_event_ptr                   ev_step_compute;
+    ggml_backend_event_ptr                   ev_step_readback;
+    ggml_backend_t                           step_compute_backend       = nullptr;
+    ggml_backend_t                           step_readback_backend      = nullptr;
+    bool                                     ev_step_compute_recorded   = false;
+    bool                                     ev_step_readback_recorded  = false;
+    bool                                     step_multi_readback_backends = false;
+    uint32_t                                 last_step_n_ubatches       = 1;
+    llama_step_id                            last_submitted_step        = {};
+    llama_step_plan                          last_step_plan             = {};
+    std::optional<llama_step_future>         legacy_step_future;
+    std::optional<llama_host_output_lease>   legacy_output_lease;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

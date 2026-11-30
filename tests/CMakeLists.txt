@@ -1163,6 +1163,9 @@ get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
 
+llama_build_and_test(test-step-future.cpp LABEL "behavior" LINK llama)
+target_include_directories(test-step-future PRIVATE ${PROJECT_SOURCE_DIR}/src)
+
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
     llama_build_and_test(test-gguf.cpp  LABEL behavior  LINK ggml)

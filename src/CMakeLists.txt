@@ -44,6 +44,7 @@ set(LLAMA_CORE_SOURCES
     llama-quant.cpp
     llama-sampler.cpp
     llama-state-async.cpp
+    llama-step-future.cpp
     llama-vocab.cpp
     unicode-data.cpp
     unicode.cpp
