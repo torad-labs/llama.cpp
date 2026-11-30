@@ -99,9 +99,18 @@ void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & co
     }
 
     {
+        // counted once queued: a failed insert leaves neither a count no job takes back nor a job with no count
         std::lock_guard<std::mutex> lock(mutex);
-        n_pending[seq_id]++;
-        jobs.push_back(std::move(next));
+        const auto it = n_pending.try_emplace(seq_id, 0).first;
+        try {
+            jobs.push_back(std::move(next));
+        } catch (...) {
+            if (it->second == 0) {
+                n_pending.erase(it);
+            }
+            throw;
+        }
+        it->second++;
     }
     cv.notify_one();
 }
@@ -964,33 +973,60 @@ size_t llama_context::state_seq_get_data_plan(const llama_state_seq_plan & plan,
     }
 }
 
+// A CUDA event is a runtime handle: one thread may record it and another wait for it. Other backends' events share state
+// with the backend that recorded them (Vulkan's command buffers, SYCL's queue), so their saves synchronize on this thread.
+static bool llama_state_fence_device(ggml_backend_dev_t dev) {
+    const auto is_cuda = [](ggml_backend_dev_t d) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(d);
+        return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    };
+    if (dev == nullptr) {
+        return false;
+    }
+    if (is_cuda(dev)) {
+        return true;
+    }
+    // a meta device is made of registered devices: every one that is not the CPU is a CUDA device
+    static const bool all_cuda = [&]() {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(d);
+            if ((type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) && !is_cuda(d)) {
+                return false;
+            }
+        }
+        return true;
+    }();
+    return all_cuda && strncmp(ggml_backend_dev_name(dev), "Meta(", 5) == 0;
+}
+
 bool llama_context::state_fence(const std::vector<llama_state_async::copy> & copies, std::vector<ggml_backend_event_ptr> & events) {
     events.clear();
-    std::vector<ggml_backend_dev_t> devs;
+    std::vector<std::pair<ggml_backend_dev_t, ggml_backend_t>> devs;
     for (const auto & c : copies) {
         const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(llama_state_copy_buffer(c)));
         if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             continue;
         }
-        if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
-            devs.push_back(dev);
+        if (std::none_of(devs.begin(), devs.end(), [dev](const auto & d) { return d.first == dev; })) {
+            ggml_backend_t backend = dev && llama_state_fence_device(dev) ? backend_from_dev(dev) : nullptr;
+            if (backend == nullptr) {
+                return false;
+            }
+            devs.emplace_back(dev, backend);
         }
     }
-    for (const auto dev : devs) {
-        ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
-        if (backend == nullptr) {
+    // one event per job, made before any is recorded: a failure after a record would free an event still to be signaled
+    events.reserve(devs.size());
+    for (const auto & d : devs) {
+        events.emplace_back(ggml_backend_event_new(d.first));
+        if (!events.back()) {
             events.clear();
             return false;
         }
-        // one event per job: recording an event the copy thread still waits for races it on backends whose events are not
-        // runtime handles (Vulkan, SYCL)
-        ggml_backend_event_ptr ev(ggml_backend_event_new(dev));
-        if (!ev) {
-            events.clear();
-            return false;
-        }
-        ggml_backend_event_record(ev.get(), backend);
-        events.push_back(std::move(ev));
+    }
+    for (size_t i = 0; i < devs.size(); ++i) {
+        ggml_backend_event_record(events[i].get(), devs[i].second);
     }
     return true;
 }
