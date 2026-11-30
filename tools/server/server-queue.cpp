@@ -242,6 +242,9 @@ bool server_queue::process_new_tasks(bool is_yielding) {
             GGML_ASSERT(is_yielding && "a task can only be declined while yielding");
             QUE_DBG("task declined, id = %d\n", task.id);
             lock.lock();
+            if (task.type == SERVER_TASK_TYPE_CANCEL) {
+                cleanup_pending_task(task.id_target);
+            }
             queue_tasks_unhandled.push_back(std::move(task));
         }
     }
@@ -406,13 +409,17 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
 
         // this will run the main inference process for all slots
         const int64_t t_update_slots = ggml_time_ms();
-        callback_update_slots();
+        const bool work_ready = callback_update_slots();
         {
             // update_slots() may take a while to finish, we need to make sure it's not counted as idle
             // shift instead of reset, so that non-task_resets_idle_timer tasks do not delay the sleep
             std::unique_lock<std::mutex> lock(mutex_tasks);
             const int64_t now = ggml_time_ms();
             time_last_task = std::min(now, time_last_task + (now - t_update_slots));
+        }
+
+        if (work_ready) {
+            continue;
         }
 
         QUE_DBG("%s", "waiting for new tasks\n");

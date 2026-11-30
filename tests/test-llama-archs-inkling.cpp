@@ -34,6 +34,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -920,13 +921,95 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
     return ok ? 0 : 1;
 }
 
+// CPU work is already synchronous. Give this test events so it can exercise the same device-ring owner.
+struct cpu_copy_events {
+    ggml_backend_dev_t device;
+    ggml_backend_device_i original;
+    inline static ggml_backend_t (*init)(ggml_backend_dev_t, const char *) = nullptr;
+
+    explicit cpu_copy_events(ggml_backend_dev_t dev) : device(dev), original(dev->iface) {
+        init = original.init_backend;
+        dev->iface.init_backend = [](ggml_backend_dev_t device, const char * params) {
+            auto * backend = init(device, params);
+            backend->iface.event_record = [](ggml_backend_t, ggml_backend_event_t) {};
+            backend->iface.event_wait   = [](ggml_backend_t, ggml_backend_event_t) {};
+            return backend;
+        };
+        dev->iface.event_new = [](ggml_backend_dev_t device) { return new ggml_backend_event{device, nullptr}; };
+        dev->iface.event_free = [](ggml_backend_dev_t, ggml_backend_event_t event) { delete event; };
+        dev->iface.event_synchronize = [](ggml_backend_dev_t, ggml_backend_event_t) {};
+    }
+
+    ~cpu_copy_events() {
+        device->iface = original;
+    }
+};
+
+static void test_legacy_no_host_handoff(llama_model * model) {
+    const auto make_handoff_context = [&] {
+        auto ctx = make_context(model, {32, 1, 0});
+        llama_set_embeddings_layer_inp(ctx.get(), 0, true);
+        llama_set_embeddings_layer_inp_dev(ctx.get(), true);
+        GGML_ASSERT(ctx->get_layer_inp_dev());
+        return ctx;
+    };
+    const auto decode = [](llama_context * ctx, llama_pos pos, bool output = false) {
+        common_batch batch(ctx);
+        batch.add(5 + pos, pos, 0, output);
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    };
+
+    {
+        auto ctx = make_handoff_context();
+        for (llama_pos pos = 0; pos < 5; ++pos) {
+            const int rc = decode(ctx.get(), pos);
+            if (rc != 0) {
+                throw std::runtime_error("legacy NO_HOST handoff at position " + std::to_string(pos) + " returned " + std::to_string(rc));
+            }
+        }
+        GGML_ASSERT(decode(ctx.get(), 5, true) == 0);
+        GGML_ASSERT(llama_get_logits_ith(ctx.get(), 0));
+    }
+
+    auto ctx = make_handoff_context();
+    GGML_ASSERT(decode(ctx.get(), 0) == 0);
+    auto first = llama_context_acquire_device_handoff(ctx.get(), 0, 0, 1);
+    GGML_ASSERT(first.ok());
+    GGML_ASSERT(decode(ctx.get(), 1) == 0);
+    auto second = llama_context_acquire_device_handoff(ctx.get(), 0, 0, 1);
+    GGML_ASSERT(second.ok());
+
+    auto * rows = ctx->get_layer_inp_dev();
+    std::vector<float> before(rows->ne[0]), after(rows->ne[0]);
+    ggml_backend_tensor_get(rows, before.data(), 0, before.size() * sizeof(float));
+    const auto last = llama_context_last_step_id(ctx.get());
+    GGML_ASSERT(decode(ctx.get(), 2, true) == -6);
+    GGML_ASSERT(llama_context_last_step_id(ctx.get()) == last);
+    ggml_backend_tensor_get(rows, after.data(), 0, after.size() * sizeof(float));
+    GGML_ASSERT(before == after);
+
+    second.value().release();
+    GGML_ASSERT(decode(ctx.get(), 2, true) == 0);
+    GGML_ASSERT(llama_get_logits_ith(ctx.get(), 0));
+    first.value().release();
+    fprintf(stderr, "Legacy NO_HOST handoff: repeated submissions and held-reader refusal passed\n");
+}
+
 int test_inkling_dspark(const std::string & draft, size_t seed, const std::vector<ggml_backend_dev_t> & devs) {
-    if (devs.size() != 4) {
-        throw std::runtime_error("Inkling DSpark test requires four ranks");
+    const bool host_feed = devs.size() == 1 && ggml_backend_dev_type(devs.front()) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    if (!host_feed && devs.size() != 4) {
+        throw std::runtime_error("Inkling DSpark test requires CPU for the host-feed check, or four ranks for comparison");
+    }
+    std::optional<cpu_copy_events> cpu_events;
+    if (host_feed) {
+        cpu_events.emplace(devs.front());
     }
     set_env("LLAMA_TOK_EMBD_GPU", "1");
     auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
-    auto target = get_model(gguf.get(), nullptr, seed, 0.0f, devs, LLAMA_SPLIT_MODE_TENSOR);
+    auto target = get_model(gguf.get(), nullptr, seed, 0.0f, devs, host_feed ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_TENSOR);
+    if (host_feed) {
+        test_legacy_no_host_handoff(target.get());
+    }
     constexpr int n_seq = 2, depth = 3, rounds = 6;
     struct draft_result {
         llama_tokens ids;
@@ -966,6 +1049,9 @@ int test_inkling_dspark(const std::string & draft, size_t seed, const std::vecto
         if (!spec || bool(ctx_tgt->get_layer_inp_dev()) != split || llama_supports_embd_row(opts.ctx_dft) != split) {
             throw std::runtime_error("Inkling DSpark test did not select the requested feed path");
         }
+        if (host_feed && (!opts.ctx_dft->get_h_nextn_dev() || !opts.ctx_dft->supports_state_row())) {
+            throw std::runtime_error("Inkling DSpark host-feed test did not enable the device ring");
+        }
         std::vector<draft_result> results;
         std::array<llama_tokens, n_seq> prompt;
         common_batch batch(ctx_tgt.get());
@@ -984,6 +1070,10 @@ int test_inkling_dspark(const std::string & draft, size_t seed, const std::vecto
                 throw std::runtime_error("Inkling DSpark test could not feed target rows");
             }
             pos += feed;
+            // Feed two sequences per call: six no-host producers before the first draft, on a two-bank context.
+            if (host_feed && round < 2) {
+                continue;
+            }
             std::array<draft_result, n_seq> step;
             std::array<std::vector<std::vector<llama_token_data>>, n_seq> q;
             for (int seq = 0; seq < n_seq; ++seq) {
@@ -1033,6 +1123,11 @@ int test_inkling_dspark(const std::string & draft, size_t seed, const std::vecto
         }
         return results;
     };
+    if (host_feed) {
+        run(false, false);
+        fprintf(stderr, "Inkling DSpark CPU device ring: repeated host feeds and drafts completed\n");
+        return 0;
+    }
     bool ok = true;
     for (const bool sampled : {false, true}) {
         const auto one = run(false, sampled);

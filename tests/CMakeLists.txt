@@ -194,6 +194,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-resource-leases.cpp  LABEL behavior  LINK llama)
+    target_include_directories(test-resource-leases PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-step-future.cpp  LABEL behavior  LINK llama Threads::Threads)
+    target_include_directories(test-step-future PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     # the long reader's bucket is read once a process: the bucket as served, and a narrower one, are their own runs
@@ -243,6 +247,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    llama_build_and_test(test-server-step-loop.cpp  LABEL behavior  LINK server-context Threads::Threads)
+    target_include_directories(test-server-step-loop PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -515,6 +521,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endforeach()
     llama_build_and_test(test-speculative-mtp.cpp)
     llama_test(test-speculative-mtp NAME test-speculative-mtp-dp-cpu ARGS --dp-device CPU)
+
+    # the server's step loop on a generated Inkling 2 fixture, on the host: real server_context and engine publication.
+    # The exit status is the check; the decode trace is for reading the log, not a pass pattern
+    if (TARGET test-server-step-loop)
+        llama_test(test-server-step-loop NAME test-server-step-loop-live LABEL behavior
+            ARGS "${MODEL_DIR}/inkling2-moe.gguf")
+        set_tests_properties(test-server-step-loop-live PROPERTIES
+            ENVIRONMENT "LLAMA_DECODE_TRACE=1"
+            FIXTURES_REQUIRED generate-models
+        )
+    endif()
 
     llama_test(
         test-recurrent-state-rollback

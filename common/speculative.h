@@ -196,7 +196,7 @@ std::vector<llama_token> common_speculative_sample_and_accept_rejection(
 size_t common_speculative_n_check(size_t n_draft, int32_t n_remaining);
 
 // One sequence of common_speculative_sample_and_accept_batch: its sampler, its draft, and its draft.size() + 1
-// verification rows as llama_get_sampling_row_ith gave them before the call.
+// verification rows from the completed step.
 struct common_speculative_verify {
     common_sampler *                smpl        = nullptr;
     const llama_tokens *            draft       = nullptr;
@@ -209,6 +209,11 @@ struct common_speculative_verify {
     std::vector<llama_token> accepted; // what common_speculative_sample_and_accept returns for it
     std::exception_ptr       error;    // or what it threw
 };
+
+// Verify one sequence with rows retained by the caller's step result.
+void common_speculative_sample_and_accept_rows(
+        const llama_vocab * vocab, common_speculative_verify & seq, bool token_only,
+        const std::function<void(size_t, llama_token)> & on_sample = nullptr);
 
 // common_speculative_sample_and_accept (or, with draft_q, common_speculative_sample_and_accept_rejection) for the
 // sequences of a step side by side, on n_threads threads or fewer. Each keeps the tokens it keeps verified alone: a

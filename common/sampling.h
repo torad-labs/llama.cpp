@@ -114,11 +114,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
         const std::function<void(size_t, llama_token)> & on_sample = nullptr);
 
 // as above, over rows fetched before it: the draft.size() + 1 rows idxs would name. It reads no context, so each
-// sequence of a step can verify its rows on a thread of its own. Its samples are token-only (common_sampler_sample):
-// the candidates of a row are not there to read afterwards.
+// sequence of a step can verify its rows on a thread of its own. Token-only sampling may skip building candidates.
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const struct llama_sampling_row * rows, const llama_tokens & draft, bool grammar_first = false,
-        const std::function<void(size_t, llama_token)> & on_sample = nullptr);
+        const std::function<void(size_t, llama_token)> & on_sample = nullptr, bool token_only = true);
 
 // as above, but verifies by rejection sampling; draft_q holds the draft's candidates per token
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
@@ -126,7 +125,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // as above, over the draft.size() + 1 rows fetched before it, so each sequence of a step can verify on a thread of its own
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const struct llama_sampling_row * rows, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
-        bool grammar_first = false);
+        bool grammar_first = false, bool token_only = true);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);

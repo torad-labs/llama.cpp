@@ -84,16 +84,6 @@ static bool llama_time_decode() {
     return enabled;
 }
 
-// Marks a context's outputs as pending when a decode or an encode returns, wherever it returns and whatever it
-// synchronized on the way: llama_context::synchronize_outputs waits for them once.
-struct llama_outputs_pending_guard {
-    bool & pending;
-
-    ~llama_outputs_pending_guard() {
-        pending = true;
-    }
-};
-
 // An RAII accumulator. Nested phases are fine: each one charges only its own bracket, and DECODE_TOTAL is the
 // denominator the others are read against, so whatever they do not account for is named rather than assumed.
 struct llama_decode_phase_timer {
@@ -1054,6 +1044,20 @@ llama_context::llama_context(
 
         memory.reset(model.create_memory(params_mem, cparams));
 
+        // an async snapshot pins the cells of its source in one table the lease book and every attention cache share
+        lease_book.attach_pin_table(&snapshot_pin_table);
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(memory.get())) {
+            kv->set_snapshot_pin_table(&snapshot_pin_table);
+        } else if (auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            kv_iswa->get_base()->set_snapshot_pin_table(&snapshot_pin_table);
+            kv_iswa->get_swa()->set_snapshot_pin_table(&snapshot_pin_table);
+        } else if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            hyb->get_mem_attn()->set_snapshot_pin_table(&snapshot_pin_table);
+        } else if (auto * hyb_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            hyb_iswa->get_mem_attn()->get_base()->set_snapshot_pin_table(&snapshot_pin_table);
+            hyb_iswa->get_mem_attn()->get_swa()->set_snapshot_pin_table(&snapshot_pin_table);
+        }
+
         if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get());
                 hybrid && hybrid->get_mem_attn()->get_base()->keeps_inkling_span()) {
             balloc->set_prompt_tail(cparams.n_rs_seq + 1);
@@ -1200,8 +1204,16 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    release_legacy_step_handles(/*observe_compute=*/ false);
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    if (lease_book.total_output_active_readers() != 0) {
+        // A lease the context handed out reads this buffer: its owner must drop it before the context goes.
+        LLAMA_LOG_WARN("%s: destroyed with %u output reader lease(s) still held, their rows are gone\n",
+                __func__, lease_book.total_output_active_readers());
+    }
 
     if (nextn_store && nextn_store->reader == this) {
         nextn_store->reader = nullptr;
@@ -1438,6 +1450,12 @@ void llama_context::sched_reserve() {
         if (!shared_legacy && !graph_reuse_disable && !model.no_alloc() && !cparams.pipeline_parallel) {
             graph_shared.reset(ggml_gallocr_shared_new());
             ggml_backend_sched_set_shared_buffers(sched.get(), graph_shared.get());
+        }
+        // the graph buffers moved: device rows a consumer addressed before this are stale for the banks
+        ensure_step_bank();
+        if (auto tok = lease_book.acquire_cold_growth_token(LLAMA_POOL_DEVICE_BANK)) {
+            lease_book.bump_device_bank_epoch_cold(*tok, 0);
+            lease_book.bump_device_bank_epoch_cold(*tok, 1);
         }
     };
     share_buffers();
@@ -1804,6 +1822,474 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+
+    settle_step_on_sync();
+}
+
+// Internal decode status of a step the executor refused to admit: nothing was issued, the caller may offer it again.
+static int step_stage_refusal_code(llama_step_error err) {
+    switch (err) {
+        case LLAMA_STEP_ERR_OUTPUT_STORAGE_BUSY:  return -5;
+        case LLAMA_STEP_ERR_RESOURCE_BUSY:        return -6;
+        case LLAMA_STEP_ERR_COLD_GROWTH_REQUIRED: return -7;
+        default:                                  return -2;
+    }
+}
+
+bool llama_context::output_slab_busy() const noexcept {
+    return output_lease_init && lease_book.output_state(/*full_vocab=*/ true, 0) != llama_output_slab_state::free;
+}
+
+llama_step_error llama_context::release_legacy_step_handles(bool observe_compute) {
+    legacy_output_lease.reset();
+    llama_step_error error = LLAMA_STEP_ERR_NONE;
+    // Observe the outgoing handoff before dropping its future. Downstream leases still pin its bank.
+    if (observe_compute && legacy_step_future && !step_inflight_q.empty() &&
+            step_inflight_q.back().id == legacy_step_future->id() && step_inflight_q.back().plan.has_device_handoff) {
+        error = legacy_step_future->await_compute();
+    }
+    legacy_step_future.reset();
+    return error;
+}
+
+void llama_context::ensure_step_events(ggml_backend_t compute_backend, ggml_backend_t readback_backend) {
+    auto supports_events = [](ggml_backend_t b) -> bool {
+        if (!b) {
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (!dev) {
+            return false;
+        }
+        ggml_backend_dev_props props = {};
+        ggml_backend_dev_get_props(dev, &props);
+        return props.caps.events;
+    };
+
+    if (compute_backend != step_compute_backend) {
+        ev_step_compute.reset();
+        step_compute_backend = nullptr;
+        if (supports_events(compute_backend)) {
+            ev_step_compute.reset(ggml_backend_event_new(ggml_backend_get_device(compute_backend)));
+            if (ev_step_compute) {
+                step_compute_backend = compute_backend;
+            }
+        }
+    }
+
+    if (readback_backend != step_readback_backend) {
+        ev_step_readback.reset();
+        step_readback_backend = nullptr;
+        if (supports_events(readback_backend)) {
+            ev_step_readback.reset(ggml_backend_event_new(ggml_backend_get_device(readback_backend)));
+            if (ev_step_readback) {
+                step_readback_backend = readback_backend;
+            }
+        }
+    }
+}
+
+// Freezes what a reader may see of a published step. Called after the device wrote every output row, before the step is
+// published: the rows, the compact verdicts and the sampling rows are copied or pointed at storage the output slab keeps.
+llama_step_host_payload llama_context::build_step_host_payload(const llama_step_plan & plan, bool freeze_rows) {
+    output_reorder();
+    if (!nextn_order.empty()) {
+        nextn_reorder();
+    }
+
+    llama_step_host_payload payload;
+    payload.n_vocab = (int32_t) model.vocab.n_tokens();
+    payload.n_rows  = plan.n_outputs > 0 ? plan.n_outputs : (uint32_t) plan.rows.size();
+    payload.rows    = plan.rows;
+
+    if (logits_valid && logits.data != nullptr) {
+        payload.full_logits     = logits.data;
+        payload.full_logits_cap = logits.size;
+    }
+    if (embd.data != nullptr) {
+        payload.aux_embd       = embd.data;
+        payload.aux_embd_width = model.hparams.n_embd_out();
+    }
+    if (embd_nextn.data != nullptr) {
+        payload.aux_nextn       = embd_nextn.data;
+        payload.aux_nextn_width = model.hparams.n_embd_out();
+    }
+    if (lens_valid && lens.data != nullptr) {
+        payload.aux_lens       = lens.data;
+        payload.aux_lens_width = (size_t) model.vocab.n_tokens();
+    }
+    if ((plan.aux_flags & LLAMA_STEP_AUX_EMBD_SEQ) != 0 && !embd_seq.empty()) {
+        // a pooled embedding is n_embd_out floats, a rerank score n_cls_out floats, per sequence
+        payload.aux_seq_width = cparams.pooling_type == LLAMA_POOLING_TYPE_RANK
+                ? (size_t) model.hparams.n_cls_out
+                : (size_t) model.hparams.n_embd_out();
+        for (const auto & kv : embd_seq) {
+            if (kv.second.size() < payload.aux_seq_width) {
+                continue;
+            }
+            payload.aux_seq_ids.push_back(kv.first);
+            payload.aux_seq_embd.insert(payload.aux_seq_embd.end(), kv.second.begin(), kv.second.begin() + payload.aux_seq_width);
+        }
+    }
+
+    if (!freeze_rows) {
+        return payload;
+    }
+
+    // One sampling row per logical output row, built once here. A reader never calls back into the context.
+    auto frozen = std::make_shared<std::vector<llama_sampling_row>>();
+    frozen->reserve(payload.rows.size());
+    for (const auto & r : payload.rows) {
+        llama_sampling_row srow = {};
+        srow.token = LLAMA_TOKEN_NULL;
+        if (r.batch_idx >= 0) {
+            const int32_t i = r.batch_idx;
+            if (!get_candidates_ith(i, srow)) {
+                srow = {};
+                srow.token            = get_sampled_token_ith(i);
+                srow.sampled_logits   = get_sampled_logits_ith(i);
+                srow.sampled_probs    = get_sampled_probs_ith(i);
+                srow.candidates       = get_sampled_candidates_ith(i);
+                srow.n_sampled_logits = get_sampled_logits_count(i);
+                srow.n_sampled_probs  = get_sampled_probs_count(i);
+                srow.n_candidates     = get_sampled_candidates_count(i);
+                if (!srow.sampled_logits && !srow.sampled_probs && logits_valid && logits.data != nullptr) {
+                    srow.logits = get_logits_ith(i);
+                }
+            }
+        }
+        frozen->push_back(srow);
+    }
+
+    if (plan.output_kind == LLAMA_STEP_OUTPUT_COMPACT_VERIFY || plan.output_kind == LLAMA_STEP_OUTPUT_MIXED) {
+        payload.compact_verdicts.reserve(payload.rows.size());
+        for (size_t k = 0; k < payload.rows.size(); ++k) {
+            const auto & r = payload.rows[k];
+            llama_compact_verdict v;
+            v.seq_id      = r.seq_id;
+            v.logical_row = r.logical_row;
+            if (r.row_kind == LLAMA_STEP_OUTPUT_COMPACT_VERIFY || plan.output_kind == LLAMA_STEP_OUTPUT_COMPACT_VERIFY) {
+                const llama_sampling_row & srow = (*frozen)[k];
+                v.target_token = srow.token != LLAMA_TOKEN_NULL
+                        ? srow.token
+                        : (srow.n_candidates > 0 && srow.candidates != nullptr ? srow.candidates[0] : LLAMA_TOKEN_NULL);
+            }
+            payload.compact_verdicts.push_back(v);
+        }
+    } else if (plan.output_kind == LLAMA_STEP_OUTPUT_DRAFT_PROPOSALS) {
+        payload.draft_proposals.reserve(payload.rows.size());
+        for (size_t k = 0; k < payload.rows.size(); ++k) {
+            const auto & r = payload.rows[k];
+            llama_draft_proposal_row p;
+            p.seq_id      = r.seq_id;
+            p.logical_row = r.logical_row;
+            const llama_sampling_row & srow = (*frozen)[k];
+            p.token = srow.token != LLAMA_TOKEN_NULL
+                    ? srow.token
+                    : (srow.n_candidates > 0 && srow.candidates != nullptr ? srow.candidates[0] : LLAMA_TOKEN_NULL);
+            payload.draft_proposals.push_back(p);
+        }
+    }
+
+    payload.sampling_row_reader = [frozen](uint32_t row_idx, llama_sampling_row & out) -> bool {
+        if (row_idx >= frozen->size()) {
+            return false;
+        }
+        out = (*frozen)[row_idx];
+        return true;
+    };
+
+    return payload;
+}
+
+// A published step is complete on every participating rank. The compute event was recorded after the latest issued step,
+// so one wait on it completes all of them; a step that has a result keeps a readback event of its own.
+bool llama_context::step_settle(bool with_readback) {
+    if (step_inflight_q.empty()) {
+        return true;
+    }
+
+    bool any_failed = false;
+    const auto complete_folded = [&](const step_inflight & e) {
+        if (step_exec.state(e.id) == LLAMA_STEP_STATE_SUBMITTED) {
+            step_exec.mark_h2d_complete(e.id);
+        }
+        if (step_exec.state(e.id) == LLAMA_STEP_STATE_H2D_COMPLETE) {
+            step_exec.mark_compute_complete(e.id, e.n_ubatches);
+        }
+    };
+    const auto drain_if_failed = [&](const step_inflight & e) {
+        const llama_step_state st = step_exec.state(e.id);
+        if (st == LLAMA_STEP_STATE_FAILED || st == LLAMA_STEP_STATE_CANCELLED) {
+            any_failed = true;
+            drain_failed_step(e.id);
+        }
+    };
+
+    // 0. a failed or cancelled step still has device work behind it: drain, then the storage it bound is free
+    for (const auto & e : step_inflight_q) {
+        drain_if_failed(e);
+    }
+
+    // 1. compute
+    bool need_compute = false;
+    for (const auto & e : step_inflight_q) {
+        const llama_step_state st = step_exec.state(e.id);
+        need_compute |= st == LLAMA_STEP_STATE_SUBMITTED || st == LLAMA_STEP_STATE_H2D_COMPLETE;
+    }
+    if (need_compute) {
+        const step_inflight & latest = step_inflight_q.back();
+        if (ev_step_compute_recorded && ev_step_compute && step_compute_backend != nullptr) {
+            ev_step_compute_recorded = false;
+            if (ggml_backend_is_meta(step_compute_backend)) {
+                ggml_backend_meta_event_fold fold = {};
+                const bool ok = ggml_backend_meta_event_synchronize_fold(ev_step_compute.get(), &fold);
+                for (const auto & e : step_inflight_q) {
+                    if (e.id != latest.id) {
+                        complete_folded(e);
+                    }
+                }
+                for (uint32_t r = 0; r < fold.n_ranks && r < (uint32_t) LLAMA_STEP_MAX_RANKS; ++r) {
+                    const uint64_t bit = uint64_t(1) << r;
+                    if ((fold.expected_mask & bit) == 0) {
+                        continue;
+                    }
+                    const bool rank_ok = ok && (fold.failed_mask & bit) == 0;
+                    step_exec.record_rank_enqueue(latest.id, r, fold.enqueue_begin_ns[r], fold.enqueue_end_ns[r]);
+                    step_exec.on_rank_h2d_complete(latest.id, r, rank_ok, fold.complete_ns[r]);
+                    step_exec.on_rank_compute_complete(latest.id, r, rank_ok, fold.complete_ns[r]);
+                }
+            } else {
+                ggml_backend_event_synchronize(ev_step_compute.get());
+                for (const auto & e : step_inflight_q) {
+                    complete_folded(e);
+                }
+            }
+        } else {
+            if (sched) {
+                ggml_backend_sched_synchronize(sched.get());
+            }
+            for (const auto & e : step_inflight_q) {
+                complete_folded(e);
+            }
+        }
+        for (const auto & e : step_inflight_q) {
+            drain_if_failed(e);
+        }
+    }
+
+    // 2. the host result of the step that has one
+    if (with_readback) {
+        // the accessors read the buffers as they are: nothing is pending while the rows are frozen
+        outputs_pending = false;
+        for (auto & e : step_inflight_q) {
+            if (e.plan.output_kind == LLAMA_STEP_OUTPUT_NO_HOST ||
+                    step_exec.state(e.id) != LLAMA_STEP_STATE_COMPUTE_COMPLETE) {
+                continue;
+            }
+            if (readback_hook_for_test) {
+                readback_hook_for_test(e.id);
+            }
+            if (e.readback_evt && ev_step_readback && step_readback_backend != nullptr) {
+                if (ggml_backend_is_meta(step_readback_backend)) {
+                    ggml_backend_meta_event_fold rb_fold = {};
+                    const bool ok = ggml_backend_meta_event_synchronize_fold(ev_step_readback.get(), &rb_fold);
+                    if (ok) {
+                        step_exec.bind_host_payload(e.id, build_step_host_payload(e.plan, e.freeze_rows));
+                    }
+                    for (uint32_t r = 0; r < rb_fold.n_ranks && r < (uint32_t) LLAMA_STEP_MAX_RANKS; ++r) {
+                        const uint64_t bit = uint64_t(1) << r;
+                        if ((rb_fold.expected_mask & bit) == 0) {
+                            continue;
+                        }
+                        const bool rank_ok = ok && (rb_fold.failed_mask & bit) == 0;
+                        step_exec.on_rank_readback_complete(e.id, r, rank_ok, rb_fold.complete_ns[r]);
+                    }
+                } else {
+                    ggml_backend_event_synchronize(ev_step_readback.get());
+                    step_exec.mark_readback_ready(e.id, build_step_host_payload(e.plan, e.freeze_rows));
+                }
+            } else {
+                if (sched) {
+                    ggml_backend_sched_synchronize(sched.get());
+                }
+                step_exec.mark_readback_ready(e.id, build_step_host_payload(e.plan, e.freeze_rows));
+            }
+            e.readback_evt = false;
+            drain_if_failed(e);
+        }
+    }
+
+    for (auto it = step_inflight_q.begin(); it != step_inflight_q.end();) {
+        const llama_step_state st = step_exec.state(it->id);
+        const bool done = st == LLAMA_STEP_STATE_READBACK_READY || st == LLAMA_STEP_STATE_CONSUMED ||
+                st == LLAMA_STEP_STATE_RETIRED || st == LLAMA_STEP_STATE_FAILED || st == LLAMA_STEP_STATE_CANCELLED ||
+                st == LLAMA_STEP_STATE_EMPTY ||
+                (it->plan.output_kind == LLAMA_STEP_OUTPUT_NO_HOST && st == LLAMA_STEP_STATE_COMPUTE_COMPLETE);
+        it = done ? step_inflight_q.erase(it) : std::next(it);
+    }
+
+    bool pending_host = false;
+    for (const auto & e : step_inflight_q) {
+        pending_host |= e.plan.output_kind != LLAMA_STEP_OUTPUT_NO_HOST;
+    }
+    if (!pending_host && with_readback) {
+        outputs_pending = false;
+    }
+    step_exec.prune_retired(64);
+    return !any_failed;
+}
+
+// Called by synchronize() once every backend is drained: every issued step is complete, whatever event was recorded.
+void llama_context::settle_step_on_sync() {
+    ev_step_compute_recorded = false;
+    for (auto & e : step_inflight_q) {
+        e.readback_evt = false;
+    }
+    step_settle(true);
+
+    // Legacy C-ABI adapter: the latest result is held by one counted lease until the next decode, so raw output
+    // pointers stay valid exactly as long as they used to.
+    if (legacy_step_future.has_value() && legacy_step_future->valid() && !legacy_step_future->is_no_host() &&
+            legacy_step_future->state() == LLAMA_STEP_STATE_READBACK_READY) {
+        auto leased = legacy_step_future->await_host();
+        if (leased.ok()) {
+            legacy_output_lease = std::move(leased.value());
+        }
+        legacy_step_future.reset();
+    }
+}
+
+bool llama_context::finish_step_events() {
+    return step_settle(true);
+}
+
+bool llama_context::finish_step_compute() {
+    return step_settle(false);
+}
+
+// The output storage is free for the next step that writes host results, or the step is refused before it is issued.
+// A result somebody still owns (a held reader, or a future that has not claimed or dropped it) is never waited for. One
+// that was dropped is finished on this (execution) side, then its storage is free.
+bool llama_context::reconcile_output_slab() {
+    if (!output_lease_init) {
+        return true;
+    }
+    if (lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::free) {
+        return true;
+    }
+    if (lease_book.output_has_active_readers(/*full_vocab=*/ true, 0)) {
+        return false;
+    }
+    for (const auto & e : step_inflight_q) {
+        if (step_exec.result_wanted(e.id)) {
+            return false;
+        }
+    }
+    if (!step_inflight_q.empty()) {
+        step_settle(true);
+    }
+    return lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::free;
+}
+
+// The output buffer was (re)allocated: the book tracks it as one full-vocabulary slab, grown at this safe boundary only.
+bool llama_context::ensure_output_slab(size_t bytes, uint32_t rows, bool pinned) {
+    auto tok = lease_book.acquire_cold_growth_token(LLAMA_POOL_OUTPUT);
+    if (!tok) {
+        return false;
+    }
+    const size_t   tracked_bytes = std::max<size_t>(bytes, 1);
+    const uint32_t tracked_rows  = std::max<uint32_t>(rows, 1);
+    output_slab_rows             = tracked_rows;
+    llama_pinned_budget b = lease_book.pinned_budget();
+    if (pinned && !b.can_commit(tracked_bytes)) {
+        b.pin_limit_bytes = b.total_pinned_bytes() + tracked_bytes;
+        lease_book.set_pinned_budget_cold(*tok, b);
+    }
+    if (!output_lease_init) {
+        output_lease_init = lease_book.add_output_slab_cold(*tok, /*full_vocab=*/ true, tracked_bytes, tracked_rows, pinned);
+        return output_lease_init;
+    }
+    return lease_book.resize_output_slab_cold(*tok, /*full_vocab=*/ true, 0, tracked_bytes, tracked_rows);
+}
+
+// One device bank guards the rows a device consumer (the DSpark feature ring) reads from the step that produced them.
+void llama_context::ensure_step_bank() {
+    if (device_bank_init) {
+        return;
+    }
+    if (auto tok = lease_book.acquire_cold_growth_token(LLAMA_POOL_DEVICE_BANK)) {
+        // two banks: the next handoff step is admitted while the consumer of the previous one still pins its bank
+        device_bank_init = lease_book.add_device_bank_cold(*tok, 1, 1, 1) && lease_book.add_device_bank_cold(*tok, 1, 1, 1);
+    }
+}
+
+// The step failed after (part of) it reached the devices: drain them, then the storage it bound is free again.
+void llama_context::drain_failed_step(llama_step_id id) {
+    if (sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
+    step_exec.mark_drained(id);
+}
+
+llama_step_result<llama_step_future> llama_context::decode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key) {
+    using res_t = llama_step_result<llama_step_future>;
+    llama_step_future fut;
+    bool issued = false;
+    const int rc = decode_impl(batch_inp, trace_key, &fut, &issued);
+    if (rc == 0) {
+        return res_t::success(std::move(fut));
+    }
+    if (issued) {
+        return res_t::failure(LLAMA_STEP_ERR_BACKEND_ERROR, rc, true);
+    }
+    switch (rc) {
+        case -5: return res_t::failure(LLAMA_STEP_ERR_OUTPUT_STORAGE_BUSY, rc, false);
+        case -6:
+        case  1: return res_t::failure(LLAMA_STEP_ERR_RESOURCE_BUSY, rc, false);
+        case -7: return res_t::failure(LLAMA_STEP_ERR_COLD_GROWTH_REQUIRED, rc, false);
+        case -1: return res_t::failure(LLAMA_STEP_ERR_INVALID_PLAN, rc, false);
+        default: return res_t::failure(LLAMA_STEP_ERR_BACKEND_ERROR, rc, false);
+    }
+}
+
+llama_step_result<llama_step_future> llama_context::encode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key) {
+    using res_t = llama_step_result<llama_step_future>;
+    llama_step_future fut;
+    bool issued = false;
+    const int rc = encode_impl(batch_inp, trace_key, &fut, &issued);
+    if (rc == 0) {
+        return res_t::success(std::move(fut));
+    }
+    if (issued) {
+        return res_t::failure(LLAMA_STEP_ERR_BACKEND_ERROR, rc, true);
+    }
+    switch (rc) {
+        case -5: return res_t::failure(LLAMA_STEP_ERR_OUTPUT_STORAGE_BUSY, rc, false);
+        case -6: return res_t::failure(LLAMA_STEP_ERR_RESOURCE_BUSY, rc, false);
+        case -7: return res_t::failure(LLAMA_STEP_ERR_COLD_GROWTH_REQUIRED, rc, false);
+        case -1: return res_t::failure(LLAMA_STEP_ERR_INVALID_PLAN, rc, false);
+        default: return res_t::failure(LLAMA_STEP_ERR_BACKEND_ERROR, rc, false);
+    }
+}
+
+llama_step_result<llama_device_handoff_lease> llama_context::acquire_last_step_device_handoff(
+        llama_seq_id seq_id,
+        int32_t      first_row,
+        int32_t      n_rows,
+        int64_t      ring_dst_row,
+        uint64_t     ring_generation) {
+    if (!last_submitted_step.valid()) {
+        return llama_step_result<llama_device_handoff_lease>::failure(LLAMA_STEP_ERR_NOT_FOUND);
+    }
+    ggml_backend_event_t dep = nullptr;
+    if (ev_h_nextn_written_recorded && ev_h_nextn_written) {
+        dep = ev_h_nextn_written.get();
+    } else if (ev_layer_inp_written) {
+        dep = ev_layer_inp_written.get();
+    }
+    return step_exec.acquire_device_handoff(
+            last_submitted_step, seq_id, first_row, n_rows, ring_dst_row, ring_generation, dep);
 }
 
 // An accessor of a decode's outputs waits for the decode, once. Each call used to synchronize every backend: on the
@@ -3559,7 +4045,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // set the input data for the input tensors
     {
         llama_decode_phase_timer t(LLAMA_DECODE_PHASE_SET_INPUTS);
-
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch, sched_gf);
     }
@@ -3599,7 +4084,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
-    llama_outputs_pending_guard pending{outputs_pending};
+    return encode_impl(batch_inp, 0, nullptr, nullptr);
+}
+
+int llama_context::encode_impl(const llama_batch_ext & batch_inp, uint64_t trace_key, llama_step_future * out_future, bool * issued) {
+    if (issued != nullptr) {
+        *issued = false;
+    }
+    if (const auto error = release_legacy_step_handles(/*observe_compute=*/ true); error != LLAMA_STEP_ERR_NONE) {
+        LLAMA_LOG_ERROR("%s: previous legacy handoff failed: %s\n", __func__, llama_step_error_name(error));
+        return -2;
+    }
     ++state_epoch;
 
     mtp_index.tensor = nullptr;
@@ -3663,6 +4158,12 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    const bool enc_has_host = n_outputs_all > 0 || (cparams.embeddings_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE);
+    if (enc_has_host && !reconcile_output_slab()) {
+        LLAMA_LOG_ERROR("%s: refusing to overwrite host output buffer while a step result is held\n", __func__);
+        return -5;
+    }
+
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_outputs_all);
@@ -3675,6 +4176,59 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     n_outputs = n_outputs_all;
+
+    ggml_backend_t primary_backend = backend_ptrs.empty() ? nullptr : backend_ptrs[0];
+    const uint32_t n_ranks = (primary_backend && ggml_backend_is_meta(primary_backend))
+            ? (uint32_t) ggml_backend_meta_n_backends(primary_backend) : 1u;
+    const uint64_t all_ranks_mask = n_ranks >= 64 ? ~uint64_t(0) : ((uint64_t(1) << n_ranks) - 1);
+
+    llama_step_plan plan;
+    plan.trace_key          = trace_key;
+    plan.n_tokens           = n_tokens;
+    plan.n_outputs          = n_outputs_all;
+    plan.n_vocab            = (int32_t) n_vocab;
+    plan.n_ranks            = n_ranks;
+    plan.h2d_rank_mask      = all_ranks_mask;
+    plan.compute_rank_mask  = all_ranks_mask;
+    plan.readback_rank_mask = enc_has_host ? all_ranks_mask : 0;
+    plan.output_pool        = LLAMA_STEP_POOL_FULL;
+    plan.output_kind        = !enc_has_host ? LLAMA_STEP_OUTPUT_NO_HOST
+            : (cparams.embeddings && !graph_has_logits ? LLAMA_STEP_OUTPUT_AUX : LLAMA_STEP_OUTPUT_FULL_LOGITS);
+    if (cparams.embeddings) {
+        plan.aux_flags |= cparams.pooling_type == LLAMA_POOLING_TYPE_NONE ? LLAMA_STEP_AUX_EMBD : LLAMA_STEP_AUX_EMBD_SEQ;
+    }
+    if (cparams.embeddings_nextn) {
+        plan.aux_flags |= LLAMA_STEP_AUX_NEXTN;
+    }
+    for (uint32_t i = 0; i < n_outputs_all; ++i) {
+        llama_step_row_meta rm;
+        rm.logical_row = (int32_t) i;
+        rm.batch_idx   = out_ids[i];
+        if ((size_t) rm.batch_idx < batch_inp.tokens.size()) {
+            const auto & tok = batch_inp.tokens[rm.batch_idx];
+            rm.seq_id = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+            rm.pos    = tok.pos[0];
+        }
+        rm.row_kind = plan.output_kind;
+        plan.rows.push_back(rm);
+    }
+
+    auto staged = step_exec.stage(plan);
+    if (!staged.ok()) {
+        return step_stage_refusal_code(staged.error());
+    }
+    const llama_step_id step_id = staged.value();
+    auto submitted = step_exec.submit(step_id,
+            [this]() { this->finish_step_events(); },
+            [this]() { this->finish_step_compute(); });
+    if (!submitted.ok()) {
+        step_exec.cancel_step(step_id);
+        return -2;
+    }
+    llama_step_future step_fut = std::move(submitted.value());
+    if (issued != nullptr) {
+        *issued = true;
+    }
 
     const auto causal_attn_org = cparams.causal_attn;
 
@@ -3689,6 +4243,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     cparams.causal_attn = causal_attn_org;
 
     if (!res) {
+        step_exec.fail_step(step_id, LLAMA_STEP_STAGE_COMPUTE, LLAMA_STEP_ERR_BACKEND_ERROR,
+                LLAMA_STEP_RECOVERY_RETRYABLE, (int32_t) status);
+        drain_failed_step(step_id);
         switch (status) {
             case GGML_STATUS_ABORTED:      return  2;
             case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -3802,6 +4359,18 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    // The encoder records no step events: its completion is observed by waiting for the scheduler.
+    last_submitted_step      = step_id;
+    ev_step_compute_recorded = false;
+    step_inflight_q.push_back({ step_id, std::move(plan), 1u, /*freeze_rows=*/ out_future != nullptr, /*readback_evt=*/ false });
+    outputs_pending = enc_has_host;
+
+    if (out_future != nullptr) {
+        *out_future = std::move(step_fut);
+    } else {
+        legacy_step_future = std::move(step_fut);
+    }
+
     return 0;
 }
 
@@ -3865,6 +4434,13 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
+    return decode_impl(batch_inp, 0, nullptr, nullptr, completed);
+}
+
+int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace_key, llama_step_future * out_future, bool * issued, bool * completed) {
+    if (issued != nullptr) {
+        *issued = false;
+    }
     ggml_ledger_step();
     llama_ledger_memory(this);
     llama_decode_phase_timer t_decode(LLAMA_DECODE_PHASE_DECODE_TOTAL);
@@ -3872,14 +4448,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
         static const int slot_rows = ggml_ledger_slot("decode.rows");
         ggml_ledger_add(slot_rows, (int64_t) batch_inp.tokens.size());
     }
-    llama_outputs_pending_guard pending{outputs_pending};
+    if (const auto error = release_legacy_step_handles(/*observe_compute=*/ true); error != LLAMA_STEP_ERR_NONE) {
+        LLAMA_LOG_ERROR("%s: previous legacy handoff failed: %s\n", __func__, llama_step_error_name(error));
+        return -2;
+    }
     ++state_epoch;
 
     // An unconsumed selection from an earlier decode is not a draft step.
     mtp_index.tensor = nullptr;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
-        return encode(batch_inp);
+        return encode_impl(batch_inp, trace_key, out_future, issued);
     }
 
     if (batch_inp.tokens.empty()) {
@@ -3993,21 +4572,55 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
 
     GGML_ASSERT((cparams.causal_attn || chunk_feed || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
+    const bool write_h_nextn_planned = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
+    const bool nextn_to_store_planned = nextn_store && nextn_is_target &&
+            cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+            cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+            n_tokens_all >= nextn_store->min_rows && (int64_t) n_tokens_all <= nextn_store->n_batch;
+    const bool need_host_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_masked &&
+            cparams.pooling_type == LLAMA_POOLING_TYPE_NONE &&
+            !write_h_nextn_planned && !nextn_to_store_planned && n_tokens_all > 0;
+    bool need_host_layer_inp = false;
+    if (!cparams.embeddings_layer_inp_dev) {
+        for (bool enabled : cparams.embeddings_layer_inp) {
+            if (enabled) {
+                need_host_layer_inp = true;
+                break;
+            }
+        }
+    }
+    const bool has_host_output = n_outputs_all > 0 || need_host_nextn || need_host_layer_inp;
+    // A step without host rows leaves a result somebody owns alone: its rows, the sampling state and the order of the
+    // rows stay as the step that made them left them.
+    const bool preserve_active_host = !has_host_output && output_slab_busy();
+    const uint32_t saved_n_outputs = n_outputs;
+
+    // A step with host rows needs the output storage free: a result somebody still holds is refused, one that was
+    // dropped is finished on the execution side and its storage freed first.
+    if (has_host_output && !reconcile_output_slab()) {
+        LLAMA_LOG_ERROR("%s: refusing to overwrite host output buffer while a step result is held\n", __func__);
+        return -5;
+    }
+
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
-    if (!embd_seq.empty()) {
-        synchronize();
+    if (!preserve_active_host) {
+        if (!embd_seq.empty()) {
+            synchronize();
+        }
+        embd_seq.clear();
     }
-    embd_seq.clear();
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
     n_queued_tokens += n_tokens_all;
 
-    output_swaps.clear();
-    nextn_order.clear();
-    embd_batch_idxs.clear();
+    if (!preserve_active_host) {
+        output_swaps.clear();
+        nextn_order.clear();
+        embd_batch_idxs.clear();
+    }
 
     sched_reserve();
 
@@ -4095,10 +4708,159 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
     }
     t_memory.stop();
 
-    // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
-        LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+    // reserve output buffer (skip for NO_HOST steps when an active host reader holds a lease)
+    if (!preserve_active_host) {
+        if (output_reserve(n_outputs_all) < n_outputs_all) {
+            LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
+            return -2;
+        };
+    }
+
+    // Build and admit immutable step plan before entering GPU submission.
+    ggml_backend_t primary_backend = backend_ptrs.empty() ? nullptr : backend_ptrs[0];
+    const uint32_t step_n_ranks = (primary_backend && ggml_backend_is_meta(primary_backend))
+            ? (uint32_t) ggml_backend_meta_n_backends(primary_backend) : 1u;
+    const uint64_t all_ranks_mask = step_n_ranks >= 64 ? ~uint64_t(0) : ((uint64_t(1) << step_n_ranks) - 1);
+
+    llama_step_plan step_plan;
+    step_plan.trace_key          = trace_key;
+    step_plan.n_tokens           = n_tokens_all;
+    step_plan.n_outputs          = n_outputs_all;
+    step_plan.n_vocab            = (int32_t) n_vocab;
+    step_plan.n_ranks            = step_n_ranks;
+    step_plan.h2d_rank_mask      = all_ranks_mask;
+    step_plan.compute_rank_mask  = all_ranks_mask;
+    step_plan.readback_rank_mask = has_host_output ? all_ranks_mask : 0;
+    step_plan.has_device_handoff = (layer_inp_dev != nullptr) || write_h_nextn_planned || nextn_to_store_planned;
+    step_plan.output_pool        = LLAMA_STEP_POOL_FULL; // the context keeps one output buffer
+
+    if (cparams.embeddings && n_outputs_all > 0) {
+        step_plan.aux_flags |= cparams.pooling_type == LLAMA_POOLING_TYPE_NONE ? LLAMA_STEP_AUX_EMBD : LLAMA_STEP_AUX_EMBD_SEQ;
+    }
+    if (need_host_nextn || (cparams.embeddings_nextn && cparams.embeddings_nextn_masked && n_outputs_all > 0)) {
+        step_plan.aux_flags |= LLAMA_STEP_AUX_NEXTN;
+    }
+    if (need_host_layer_inp) {
+        step_plan.aux_flags |= LLAMA_STEP_AUX_LAYER_INP;
+    }
+    if (!cparams.lens_layers.empty() && n_outputs_all > 0) {
+        step_plan.aux_flags |= LLAMA_STEP_AUX_LENS;
+    }
+    if (has_samplers && n_outputs_all > 0) {
+        step_plan.aux_flags |= LLAMA_STEP_AUX_SAMPLED;
+    }
+
+    if (!has_host_output) {
+        step_plan.output_kind = LLAMA_STEP_OUTPUT_NO_HOST;
+    } else if (n_outputs_all == 0) {
+        step_plan.output_kind = LLAMA_STEP_OUTPUT_AUX;
+    } else if (llama_model_is_inkling_draft(model) || model.arch == LLM_ARCH_DFLASH) {
+        step_plan.output_kind = LLAMA_STEP_OUTPUT_DRAFT_PROPOSALS;
+    } else if (cparams.embeddings && !graph_has_logits) {
+        step_plan.output_kind = LLAMA_STEP_OUTPUT_AUX;
+    } else {
+        uint32_t n_compact = 0;
+        uint32_t n_greedy  = 0;
+        uint32_t n_full    = 0;
+        int32_t  logical_r = 0;
+        for (size_t idx = 0; idx < batch_inp.tokens.size(); ++idx) {
+            const auto & tok = batch_inp.tokens[idx];
+            if (!output_all && !tok.output) {
+                continue;
+            }
+            const llama_seq_id seq_id = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+            bool row_compact = false;
+            bool row_greedy  = false;
+            if (cand.k > 0 && cand.records.has_data() && tok.seq_ids.size() == 1) {
+                const auto it = cand.seqs.find(seq_id);
+                if (it != cand.seqs.end()) {
+                    if (cand_greedy(seq_id) && model.arch == LLM_ARCH_INKLING2) {
+                        row_compact = true;
+                        row_greedy  = true;
+                    } else if (it->second == candidates_info::SEQ_TEMP_SAMPLE && model.arch == LLM_ARCH_INKLING2) {
+                        row_compact = true;
+                    } else if (it->second == candidates_info::SEQ_TOP_K || it->second == candidates_info::SEQ_GREEDY_TOP_K) {
+                        row_compact = true;
+                    }
+                }
+            }
+            llama_step_row_meta rm;
+            rm.logical_row = logical_r++;
+            rm.batch_idx   = (int32_t) idx;
+            rm.seq_id      = seq_id;
+            rm.pos         = tok.pos[0];
+            if (row_compact) {
+                rm.row_kind = LLAMA_STEP_OUTPUT_COMPACT_VERIFY;
+                n_compact++;
+                if (row_greedy) {
+                    n_greedy++;
+                }
+            } else {
+                rm.row_kind = LLAMA_STEP_OUTPUT_FULL_LOGITS;
+                n_full++;
+            }
+            step_plan.rows.push_back(rm);
+        }
+        if (n_compact == n_outputs_all && n_full == 0 && step_plan.aux_flags == LLAMA_STEP_AUX_NONE) {
+            step_plan.output_kind  = LLAMA_STEP_OUTPUT_COMPACT_VERIFY;
+            step_plan.exact_greedy = (n_greedy == n_outputs_all);
+        } else if (n_compact == 0 && step_plan.aux_flags == LLAMA_STEP_AUX_NONE) {
+            step_plan.output_kind = LLAMA_STEP_OUTPUT_FULL_LOGITS;
+        } else {
+            step_plan.output_kind = LLAMA_STEP_OUTPUT_MIXED;
+        }
+    }
+
+    if (has_host_output && step_plan.rows.empty() && n_outputs_all > 0) {
+        int32_t logical_r = 0;
+        for (size_t idx = 0; idx < batch_inp.tokens.size(); ++idx) {
+            const auto & tok = batch_inp.tokens[idx];
+            if (!output_all && !tok.output) {
+                continue;
+            }
+            llama_step_row_meta rm;
+            rm.logical_row = logical_r++;
+            rm.batch_idx   = (int32_t) idx;
+            rm.seq_id      = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+            rm.pos         = tok.pos[0];
+            rm.row_kind    = step_plan.output_kind;
+            step_plan.rows.push_back(rm);
+        }
+    }
+
+    if (step_plan.has_device_handoff) {
+        ensure_step_bank();
+    }
+
+    auto staged_step = step_exec.stage(step_plan);
+    if (!staged_step.ok()) {
+        return step_stage_refusal_code(staged_step.error());
+    }
+    const llama_step_id step_id = staged_step.value();
+    auto submitted_step = step_exec.submit(step_id,
+            [this]() { this->finish_step_events(); },
+            [this]() { this->finish_step_compute(); });
+    if (!submitted_step.ok()) {
+        step_exec.cancel_step(step_id);
         return -2;
+    }
+    llama_step_future step_fut = std::move(submitted_step.value());
+    if (issued != nullptr) {
+        *issued = true;
+    }
+
+    uint32_t       ubatch_count     = 0;
+    ggml_backend_t readback_backend = nullptr;
+    bool           multi_readback   = false;
+    const auto note_readback_backend = [&](ggml_backend_t b) {
+        if (!b) {
+            return;
+        }
+        if (readback_backend == nullptr) {
+            readback_backend = b;
+        } else if (readback_backend != b) {
+            multi_readback = true;
+        }
     };
 
     // the MTP store (llama_set_nextn_source): a target batch of min_rows rows or more writes every hidden row there by
@@ -4228,6 +4990,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            if (preserve_active_host) {
+                n_outputs = saved_n_outputs;
+            }
             // Invalidate rollback depth published for the failed ubatch before cleanup.
             mctx->on_fail();
 
@@ -4260,6 +5025,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
                 }
             }
 
+            step_exec.fail_step(step_id, LLAMA_STEP_STAGE_COMPUTE, LLAMA_STEP_ERR_BACKEND_ERROR,
+                    status == GGML_STATUS_ABORTED ? LLAMA_STEP_RECOVERY_CANCELLED : LLAMA_STEP_RECOVERY_RETRYABLE,
+                    (int32_t) status);
+            drain_failed_step(step_id);
+
             switch (status) {
                 case GGML_STATUS_ABORTED:      return  2;
                 case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -4267,6 +5037,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
         }
+        ++ubatch_count;
 
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
@@ -4348,11 +5119,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
 
             ggml_backend_t backend_cand = ggml_backend_sched_get_tensor_backend(sched_res, t_cand);
             GGML_ASSERT(backend_cand != nullptr);
+            note_readback_backend(backend_cand);
             ggml_backend_tensor_get_async(backend_cand, t_cand, cand.records.data + (size_t) n_outputs_prev*cand.n_record, 0, ggml_nbytes(t_cand));
             if (auto * draw = res->t_draft_draw) {
                 const size_t stride = 1 + 3*cand.k;
                 GGML_ASSERT(cand.draft_draw.has_data() && draw->ne[0] == (int64_t) stride && draw->ne[1] == n_outputs);
                 auto * backend_draw = ggml_backend_sched_get_tensor_backend(sched_res, draw);
+                note_readback_backend(backend_draw);
                 ggml_backend_tensor_get_async(backend_draw, draw, cand.draft_draw.data + n_outputs_prev*stride, 0, ggml_nbytes(draw));
             }
         }
@@ -4362,6 +5135,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched_res, t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
+            note_readback_backend(backend_res);
 
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
@@ -4584,17 +5358,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
     }
 
     // set to total number of outputs in the batch, for use in llama_get_logits_ith
-    n_outputs = n_outputs_all;
+    n_outputs = preserve_active_host ? saved_n_outputs : n_outputs_all;
 
     // set output mappings
-    if (n_outputs > 0) {
+    if (n_outputs_all > 0) {
         bool sorted_output = true;
 
         auto & out_ids = balloc->get_out_ids();
 
-        GGML_ASSERT(out_ids.size() == (size_t) n_outputs);
+        GGML_ASSERT(out_ids.size() == (size_t) n_outputs_all);
 
-        for (int64_t i = 0; i < n_outputs; ++i) {
+        for (int64_t i = 0; i < n_outputs_all; ++i) {
             int64_t out_id = out_ids[i];
             output_ids[out_id] = i;
             if (out_id != i) {
@@ -4604,14 +5378,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
 
         // make the outputs have the same order they had in the user-provided batch
         // note: this is mostly relevant for recurrent models atm
-        if (!sorted_output && n_outputs > 1) {
-            GGML_ASSERT((size_t) n_outputs == out_ids.size());
+        if (!sorted_output && n_outputs_all > 1) {
+            GGML_ASSERT((size_t) n_outputs_all == out_ids.size());
 
             // TODO: is there something more efficient which also minimizes swaps?
             // selection sort, to minimize swaps (from https://en.wikipedia.org/wiki/Selection_sort)
-            for (uint32_t i = 0; i < n_outputs - 1; ++i) {
+            for (uint32_t i = 0; i < n_outputs_all - 1; ++i) {
                 uint32_t j_min = i;
-                for (uint32_t j = i + 1; j < n_outputs; ++j) {
+                for (uint32_t j = i + 1; j < n_outputs_all; ++j) {
                     if (out_ids[j] < out_ids[j_min]) {
                         j_min = j;
                     }
@@ -4627,23 +5401,65 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
 
             std::fill(output_ids.begin(), output_ids.end(), -1);
 
-            for (uint32_t i = 0; i < n_outputs; ++i) {
+            for (uint32_t i = 0; i < n_outputs_all; ++i) {
                 output_ids[out_ids[i]] = i;
             }
         }
     }
 
-    // wait for the computation to finish (automatically done when obtaining the model output)
-    //synchronize();
-
-    if (completed) {
+    if (completed != nullptr) {
         *completed = true;
     }
-
     // a sequence of the batch the memory dropped while placing it: what was computed for it started from no state
     if (const llama_seq_id seq_id = batch_seq_lost(); seq_id >= 0) {
         LLAMA_LOG_ERROR("%s: the memory dropped the state of sequence %d during this decode: its outputs are not to be used\n", __func__, seq_id);
+        step_exec.fail_step(step_id, LLAMA_STEP_STAGE_COMPUTE, LLAMA_STEP_ERR_BACKEND_ERROR,
+                LLAMA_STEP_RECOVERY_RETRYABLE, -4);
+        drain_failed_step(step_id);
         return -4;
+    }
+
+    // Record step-level completion markers outside graph capture.
+    // No-host prefills skip readback events completely.
+    const bool track_readback_event = has_host_output && !multi_readback &&
+            !need_host_layer_inp && !need_host_nextn && !has_samplers &&
+            !cparams.embeddings && cparams.lens_layers.empty() && readback_backend != nullptr;
+    ensure_step_events(primary_backend, track_readback_event ? readback_backend : nullptr);
+
+    // The compute event is recorded after the latest issued step: observing it completes every earlier one too.
+    ev_step_compute_recorded = false;
+    bool readback_evt        = false;
+    if (ev_step_compute && step_compute_backend != nullptr) {
+        if (ggml_backend_is_meta(step_compute_backend)) {
+            ggml_backend_meta_event_arm(ev_step_compute.get(), step_id.generation, step_plan.compute_rank_mask);
+            ggml_backend_meta_event_record_ranks(step_compute_backend, ev_step_compute.get(), step_plan.compute_rank_mask);
+        } else {
+            ggml_backend_event_record(ev_step_compute.get(), step_compute_backend);
+        }
+        ev_step_compute_recorded   = true;
+        ev_step_compute_generation = step_id.generation;
+    }
+    if (track_readback_event && ev_step_readback && step_readback_backend != nullptr) {
+        if (ggml_backend_is_meta(step_readback_backend)) {
+            ggml_backend_meta_event_arm(ev_step_readback.get(), step_id.generation, step_plan.readback_rank_mask);
+            ggml_backend_meta_event_record_ranks(step_readback_backend, ev_step_readback.get(), step_plan.readback_rank_mask);
+        } else {
+            ggml_backend_event_record(ev_step_readback.get(), step_readback_backend);
+        }
+        readback_evt = true;
+    }
+
+    // Completion is observed on the execution side (finish_step_events or synchronize), never marked here: H2D and
+    // compute are only known done once the compute event was observed.
+    last_submitted_step = step_id;
+    step_inflight_q.push_back({ step_id, std::move(step_plan), std::max<uint32_t>(1u, ubatch_count),
+            /*freeze_rows=*/ out_future != nullptr, readback_evt });
+    outputs_pending = preserve_active_host ? outputs_pending : has_host_output;
+
+    if (out_future != nullptr) {
+        *out_future = std::move(step_fut);
+    } else {
+        legacy_step_future = std::move(step_fut);
     }
 
     return 0;
@@ -4654,6 +5470,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
 //
 
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    // The views, sampling state and row order are laid out again: a held result must never see that.
+    if (output_lease_init && lease_book.output_has_active_readers(/*full_vocab=*/ true, 0)) {
+        LLAMA_LOG_ERROR("%s: cannot reserve outputs while a step result is held by a reader\n", __func__);
+        return 0;
+    }
     logits_valid = false;
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
@@ -4736,6 +5557,12 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 #endif
             synchronize();
 
+            // The buffer is the output storage the lease book tracks: it is replaced only while no step holds it.
+            if (output_lease_init && lease_book.output_state(/*full_vocab=*/ true, 0) != llama_output_slab_state::free) {
+                LLAMA_LOG_ERROR("%s: cannot grow the output buffer while a step result is held\n", __func__);
+                return 0;
+            }
+
             // TODO: not needed?
             buf_output = nullptr;
             logits.data = nullptr;
@@ -4760,6 +5587,15 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             return 0;
         }
         ggml_backend_buffer_clear(buf_output.get(), 0);
+        if (!ensure_output_slab(new_size, (uint32_t) std::max<int64_t>(n_outputs_max, 1), output_dev_host_buft != nullptr)) {
+            LLAMA_LOG_ERROR("%s: the lease book refused the output storage of %.2f MiB\n", __func__, new_size / (1024.0 * 1024.0));
+            return 0;
+        }
+    } else if (!output_lease_init || n_outputs_max > (int64_t) output_slab_rows) {
+        if (!ensure_output_slab(prev_size, (uint32_t) std::max<int64_t>(n_outputs_max, 1), false)) {
+            LLAMA_LOG_ERROR("%s: the lease book refused the output storage rows\n", __func__);
+            return 0;
+        }
     }
 
     float * output_base = (float *) ggml_backend_buffer_get_base(buf_output.get());
@@ -4907,6 +5743,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    // the rows are put in order before the result is published, never under a reader
+    GGML_ASSERT(output_swaps.empty() || !(output_lease_init && lease_book.output_has_active_readers(/*full_vocab=*/ true, 0)));
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
@@ -8075,4 +8913,57 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+uint64_t llama_context_step_epoch(const struct llama_context * ctx) {
+    return ctx ? ctx->step_context_epoch() : 0;
+}
+
+llama_step_id llama_context_last_step_id(const struct llama_context * ctx) {
+    return ctx ? ctx->last_step_id() : llama_step_id{};
+}
+
+llama_step_result<llama_step_future> llama_context_decode_async_step(
+        struct llama_context * ctx,
+        const struct llama_batch_ext & batch_inp,
+        uint64_t trace_key) {
+    if (!ctx) {
+        return llama_step_result<llama_step_future>::failure(LLAMA_STEP_ERR_INVALID_PLAN);
+    }
+    return ctx->decode_async_step(batch_inp, trace_key);
+}
+
+llama_step_result<llama_step_future> llama_context_encode_async_step(
+        struct llama_context * ctx,
+        const struct llama_batch_ext & batch_inp,
+        uint64_t trace_key) {
+    if (!ctx) {
+        return llama_step_result<llama_step_future>::failure(LLAMA_STEP_ERR_INVALID_PLAN);
+    }
+    return ctx->encode_async_step(batch_inp, trace_key);
+}
+
+llama_step_result<llama_device_handoff_lease> llama_context_acquire_device_handoff(
+        struct llama_context * ctx,
+        llama_seq_id           seq_id,
+        int32_t                first_row,
+        int32_t                n_rows,
+        int64_t                ring_dst_row,
+        uint64_t               ring_generation) {
+    if (!ctx) {
+        return llama_step_result<llama_device_handoff_lease>::failure(LLAMA_STEP_ERR_INVALID_PLAN);
+    }
+    return ctx->acquire_last_step_device_handoff(seq_id, first_row, n_rows, ring_dst_row, ring_generation);
+}
+
+bool llama_context_finish_step_events(struct llama_context * ctx) {
+    return ctx ? ctx->finish_step_events() : false;
+}
+
+bool llama_context_has_active_host_readers(const struct llama_context * ctx) {
+    return ctx ? ctx->has_active_host_output_readers() : false;
+}
+
+void llama_context_set_readback_hook_for_test(struct llama_context * ctx, std::function<void(llama_step_id)> hook) {
+    ctx->readback_hook_for_test = std::move(hook);
 }

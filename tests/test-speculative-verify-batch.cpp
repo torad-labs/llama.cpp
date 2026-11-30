@@ -751,6 +751,26 @@ static void test_rejection_keeps_the_target_distribution(int32_t top_k) {
     assert(x2_skew > 30.0);
 }
 
+static void test_single_completed_round_stops_at_the_correction() {
+    const llama_token a = 1000, b = 2000, c = 3000, correction = 4000;
+    const auto row_a = only(a), row_correction = only(correction), row_c = only(c);
+    const llama_tokens proposed = {a, b, c};
+    auto smpl = sampler(17);
+    common_speculative_verify seq;
+    seq.smpl = smpl.get();
+    seq.draft = &proposed;
+    seq.rows = {row_of(row_a), row_of(row_correction), row_of(row_c), row_of(row_a)};
+
+    llama_tokens observed;
+    common_speculative_sample_and_accept_rows(g_vocab, seq, false, [&](size_t idx, llama_token token) {
+        assert(idx == observed.size());
+        assert(common_sampler_get_candidates(smpl.get(), false)->size > 0);
+        observed.push_back(token);
+    });
+    assert((seq.accepted == llama_tokens{a, correction}));
+    assert(observed == seq.accepted);
+}
+
 int main(int argc, char ** argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <vocab-file>\n", argv[0]);
@@ -775,6 +795,7 @@ int main(int argc, char ** argv) {
     test_compact_nonfinite_greedy();
     test_compact_refuses_other_samplers();
     test_compact_skip_verify();
+    test_single_completed_round_stops_at_the_correction();
     test_side_by_side_keeps_what_each_keeps_alone();
     test_rejection_side_by_side_keeps_what_each_keeps_alone();
     test_rejection_keeps_the_target_distribution(5);

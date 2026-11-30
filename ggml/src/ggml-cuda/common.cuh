@@ -1596,25 +1596,151 @@ struct ggml_cuda_graph_cluster {
     }
 };
 #endif
+// CUDA graph executable lifetime FSM (Area 3):
+// Empty -> Capturing -> Ready -> Executing -> DonorUpdating -> Retiring -> Destroyed
+enum class ggml_cuda_graph_exec_state : uint8_t {
+    Empty = 0,
+    Capturing,
+    Ready,
+    Executing,
+    DonorUpdating,
+    Retiring,
+    Destroyed,
+};
+
+constexpr bool ggml_cuda_graph_exec_can_transition(
+        ggml_cuda_graph_exec_state from,
+        ggml_cuda_graph_exec_state to) noexcept {
+    switch (from) {
+        case ggml_cuda_graph_exec_state::Empty:
+            return to == ggml_cuda_graph_exec_state::Capturing ||
+                   to == ggml_cuda_graph_exec_state::Destroyed;
+        case ggml_cuda_graph_exec_state::Capturing:
+            return to == ggml_cuda_graph_exec_state::Ready ||
+                   to == ggml_cuda_graph_exec_state::Retiring;
+        case ggml_cuda_graph_exec_state::Ready:
+            return to == ggml_cuda_graph_exec_state::Executing ||
+                   to == ggml_cuda_graph_exec_state::DonorUpdating ||
+                   to == ggml_cuda_graph_exec_state::Retiring;
+        case ggml_cuda_graph_exec_state::Executing:
+            return to == ggml_cuda_graph_exec_state::Ready ||
+                   to == ggml_cuda_graph_exec_state::Retiring;
+        case ggml_cuda_graph_exec_state::DonorUpdating:
+            return to == ggml_cuda_graph_exec_state::Ready ||
+                   to == ggml_cuda_graph_exec_state::Retiring;
+        case ggml_cuda_graph_exec_state::Retiring:
+            return to == ggml_cuda_graph_exec_state::Destroyed;
+        case ggml_cuda_graph_exec_state::Destroyed:
+            return false;
+    }
+    return false;
+}
+
 struct ggml_cuda_outer_exec {
-    cudaGraphExec_t exec     = nullptr;
-    cudaGraph_t     source   = nullptr;
-    cudaEvent_t     done     = nullptr;
-    bool            launched = false;
-    size_t          n_nodes  = 0;
-    uint64_t        epoch    = 0;
+    cudaGraphExec_t            exec     = nullptr;
+    cudaGraph_t                source   = nullptr;
+    cudaEvent_t                done     = nullptr;
+    bool                       launched = false;
+    size_t                     n_nodes  = 0;
+    uint64_t                   epoch    = 0;
+    uint64_t                   gen      = 0;
+    ggml_cuda_graph_exec_state state    = ggml_cuda_graph_exec_state::Empty;
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
-    ~ggml_cuda_outer_exec() {
+    void transition(ggml_cuda_graph_exec_state next) {
+        GGML_ASSERT(ggml_cuda_graph_exec_can_transition(state, next));
+        state = next;
+    }
+
+    bool poll_quiescent() {
+        if (!launched) {
+            if (state == ggml_cuda_graph_exec_state::Executing) {
+                transition(ggml_cuda_graph_exec_state::Ready);
+            }
+            return true;
+        }
+        if (done == nullptr) {
+            launched = false;
+            if (state == ggml_cuda_graph_exec_state::Executing) {
+                transition(ggml_cuda_graph_exec_state::Ready);
+            }
+            return true;
+        }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const cudaError_t q = cudaEventQuery(done);
+        if (q == cudaErrorNotReady) {
+            return false;
+        }
+        CUDA_CHECK(q);
+        launched = false;
+        if (state == ggml_cuda_graph_exec_state::Executing) {
+            transition(ggml_cuda_graph_exec_state::Ready);
+        }
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void wait_quiescent() {
+        if (launched && done != nullptr) {
+            CUDA_CHECK(cudaEventSynchronize(done));
+            launched = false;
+        }
+        if (state == ggml_cuda_graph_exec_state::Executing) {
+            transition(ggml_cuda_graph_exec_state::Ready);
+        }
+    }
+
+    void destroy_handles() {
+        GGML_ASSERT(!launched);
+        if (state == ggml_cuda_graph_exec_state::Empty) {
+            transition(ggml_cuda_graph_exec_state::Destroyed);
+        } else if (state != ggml_cuda_graph_exec_state::Destroyed) {
+            if (state != ggml_cuda_graph_exec_state::Retiring) {
+                transition(ggml_cuda_graph_exec_state::Retiring);
+            }
+            transition(ggml_cuda_graph_exec_state::Destroyed);
+        }
         if (done != nullptr) {
             CUDA_CHECK(cudaEventDestroy(done));
+            done = nullptr;
         }
         if (exec != nullptr) {
             CUDA_CHECK(cudaGraphExecDestroy(exec));
+            exec = nullptr;
         }
         if (source != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(source));
+            source = nullptr;
+        }
+    }
+
+    ~ggml_cuda_outer_exec() {
+        wait_quiescent();
+        destroy_handles();
+    }
+};
+
+struct ggml_cuda_retired_inner_exec {
+    cudaGraphExec_t            instance        = nullptr;
+    cudaGraph_t                instance_source = nullptr;
+    size_t                     num_nodes       = 0;
+    ggml_cuda_graph_exec_state state           = ggml_cuda_graph_exec_state::Retiring;
+
+    void destroy_handles() {
+        if (state == ggml_cuda_graph_exec_state::Retiring) {
+            GGML_ASSERT(ggml_cuda_graph_exec_can_transition(state, ggml_cuda_graph_exec_state::Destroyed));
+            state = ggml_cuda_graph_exec_state::Destroyed;
+        }
+        if (instance != nullptr) {
+            CUDA_CHECK(cudaGraphExecDestroy(instance));
+            instance = nullptr;
+        }
+        if (instance_source != nullptr) {
+            CUDA_CHECK(cudaGraphDestroy(instance_source));
+            instance_source = nullptr;
         }
     }
 };
@@ -1623,6 +1749,14 @@ struct ggml_cuda_outer_exec {
 struct ggml_cuda_graph {
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
+        if (exec_state == ggml_cuda_graph_exec_state::Empty) {
+            transition_exec(ggml_cuda_graph_exec_state::Destroyed);
+        } else if (exec_state != ggml_cuda_graph_exec_state::Destroyed) {
+            if (exec_state != ggml_cuda_graph_exec_state::Retiring) {
+                transition_exec(ggml_cuda_graph_exec_state::Retiring);
+            }
+            transition_exec(ggml_cuda_graph_exec_state::Destroyed);
+        }
         if (instance != nullptr) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
@@ -1637,6 +1771,25 @@ struct ggml_cuda_graph {
     // CUPTI update callbacks can refer to the original instantiation's nodes after many updates.
     cudaGraph_t instance_source = nullptr;
     cudaGraphExec_t instance = nullptr;
+    ggml_cuda_graph_exec_state exec_state = ggml_cuda_graph_exec_state::Empty;
+    uint64_t exec_gen = 0;
+
+    void transition_exec(ggml_cuda_graph_exec_state next) {
+        GGML_ASSERT(ggml_cuda_graph_exec_can_transition(exec_state, next));
+        exec_state = next;
+    }
+
+    void reset_exec_slot() {
+        // Fresh generation after Destroyed; never resurrects the old executable.
+        GGML_ASSERT(exec_state == ggml_cuda_graph_exec_state::Empty ||
+                    exec_state == ggml_cuda_graph_exec_state::Destroyed);
+        exec_state = ggml_cuda_graph_exec_state::Empty;
+        exec_gen  += 1;
+    }
+
+    bool can_be_donor() const {
+        return instance != nullptr && exec_state == ggml_cuda_graph_exec_state::Ready;
+    }
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters; // the executable's clustered kernel nodes
 #endif
@@ -2590,6 +2743,7 @@ struct ggml_backend_cuda_context {
                         GGML_LOG_INFO("graph_trace layer=cuda event=evict context=%p device=%d uid=%llu reason=idle nodes=%zu\n",
                             (void *) this, device, (unsigned long long) it->second->uid, it->second->num_nodes);
                     }
+                    inner_retire_exec(it->second.get(), /*detach_graph=*/ true);
                     cuda_graph_forget(it->second.get());
                     it = cuda_graphs.erase(it);
                 } else {
@@ -2709,14 +2863,96 @@ struct ggml_backend_cuda_context {
     // last used within a second of the least recently used of all and is among the 256 after it, so it is of the
     // evaluation the caps would take from anyway (a graph rebuilt elsewhere leaves a twin of every one of its
     // executables, all last used together).
+    bool stream_is_quiescent() {
+        cudaStream_t s = streams[device][curr_stream_no];
+        if (s == nullptr) {
+            return true;
+        }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        const cudaError_t q = cudaStreamQuery(s);
+        if (q == cudaErrorNotReady) {
+            return false;
+        }
+        CUDA_CHECK(q);
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    void inner_reap_retired() {
+        if (inner_retiring.empty() || !stream_is_quiescent()) {
+            return;
+        }
+        for (auto & r : inner_retiring) {
+            r.destroy_handles();
+        }
+        inner_retiring.clear();
+        inner_retiring_nodes = 0;
+    }
+
+    void inner_drain_retired() {
+        if (inner_retiring.empty()) {
+            return;
+        }
+        cudaStream_t s = streams[device][curr_stream_no];
+        if (s != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(s));
+        }
+        for (auto & r : inner_retiring) {
+            r.destroy_handles();
+        }
+        inner_retiring.clear();
+        inner_retiring_nodes = 0;
+    }
+
+    // Move an inner graph executable out of live lookup into Retiring; defer destroy until stream quiescence.
+    void inner_retire_exec(ggml_cuda_graph * g, bool detach_graph) {
+        if (g->instance == nullptr) {
+            return;
+        }
+        const bool quiescent = (g->exec_state != ggml_cuda_graph_exec_state::Executing) || stream_is_quiescent();
+        if (quiescent && g->exec_state == ggml_cuda_graph_exec_state::Executing) {
+            g->transition_exec(ggml_cuda_graph_exec_state::Ready);
+        }
+        if (g->exec_state != ggml_cuda_graph_exec_state::Retiring &&
+            g->exec_state != ggml_cuda_graph_exec_state::Destroyed) {
+            g->transition_exec(ggml_cuda_graph_exec_state::Retiring);
+        }
+        ggml_cuda_retired_inner_exec r;
+        r.instance  = g->instance;
+        r.num_nodes = g->held ? g->held_nodes : g->num_nodes;
+        g->instance = nullptr;
+        if (g->instance_source != nullptr && (detach_graph || g->instance_source != g->graph)) {
+            r.instance_source = g->instance_source;
+            if (g->graph == g->instance_source) {
+                g->graph = nullptr;
+            }
+            g->instance_source = nullptr;
+        }
+        cuda_graph_account(g);
+        if (quiescent) {
+            r.destroy_handles();
+        } else {
+            inner_retiring_nodes += r.num_nodes;
+            inner_retiring.push_back(r);
+        }
+        g->transition_exec(ggml_cuda_graph_exec_state::Destroyed);
+        g->reset_exec_slot();
+    }
+
     cuda_graphs_held cuda_graph_make_room(const ggml_cuda_graph * graph, std::unique_ptr<ggml_cuda_graph> * donor = nullptr) {
+        inner_reap_retired();
         const size_t max       = cuda_graphs_max();
         const size_t max_nodes = cuda_graph_nodes_max();
         if (!max && !max_nodes && !graph_mem_stats_enabled() && !graph_trace_enabled()) {
             return {0, 0};
         }
+        const bool stream_idle = stream_is_quiescent();
         for (;;) {
             cuda_graphs_held held = cuda_graphs_held_now; // the others' executables, and this graph's to come
+            held.graphs += inner_retiring.size();
+            held.nodes  += inner_retiring_nodes;
             if (graph->held) {
                 held.graphs--;
                 held.nodes -= graph->held_nodes;
@@ -2736,7 +2972,13 @@ struct ggml_backend_cuda_context {
                 int n = 0;
                 for (ggml_cuda_graph * alike = lru; alike != nullptr && n < 256 &&
                         alike->last_used_time - lru->last_used_time <= 1'000'000; alike = alike->lru_next, ++n) {
-                    if (alike != graph && alike->num_nodes == graph->num_nodes) {
+                    if (alike == graph || alike->num_nodes != graph->num_nodes) {
+                        continue;
+                    }
+                    if (alike->exec_state == ggml_cuda_graph_exec_state::Executing && stream_idle) {
+                        alike->transition_exec(ggml_cuda_graph_exec_state::Ready);
+                    }
+                    if (alike->can_be_donor()) {
                         lru  = alike;
                         give = true;
                         break;
@@ -2752,6 +2994,9 @@ struct ggml_backend_cuda_context {
             }
             const auto it = cuda_graphs.find(*lru->key);
             GGML_ASSERT(it != cuda_graphs.end() && it->second.get() == lru);
+            if (!give) {
+                inner_retire_exec(lru, /*detach_graph=*/ true);
+            }
             cuda_graph_forget(lru);
             if (give) {
                 *donor = std::move(it->second);
@@ -2766,6 +3011,56 @@ struct ggml_backend_cuda_context {
     // the process inside the driver (a segfault in cuGraphInstantiateWithFlags, CUDA 13.3). So a graph gets an
     // executable only while this holds, and is evaluated directly otherwise.
     std::vector<std::unique_ptr<ggml_cuda_outer_exec>> outer_donors;
+    std::vector<std::unique_ptr<ggml_cuda_outer_exec>> outer_retiring;
+    uint64_t                                           outer_exec_gen = 0;
+
+    std::vector<ggml_cuda_retired_inner_exec> inner_retiring;
+    size_t                                    inner_retiring_nodes = 0;
+
+    // Retire an outer executable out of lookup/donor pools; destroy immediately only when quiescent.
+    void outer_retire(std::unique_ptr<ggml_cuda_outer_exec> oe) {
+        if (!oe) {
+            return;
+        }
+        if (oe->state != ggml_cuda_graph_exec_state::Retiring &&
+            oe->state != ggml_cuda_graph_exec_state::Destroyed) {
+            oe->transition(ggml_cuda_graph_exec_state::Retiring);
+        }
+        if (oe->poll_quiescent()) {
+            oe->destroy_handles();
+            return;
+        }
+        outer_retiring.push_back(std::move(oe));
+    }
+
+    void outer_reap_retired() {
+        for (auto it = outer_retiring.begin(); it != outer_retiring.end(); ) {
+            if ((*it)->poll_quiescent()) {
+                (*it)->destroy_handles();
+                it = outer_retiring.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void outer_drain_retired() {
+        for (auto & oe : outer_retiring) {
+            oe->wait_quiescent();
+            oe->destroy_handles();
+        }
+        outer_retiring.clear();
+    }
+
+    void outer_retire_all_donors(bool drain_immediately) {
+        for (auto & oe : outer_donors) {
+            outer_retire(std::move(oe));
+        }
+        outer_donors.clear();
+        if (drain_immediately) {
+            outer_drain_retired();
+        }
+    }
 
     bool cuda_graph_has_donor_room() {
         static const size_t floor_bytes = (size_t) ggml_env_int("GGML_CUDA_GRAPH_MEM_FLOOR_MIB") * 1024 * 1024;
@@ -2789,9 +3084,11 @@ struct ggml_backend_cuda_context {
         if (free_bytes >= floor_bytes) {
             return true;
         }
-        if (!outer_donors.empty()) {
+        if (!outer_donors.empty() || !outer_retiring.empty() || !inner_retiring.empty()) {
             ggml_cuda_set_device(device);
-            outer_donors.clear();
+            outer_retire_all_donors(/*drain_immediately=*/ false);
+            outer_reap_retired();
+            inner_reap_retired();
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             if (free_bytes >= floor_bytes) {
                 return true;
