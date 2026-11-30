@@ -55,7 +55,10 @@ PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
                  "draft": True, "draft_sampling": "greedy", "draft_depth": 7,
                  "context": 6029312, "slot_context": CODING_SLOT_CONTEXT, "kv": "q4_0", "kv_mixed": True, "swa_kv": "q8_0",
-                 "cache_ram": 262144, "keep_graphs": 32, "keep_prompt_graphs": True, "prompt_shapes": 32,
+                 "cache_ram": 262144, "keep_graphs": 64, "keep_prompt_graphs": True, "prompt_shapes": 32,
+                 # v11 sweep (reports/inkling2-v11-host-and-ubatch): target ub2048 beat ub256 300.48 vs 217.59 tok/s warm23 e2e,
+                 # both with 64 kept graphs. The draft keeps its own 256-row ubatch.
+                 "ubatch_size": BATCH_SIZE,
                  # Prompt tokens beside decode match the 256-row retained prompt shape: in the v4 4-card run the
                  # 1024-token mixed steps took 260 ms to 1.41 s and stalled every decoding stream
                  # (reports/inkling2-4card-v4-combined-toks.md). A prompt read alone still fills -b 2048.
@@ -93,7 +96,7 @@ def arguments(argv=None):
     parser.add_argument("--model", type=Path, help="A local GGUF in place of the profile's pack")
     parser.add_argument("--draft", action=argparse.BooleanOptionalAction,
                         help="Use the paired native DSpark draft (tensor-4 default: on when serving the profile pack; "
-                             "also applies the draft layout: ubatch 256, full pool across all cards)")
+                             "also applies the draft layout: full pool across all cards)")
     parser.add_argument("--draft-layout", action=argparse.BooleanOptionalAction,
                         help="Apply the draft layout without a draft: the matched control of a draft A/B")
     parser.add_argument("--draft-model", type=Path, help="An explicit Inkling DSpark GGUF with its own vocabulary tensors")
@@ -151,9 +154,10 @@ def arguments(argv=None):
     parser.add_argument("--reference-sinks", action="store_true",
                         help="Use the padded, shifted relative-position table for comparison with the original attention")
     parser.add_argument("--ubatch-size", type=int,
-                        help=f"Maximum tokens in one physical microbatch (1..{BATCH_SIZE}, default: {BATCH_SIZE} or {DRAFT_UBATCH_SIZE} with a draft)")
+                        help=f"Maximum target tokens in one physical microbatch (1..{BATCH_SIZE}, default: the profile's, {BATCH_SIZE}); "
+                             f"the draft keeps its own {DRAFT_UBATCH_SIZE}")
     parser.add_argument("--keep-graphs", "--kept-graphs", type=int, metavar="N",
-                        help="Keep up to N scheduler graphs (0..256; 0 disables, tensor-4 default: 32) and reuse matching "
+                        help="Keep up to N scheduler graphs (0..256; 0 disables, tensor-4 default: 64) and reuse matching "
                              "batch shapes across sessions with fixed convolution rows.")
     parser.add_argument("--expert-row-limit", type=expert_row_limit, metavar="N|auto",
                         help="Try the SM120 Q3_K/Q4_K/Q5_K routed matrix-vector kernel up to N rows (8..32); "
@@ -313,7 +317,7 @@ def make_plan(args):
         raise ValueError(f"slots must be 1..{MAX_SLOTS}")
     ubatch_size = args.ubatch_size
     if ubatch_size is None:
-        ubatch_size = DRAFT_UBATCH_SIZE if draft_layout else BATCH_SIZE
+        ubatch_size = profile.get("ubatch_size", BATCH_SIZE)
     if not 1 <= ubatch_size <= BATCH_SIZE:
         raise ValueError(f"ubatch-size must be 1..{BATCH_SIZE}")
     if not 0 <= args.keep_graphs <= 256:
