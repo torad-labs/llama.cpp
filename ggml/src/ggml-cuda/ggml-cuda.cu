@@ -12459,6 +12459,7 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
                 oe->epoch = cur_epoch;
                 oe->gen   = ++cuda_ctx->outer_exec_gen;
                 CUDA_CHECK(cudaGraphDestroy(graph));
+                GGML_LOG_DEBUG("%s: %s: %zu nodes, recycled in %.2f ms\n", __func__, cuda_ctx->name.c_str(), n_nodes, t_recycle_us / 1e3);
                 if (cuda_ctx->graph_trace_enabled()) {
                     GGML_LOG_INFO("graph_trace layer=cuda_outer event=recycle context=%p device=%d exec=%p nodes=%zu host_us=%lld rank=%d parent_uid=%llu split_uid=%llu\n",
                         (void *) cuda_ctx, cuda_ctx->device, (void *) oe->exec, n_nodes, (long long) t_recycle_us, rank,
