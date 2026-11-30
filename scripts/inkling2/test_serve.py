@@ -207,6 +207,14 @@ class OptionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "slot-idle-offload"):
             plan("--slot-idle-offload", "-1")
 
+    def test_prefix_cache_pins_is_opt_in(self):
+        self.assertNotIn("--prefix-cache-pins", plan()[0])
+        for limit in ("0", "4"):
+            argv, _ = plan("--prefix-cache-pins", limit)
+            self.assertEqual(argv[argv.index("--prefix-cache-pins") + 1], limit)
+        with self.assertRaisesRegex(ValueError, "prefix-cache-pins"):
+            plan("--prefix-cache-pins", "-1")
+
     def test_cross_session_prefix_copy_can_be_disabled(self):
         self.assertEqual(plan("--prefix-copy")[1], TENSOR4_ENV)
         self.assertEqual(plan("--no-prefix-copy")[1]["LLAMA_SLOT_PREFIX_COPY"], "0")

@@ -666,6 +666,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     server_register_routes(ctx_http, routes);
+    ctx_http.get ("/prefix-cache",          ex_wrapper(routes.get_prefix_pins));
+    ctx_http.post("/prefix-cache",          ex_wrapper(routes.post_prefix_pin));
+    ctx_http.del ("/prefix-cache/:pin_id",   ex_wrapper(routes.delete_prefix_pin));
     server_register_stream_routes(ctx_http,
         server_stream_make_get_handler(),
         server_stream_make_lookup_handler(),

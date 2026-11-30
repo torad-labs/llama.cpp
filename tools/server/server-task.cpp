@@ -10,6 +10,7 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <cinttypes>
 #include <sstream>
 
 //
@@ -1638,6 +1639,10 @@ std::string server_task_result_metrics::to_metrics() {
             "Prompt lookups that did not select a snapshot in the host cache",
             (double) prompt_cache_stats.misses
         }, {
+            "prompt_cache_pin_hits_total",
+            "Number of prompt restores from pinned prefixes",
+            (double) prompt_cache_stats.pin_hits
+        }, {
             "prompt_cache_evictions_total",
             "Prompt cache snapshots dropped to make room",
             (double) prompt_cache_stats.evictions
@@ -1689,6 +1694,14 @@ std::string server_task_result_metrics::to_metrics() {
             "prompt_cache_bytes",
             "Bytes of published snapshots in the host prompt cache",
             (double) prompt_cache_bytes
+        }, {
+            "prompt_cache_pins",
+            "Number of pinned prefixes in the host prompt cache",
+            (double) prompt_cache_pins
+        }, {
+            "prompt_cache_pin_bytes",
+            "Bytes of pinned prefixes in the host prompt cache",
+            (double) prompt_cache_pin_bytes
         }, {
             "prompt_cache_entries",
             "Published snapshots in the host prompt cache",
@@ -1810,26 +1823,150 @@ json server_task_result_apply_lora::to_json() {
 //
 // server_prompt_cache
 //
+json server_prompt_cache_state::pin_json() const {
+    return {{ "id", pin_id }, { "tokens", prompt.n_tokens() }, { "bytes", size() }, { "hits", pin_hits }};
+}
+
+server_prompt_cache::state_iterator server_prompt_cache::oldest_pin(const server_prompt_cache_state * protect) {
+    return std::find_if(states.begin(), states.end(), [&](const auto & state) {
+        return state.pin_id && &state != protect;
+    });
+}
+
+void server_prompt_cache::drop_pin(state_iterator it, const char * reason) {
+    SRV_INF("prefix_pin action=drop id=%" PRIu64 " tokens=%d bytes=%zu reason=%s\n",
+            it->pin_id, it->prompt.n_tokens(), it->size(), reason);
+    erase_state(it);
+}
+
+bool server_prompt_cache::drop_pin(uint64_t id) {
+    const auto it = std::find_if(states.begin(), states.end(), [id](const auto & state) { return state.pin_id == id; });
+    if (id == 0 || it == states.end()) {
+        return false;
+    }
+    drop_pin(it, "request");
+    return true;
+}
+
+server_prompt_cache_state * server_prompt_cache::find_pin(uint64_t id) {
+    const auto it = std::find_if(states.begin(), states.end(), [id](const auto & state) { return state.pin_id == id; });
+    return id && it != states.end() ? &*it : nullptr;
+}
+
+static bool same_pin(const server_prompt_cache_state & state, const server_prompt & prompt) {
+    return state.pin_id && state.prompt.tokens.size() == prompt.tokens.size() &&
+        are_lora_equal(state.prompt.lora, prompt.lora) &&
+        state.prompt.tokens.get_common_prefix(prompt.tokens) == prompt.tokens.size();
+}
+
+server_prompt_cache_state * server_prompt_cache::find_pin(const server_prompt & prompt, bool touch) {
+    const auto it = std::find_if(states.begin(), states.end(), [&](const auto & state) { return same_pin(state, prompt); });
+    if (it == states.end()) {
+        return nullptr;
+    }
+    if (touch) {
+        states.splice(states.end(), states, it);
+    }
+    return &*it;
+}
+
+void server_prompt_cache::touch_pins(const server_prompt & prompt, size_t reused) {
+    if (!total_pins || reused == 0) {
+        return;
+    }
+    auto it = states.begin();
+    for (size_t left = states.size(); left > 0; --left) {
+        const auto cur = it++;
+        const size_t n = cur->prompt.tokens.size();
+        if (cur->pin_id && n <= reused && are_lora_equal(cur->prompt.lora, prompt.lora) &&
+                cur->prompt.tokens.get_common_prefix(prompt.tokens) == n) {
+            states.splice(states.end(), states, cur);
+        }
+    }
+}
+
+json server_prompt_cache::list_pins() const {
+    json pins = json::array();
+    for (const auto & state : states) {
+        if (state.pin_id) {
+            pins.push_back(state.pin_json());
+        }
+    }
+    return {{ "pins", std::move(pins) }};
+}
+
+void server_prompt_cache::checkpoint_budget::add(size_t payload, const server_prompt & prompt) {
+    bytes += payload;
+    for (const auto & checkpoint : prompt.checkpoints) {
+        if (refs[checkpoint.get()]++ == 0) {
+            bytes += checkpoint->size();
+        }
+    }
+}
+
+void server_prompt_cache::checkpoint_budget::remove(size_t payload, const server_prompt & prompt) {
+    bytes -= payload;
+    for (const auto & checkpoint : prompt.checkpoints) {
+        const auto it = refs.find(checkpoint.get());
+        GGML_ASSERT(it != refs.end() && it->second > 0);
+        if (--it->second == 0) {
+            bytes -= checkpoint->size();
+            refs.erase(it);
+        }
+    }
+}
+
+bool server_prompt_cache::checkpoint_budget::fits(size_t limit, size_t payload, const server_prompt & prompt) const {
+    if (bytes > limit || payload > limit - bytes) {
+        return false;
+    }
+    size_t room = limit - bytes - payload;
+    for (const auto & checkpoint : prompt.checkpoints) {
+        if (refs.count(checkpoint.get()) == 0) {
+            if (checkpoint->size() > room) {
+                return false;
+            }
+            room -= checkpoint->size();
+        }
+    }
+    return true;
+}
+
 void server_prompt_cache::insert_state(server_prompt_cache_state && state) {
     state.freeze_size();
     states.push_back(std::move(state));
-    total_bytes += states.back().cached_size;
-    total_tokens += states.back().prompt.n_tokens();
+    const auto & saved = states.back();
+    published_bytes.add(saved.data->size(), saved.prompt);
+    reserved_bytes.add(saved.data->size(), saved.prompt);
+    total_tokens += saved.prompt.n_tokens();
+    if (saved.pin_id) {
+        ++total_pins;
+        pinned_bytes.add(saved.data->size(), saved.prompt);
+        total_pin_tokens += saved.prompt.n_tokens();
+    }
     ++revision;
 }
 
-std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase_state(
-        std::list<server_prompt_cache_state>::const_iterator it, bool for_space) {
-    GGML_ASSERT(total_bytes >= it->cached_size && total_tokens >= (size_t) it->prompt.n_tokens());
-    total_bytes -= it->cached_size;
+server_prompt_cache::state_iterator server_prompt_cache::erase_state(state_iterator it, bool for_space, server_prompt * consume) {
+    GGML_ASSERT(total_tokens >= (size_t) it->prompt.n_tokens());
+    published_bytes.remove(it->data->size(), it->prompt);
+    reserved_bytes.remove(it->data->size(), it->prompt);
     total_tokens -= it->prompt.n_tokens();
     ++revision;
     stats.evictions += for_space;
+    if (it->pin_id) {
+        --total_pins;
+        pinned_bytes.remove(it->data->size(), it->prompt);
+        total_pin_tokens -= it->prompt.n_tokens();
+    }
+    if (consume) {
+        *consume = std::move(it->prompt);
+    }
     return states.erase(it);
 }
 
 size_t server_prompt_cache::size() const {
-    return total_bytes;
+    return published_bytes.bytes;
 }
 
 size_t server_prompt_cache::n_tokens() const {
@@ -1869,7 +2006,7 @@ int server_prompt_cache::erase_snapshot_claim(std::shared_ptr<const server_promp
         return 0;
     }
     const int n_tokens = it->prompt.n_tokens();
-    if (!it->has_other_claims()) {
+    if (!it->pin_id && !it->has_other_claims()) {
         erase_state(it);
     }
     return n_tokens;
@@ -1880,6 +2017,7 @@ const char * server_prompt_cache_reason_name(server_prompt_cache_reason reason) 
         case server_prompt_cache_reason::exchange: return "exchange";
         case server_prompt_cache_reason::idle:     return "idle";
         case server_prompt_cache_reason::pressure: return "pressure";
+        case server_prompt_cache_reason::pin:      return "pin";
     }
     GGML_ABORT("invalid prompt cache reason");
 }
@@ -1979,21 +2117,36 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
     if (prompt.tokens.empty()) {
         return server_prompt_cache_result::empty;
     }
-    async = async && (reason == server_prompt_cache_reason::idle || state_save_async());
+    const bool pin = reason == server_prompt_cache_reason::pin;
+    async = async && (reason == server_prompt_cache_reason::idle || pin || state_save_async());
 
     // A save of the slot that still copies. The slot takes no part in a step meanwhile, so it is this prompt's: a caller
     // that can come back does, and another waits for the copy here and finds it cached below.
     reap(false, protect);
+    if (pin) {
+        if (auto * previous = find_pin(prompt, true)) {
+            if (info) {
+                *info = { id_slot, reason, server_prompt_cache_result::already_cached, prompt.n_tokens(),
+                          previous->size(), ggml_time_us() - t_start, previous->data };
+            }
+            return server_prompt_cache_result::already_cached;
+        }
+        for (const auto & cur : saving) {
+            if (same_pin(cur.state, prompt)) {
+                return server_prompt_cache_result::saving;
+            }
+        }
+    }
     if (const auto it = saving_refused.find(id_slot); it != saving_refused.end()) {
         const auto refused = it->second;
         saving_refused.erase(it);
-        if (async && refused.first == prompt.tokens.size()) {
+        if (!pin && async && refused.first == prompt.tokens.size()) {
             return refused.second;
         }
     }
     for (const auto & cur : saving) {
         if (cur.id_slot == id_slot && cur.ctx_tgt == ctx_tgt) {
-            if (async && cur.state.prompt.tokens.size() == prompt.tokens.size()) {
+            if (!pin && !cur.state.pin_id && async && cur.state.prompt.tokens.size() == prompt.tokens.size()) {
                 return server_prompt_cache_result::saving;
             }
             llama_state_seq_async_wait(cur.ctx_tgt, id_slot);
@@ -2005,20 +2158,24 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
         }
     }
     // the snapshots other slots' saves still copy to
-    size_t size_saving = 0;
+    size_t tokens_saving = 0;
+    size_t pins_saving = 0;
     for (const auto & cur : saving) {
-        size_saving += cur.state.size();
+        tokens_saving += cur.state.prompt.tokens.size();
+        pins_saving += !!cur.state.pin_id;
     }
 
     const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot);
-    if (const auto cached = find_cached(prompt, pos_min, ctx_dft); cached != states.end()) {
-        states.splice(states.end(), states, cached);
+    if (const auto cached = pin ? states.end() : find_cached(prompt, pos_min, ctx_dft); cached != states.end()) {
+        if (!cached->pin_id) {
+            states.splice(states.end(), states, cached);
+        }
         const auto result = server_prompt_cache_result::already_cached;
-        if (reason != server_prompt_cache_reason::exchange) {
-            states.back().reason = reason;
+        if (!cached->pin_id && reason != server_prompt_cache_reason::exchange) {
+            const_cast<server_prompt_cache_state &>(*cached).reason = reason;
         }
         if (info) {
-            *info = { id_slot, reason, result, prompt.n_tokens(), states.back().size(), ggml_time_us() - t_start, states.back().data };
+            *info = { id_slot, reason, result, prompt.n_tokens(), cached->size(), ggml_time_us() - t_start, cached->data };
         }
         return result;
     }
@@ -2055,13 +2212,12 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
             size_new += value;
             return true;
         };
-        bool fits = add_size(size_tgt) && add_size(size_dft);
-        for (const auto & checkpoint : prompt.checkpoints) {
-            fits = fits && add_size(checkpoint->size());
-        }
-        if (!fits || (limit_size > 0 && size_new > limit_size)) {
-            SRV_WRN("cache_save reason=too_large: prompt state exceeds cache size limit (bytes=%zu, limit=%zu)\n",
-                    size_new, limit_size);
+        const bool sizes_fit = add_size(size_tgt) && add_size(size_dft);
+        const size_t payload = size_new;
+        const checkpoint_budget empty_budget;
+        if (!sizes_fit || (limit_size > 0 && !empty_budget.fits(limit_size, payload, prompt))) {
+            SRV_WRN("cache_save reason=too_large: prompt state exceeds cache size limit (payload=%zu, limit=%zu)\n",
+                    payload, limit_size);
             return server_prompt_cache_result::too_large;
         }
         if (size_tgt == 0 || pos_min < 0 || (ctx_dft && size_dft == 0)) {
@@ -2069,20 +2225,45 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
             return server_prompt_cache_result::failed;
         }
 
-        if (limit_size > 0) {
-            const size_t retained = protect ? protect->size() : 0;
-            // the snapshots other slots' saves still copy to are held too, and join the cache when their copies are done
-            if (retained > limit_size || (protect && size_new > limit_size - retained) ||
-                    size_saving > limit_size - size_new ||
-                    (!allow_evict && size() + size_saving > limit_size - size_new)) {
-                SRV_TRC("cache_save reason=no_space slot=%d bytes=%zu protected=%zu saving=%zu limit=%zu\n",
-                        id_slot, size_new, retained, size_saving, limit_size);
+        auto victim = states.end();
+        if (pin) {
+            if (total_pins + pins_saving >= pin_limit) {
+                victim = oldest_pin(protect);
+                if (victim == states.end()) {
+                    return server_prompt_cache_result::no_space;
+                }
+            }
+            pending.pin_id = next_pin_id++;
+        }
+        if (limit_size == 0 && limit_tokens > 0 && pin_limit > 0) {
+            const size_t victim_tokens = victim == states.end() ? 0 : victim->prompt.tokens.size();
+            const size_t protected_tokens = total_pin_tokens + (protect && !protect->pin_id ? protect->prompt.tokens.size() : 0);
+            if (protected_tokens - victim_tokens + tokens_saving > limit_tokens - prompt.tokens.size()) {
                 return server_prompt_cache_result::no_space;
             }
-            // Evictions precede allocation to keep snapshot storage bounded.
-            // The selected incoming state must survive even when saving fails.
-            for (auto it = states.begin(); size() + size_saving > limit_size - size_new && it != states.end();) {
-                if (&*it == protect) {
+        }
+
+        if (limit_size > 0 && !reserved_bytes.fits(limit_size, payload, prompt)) {
+            checkpoint_budget kept;
+            for (const auto & cur : saving) {
+                kept.add(cur.state.data->size(), cur.state.prompt);
+            }
+            for (auto it = states.begin(); it != states.end(); ++it) {
+                if (&*it == protect || (it->pin_id && it != victim)) {
+                    kept.add(it->data->size(), it->prompt);
+                }
+            }
+            if (!allow_evict || !kept.fits(limit_size, payload, prompt)) {
+                SRV_TRC("cache_save reason=no_space slot=%d payload=%zu retained=%zu limit=%zu\n",
+                        id_slot, payload, kept.bytes, limit_size);
+                return server_prompt_cache_result::no_space;
+            }
+            if (victim != states.end()) {
+                drop_pin(victim, "limit");
+            }
+            for (auto it = states.begin(); !reserved_bytes.fits(limit_size, payload, prompt);) {
+                GGML_ASSERT(it != states.end());
+                if (&*it == protect || it->pin_id) {
                     ++it;
                     continue;
                 }
@@ -2094,6 +2275,7 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
         pending.prompt = prompt.clone();
         pending.data->main.resize(size_tgt);
         pending.data->drft.resize(size_dft);
+        size_new = pending.size();
         if (async) {
             const bool ok = llama_state_seq_get_data_async(ctx_tgt, pending.data->main.data(), size_tgt, id_slot,
                         LLAMA_STATE_SEQ_FLAGS_NONE) == size_tgt &&
@@ -2110,6 +2292,7 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
             }
             SRV_TRC("cache_save reason=saving slot=%d tokens=%d bytes=%zu\n", id_slot, prompt.n_tokens(), size_new);
             saving.push_back({ ctx_tgt, ctx_dft, id_slot, t_start, state_copies(ctx_tgt, ctx_dft), std::move(pending) });
+            reserved_bytes.add(payload, saving.back().state.prompt);
             return server_prompt_cache_result::saving;
         }
         if (llama_state_seq_get_data_ext(ctx_tgt, pending.data->main.data(), size_tgt, id_slot,
@@ -2135,11 +2318,18 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
 
 server_prompt_cache_result server_prompt_cache::publish(server_prompt_cache_state && state,
         const server_prompt_cache_state * protect, int32_t id_slot, size_t n_copies, int64_t t_start) {
+    if (state.pin_id && total_pins >= pin_limit) {
+        const auto victim = oldest_pin(protect);
+        if (victim == states.end()) {
+            return server_prompt_cache_result::no_space;
+        }
+        drop_pin(victim, "limit");
+    }
     insert_state(std::move(state));
     const auto * saved = &states.back();
     const auto & tokens = saved->prompt.tokens;
     for (auto it = states.begin(); &*it != saved;) {
-        if (&*it != protect && !it->has_other_claims() && it->prompt.tokens.size() == tokens.size() &&
+        if (&*it != protect && !it->pin_id && !it->has_other_claims() && it->prompt.tokens.size() == tokens.size() &&
                 are_lora_equal(it->prompt.lora, saved->prompt.lora) &&
                 it->prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
             it = erase_state(it);
@@ -2156,7 +2346,9 @@ server_prompt_cache_result server_prompt_cache::publish(server_prompt_cache_stat
             [&](const server_prompt_cache_state & cur) { return &cur == saved; })) {
         return server_prompt_cache_result::no_space;
     }
-    if (reason == server_prompt_cache_reason::exchange) {
+    if (saved->pin_id) {
+        SRV_INF("prefix_pin action=create id=%" PRIu64 " tokens=%d bytes=%zu\n", saved->pin_id, n_tokens, n_bytes);
+    } else if (reason == server_prompt_cache_reason::exchange) {
         SRV_INF("cache_save reason=saved slot=%d tokens=%d bytes=%zu checkpoints=%zu copies=%zu offload_reason=exchange elapsed_ms=%.2f\n",
                 id_slot, n_tokens, n_bytes, n_ckpt, n_copies, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -2225,6 +2417,10 @@ server_prompt_cache_state * server_prompt_cache::find_best(const server_prompt &
             continue;
         }
         const size_t lcp = state.prompt.tokens.get_common_prefix(tokens_new);
+        if (state.pin_id && (tokens_new.has_media() || lcp != state.prompt.tokens.size() || lcp == tokens_new.size() ||
+                (lora_new && !are_lora_equal(state.prompt.lora, *lora_new)))) {
+            continue;
+        }
         const size_t reused = reusable_prefix(state.prompt, tokens_new, state.pos_min, n_swa, lcp);
         SRV_TRC("cache_candidate tokens=%d lcp=%zu reusable=%zu bytes=%zu\n", state.prompt.n_tokens(),
                 lcp, reused, state.size());
@@ -2242,7 +2438,9 @@ server_prompt_cache_state * server_prompt_cache::find_best(const server_prompt &
     if (best == states.end()) {
         return nullptr;
     }
-    states.splice(states.end(), states, best);
+    if (!best->pin_id) {
+        states.splice(states.end(), states, best);
+    }
     return &*best;
 }
 
@@ -2265,6 +2463,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_prompt_cache
 
     // Do not consume any bytes until all restores succeed. A failure leaves a
     // complete snapshot available for retry, never a metadata-only cache hit.
+    consume = consume && !it->pin_id;
     const std::shared_ptr<const server_prompt_data> data = it->data;
     const bool async = state_restore_async();
     const int64_t t_start = ggml_time_us();
@@ -2312,13 +2511,14 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_prompt_cache
     } else {
         restore_done(transfer, async);
     }
+    if (it->pin_id) {
+        ++it->pin_hits;
+        ++stats.pin_hits;
+        SRV_INF("prefix_pin action=hit id=%" PRIu64 " slot=%d tokens=%d bytes=%zu\n",
+                it->pin_id, id_slot, it->prompt.n_tokens(), it->size());
+    }
     if (consume) {
-        GGML_ASSERT(total_bytes >= it->cached_size && total_tokens >= (size_t) it->prompt.n_tokens());
-        total_bytes -= it->cached_size;
-        total_tokens -= it->prompt.n_tokens();
-        prompt = std::move(it->prompt);
-        states.erase(it);
-        ++revision;
+        erase_state(it, false, &prompt);
     } else {
         // The slot keeps only the shared prefix; the conversation the snapshot belongs to stays recoverable.
         prompt = it->prompt.clone();
@@ -2364,6 +2564,7 @@ void server_prompt_cache::reap(bool wait, const server_prompt_cache_state * prot
         const int n_tokens = it->state.prompt.n_tokens();
         const size_t n_bytes = it->state.size();
         const std::weak_ptr<const server_prompt_data> snapshot = it->state.data;
+        reserved_bytes.remove(it->state.data->size(), it->state.prompt);
         const auto result = publish(std::move(it->state), protect, id_slot, it->n_copies, it->t_start);
         if (result != server_prompt_cache_result::saved && reason == server_prompt_cache_reason::exchange) {
             saving_refused[id_slot] = { n_tokens, result };
@@ -2389,7 +2590,7 @@ void server_prompt_cache::reap_one(const server_prompt_cache_state * protect) {
 void server_prompt_cache::update(const server_prompt_cache_state * protect) {
     if (limit_size > 0) {
         for (auto it = states.begin(); size() > limit_size && it != states.end();) {
-            if (&*it == protect) {
+            if (&*it == protect || it->pin_id) {
                 ++it;
                 continue;
             }
@@ -2403,7 +2604,7 @@ void server_prompt_cache::update(const server_prompt_cache_state * protect) {
     // down and evict an exact-fit entry even during a non-evicting save.
     if (limit_size == 0 && limit_tokens > 0) {
         for (auto it = states.begin(); n_tokens() > limit_tokens && it != states.end();) {
-            if (&*it == protect) {
+            if (&*it == protect || it->pin_id) {
                 ++it;
                 continue;
             }
