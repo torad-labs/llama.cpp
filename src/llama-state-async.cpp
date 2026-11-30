@@ -986,8 +986,9 @@ static bool llama_state_fence_device(ggml_backend_dev_t dev) {
     if (is_cuda(dev)) {
         return true;
     }
-    // a meta device is made of registered devices: every one that is not the CPU is a CUDA device
-    static const bool all_cuda = [&]() {
+    // a meta device is made of registered devices: every one that is not the CPU is a CUDA device. Checked on each save,
+    // since a backend can be loaded later
+    const bool all_cuda = [&]() {
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
             ggml_backend_dev_t d = ggml_backend_dev_get(i);
             const auto type = ggml_backend_dev_type(d);
