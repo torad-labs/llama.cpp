@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include <array>
 #include <memory>
 #include <optional>
 #include <set>
@@ -322,6 +323,7 @@ public:
     ggml_tensor * draw = nullptr; // I32 [2, n_outputs]
 
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
+    std::array<uint64_t, 4> binding_generation = {};
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -1129,10 +1131,10 @@ struct llm_graph_params {
                 candidates_sample != other.candidates_sample) {
             return reason::context_parameters;
         }
-        if (layer_inp_dev != other.layer_inp_dev) { return reason::feature_dst; }
-        if (layer_inp_src != other.layer_inp_src) { return reason::feature_src; }
-        if (h_nextn_dev   != other.h_nextn_dev)   { return reason::nextn_dst; }
-        if (h_nextn_src   != other.h_nextn_src)   { return reason::nextn_src; }
+        if (layer_inp_dev != other.layer_inp_dev || binding_generation[0] != other.binding_generation[0]) { return reason::feature_dst; }
+        if (layer_inp_src != other.layer_inp_src || binding_generation[1] != other.binding_generation[1]) { return reason::feature_src; }
+        if (h_nextn_dev != other.h_nextn_dev || binding_generation[2] != other.binding_generation[2]) { return reason::nextn_dst; }
+        if (h_nextn_src != other.h_nextn_src || binding_generation[3] != other.binding_generation[3]) { return reason::nextn_src; }
         if (model != other.model || gtype != other.gtype || cvec != other.cvec || loras != other.loras || cross != other.cross) {
             return reason::model_bindings;
         }
@@ -1222,6 +1224,7 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    int           inkling_mask[2] = {-1, -1};
     ggml_tensor * t_mtp_index   = nullptr; // freshly scored pooled selection, before sparse attention's mask scatter
 
     std::vector<ggml_tensor *> t_layer_inp;

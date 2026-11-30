@@ -535,6 +535,22 @@ graph_shape graph_get_shape(graph_lane lane, const llm_graph_params & params, ui
     return width == 128 ? graph_shape::prompt_128 : graph_shape::prompt_other;
 }
 
+bool graph_is_live_variant(graph_miss_reason reason) {
+    switch (reason) {
+        case graph_miss_reason::kv_extent_base:
+        case graph_miss_reason::kv_extent_swa:
+        case graph_miss_reason::mask_layout:
+        case graph_miss_reason::inkling_mask_kind:
+        case graph_miss_reason::kv_runs:
+        case graph_miss_reason::prune_layout:
+        case graph_miss_reason::tau_mode:
+        case graph_miss_reason::draft_output_layout:
+            return true;
+        default:
+            return false;
+    }
+}
+
 struct graph_ledger_slots {
     struct shape_slots {
         int reason[size_t(graph_miss_reason::count)];
@@ -2580,6 +2596,7 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
 
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
+    ++layer_inp_generation;
 
     layer_inp_dev     = nullptr;
     layer_inp_dev_dev = nullptr;
@@ -2643,6 +2660,7 @@ void llama_context::layer_inp_dev_alloc() {
 
 bool llama_context::h_nextn_dev_alloc() {
     synchronize();
+    ++h_nextn_generation;
 
     auto reset = [&]() {
         h_nextn_dev     = nullptr;
@@ -3007,8 +3025,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool draft_shape = model.arch == LLM_ARCH_DFLASH && !draft_slots_legacy;
     const bool draft_feed_shape = draft_shape && gparams.is_chunked_inkling_draft_feed();
 
+    const bool variant_target = model.arch == LLM_ARCH_INKLING2 && model.hparams.n_expert != 128;
+    const bool variant_draft = llama_model_is_inkling_draft(model) && gparams.n_outputs > 0;
+    const bool variant_prompt = variant_target && ubatch.n_seq_tokens == 128 && (ubatch.n_seqs == 16 || ubatch.n_seqs == 12);
+    const bool variant_verify = (variant_target || variant_draft) && ubatch.n_seq_tokens == 8 &&
+        (ubatch.n_seqs == 23 || ubatch.n_seqs == 22 || ubatch.n_seqs == 20) &&
+        (variant_draft || gparams.n_outputs == ubatch.n_tokens);
+    const bool variant_shape = graph_shared && cparams.n_seq_devices == 1 && ubatch.equal_seqs() && (variant_prompt || variant_verify);
+
     // a shape the slots do not take otherwise, seen before (LLAMA_GRAPH_PROMPT_KEPT): the first sighting is recorded
     bool   prompt_kept = false;
+    bool   prompt_no_fit = false;
     size_t prompt_seen = 0; // its place in graph_prompt_seen
     if (graph_prompt_kept && graph_shared && !graph_reuse_disable &&
             ubatch.n_tokens > graph_slot_max_tokens && !mtp_shape && !prompt_shape && !draft_feed_shape) {
@@ -3017,6 +3044,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         });
         if (seen != graph_prompt_seen.end()) {
             prompt_kept = !seen->no_slot;
+            prompt_no_fit = seen->no_slot;
             prompt_seen = seen - graph_prompt_seen.begin();
             seen->t_seen = graph_clock;
         } else {
@@ -3042,12 +3070,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 refused_uid = result->get_gf()->uid;
             }
         }
-        return !refusal;
+        return refusal;
     };
     bool reuse = false;
     size_t slot_refused = SIZE_MAX;
+    size_t live_variant = SIZE_MAX;
+    size_t oldest_variant = SIZE_MAX;
+    size_t n_live_variants = 0;
     if (!graph_reuse_disable && gf_res_prev_active == res && res->same_shape(gparams)) {
-        reuse = candidate(res, gparams);
+        reuse = !candidate(res, gparams);
         if (reuse) {
             ggml_backend_sched_set_no_capture(sched_gf, res->get_gf(), false);
         }
@@ -3058,11 +3089,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             continue;
         }
         auto gparams_slot = graph_params(slot.res.get(), ubatch, mctx, gtype, slot.sched.get());
-        if (candidate(slot.res.get(), gparams_slot)) {
+        const auto refusal = candidate(slot.res.get(), gparams_slot);
+        if (!refusal) {
             res      = slot.res.get();
             sched_gf = slot.sched.get();
             t_used   = &slot.t_used;
             reuse    = true;
+        } else if (variant_shape && slot.shared_variant && graph_is_live_variant(*refusal)) {
+            ++n_live_variants;
+            if (live_variant == SIZE_MAX || slot.t_used > graph_slots[live_variant].t_used) { live_variant = i; }
+            if (oldest_variant == SIZE_MAX || slot.t_used < graph_slots[oldest_variant].t_used) { oldest_variant = i; }
         } else {
             slot_refused = i;
         }
@@ -3089,12 +3125,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const graph_ledger_slots::shape_slots * build_slots = nullptr;
     const auto trace_build = [&](const char * event, uint64_t uid, uint64_t split_uid, double buf_mib, bool buf_shared) {
         if (graph_trace) {
+            const auto * hybrid = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx);
+            const auto * kv = hybrid ? hybrid->get_attn() : dynamic_cast<const llama_kv_cache_iswa_context *>(mctx);
             LLAMA_LOG_INFO("graph_trace layer=llama event=%s context=%p result=%p uid=%" PRIu64 " parent_uid=%" PRIu64 " split_uid=%" PRIu64
-                " candidate_uid=%" PRIu64 " phase=%s rows=%u seqs=%u outputs=%u rows_per_set=%u sets=%u family=%s reason=%s route=%s slots=%zu slots_allowed=%d nodes=%d buf_mib=%.1f buf_shared=%d host_us=slot:%lld,measure:%lld,build:%lld,alloc:%lld\n",
+                " candidate_uid=%" PRIu64 " phase=%s rows=%u seqs=%u outputs=%u rows_per_set=%u sets=%u lane=%s family=%s kv_base=%u kv_swa=%u mask_base=%d mask_swa=%d reason=%s route=%s slots=%zu slots_allowed=%d nodes=%d buf_mib=%.1f buf_shared=%d host_us=slot:%lld,measure:%lld,build:%lld,alloc:%lld\n",
                 event, (void *) this, (void *) res, uid, uid, split_uid, refused_uid,
                 lane == graph_lane::dspark_feed || lane == graph_lane::dspark_draft ? "dspark" :
                     cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "draft" : "target",
-                ubatch.n_tokens, ubatch.n_seqs_unq, gparams.n_outputs, ubatch.n_seq_tokens, ubatch.n_seqs, graph_shapes[size_t(family)],
+                ubatch.n_tokens, ubatch.n_seqs_unq, gparams.n_outputs, ubatch.n_seq_tokens, ubatch.n_seqs,
+                graph_lanes[size_t(lane)], graph_shapes[size_t(family)], kv ? kv->get_base()->get_n_kv() : 0,
+                kv ? kv->get_swa()->get_n_kv() : 0, res->inkling_mask[0], res->inkling_mask[1],
                 reuse ? "none" : graph_miss_reason_name(miss_reason), reuse ? "none" : graph_routes[size_t(route)],
                 graph_slots.size(), (int) use_slots, gf ? ggml_graph_n_nodes(gf) : 0, buf_mib, (int) buf_shared,
                 (long long) us_slot, (long long) us_measure, (long long) us_build, (long long) us_alloc);
@@ -3149,7 +3189,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // (a plan they do not take would get a buffer of its own, a prompt step's memory a slot). Backends of one
         // buffer type (the CPU's and BLAS's) have one buffer, whose size a scheduler gives at the first of them only.
         bool take_slot = use_slots;
-        route = take_slot ? graph_build_route::main_no_slot : graph_build_route::main_ineligible;
+        route = take_slot ? graph_build_route::main_no_slot :
+            prompt_no_fit ? graph_build_route::main_shared_no_fit : graph_build_route::main_ineligible;
         if (take_slot && prompt_kept) {
             if (!graph_measure_res) {
                 graph_measure_res.reset(new llm_graph_result(sched_max_nodes));
@@ -3184,16 +3225,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             if (!take_slot) {
                 route = graph_build_route::main_shared_no_fit;
-                graph_prompt_seen[prompt_seen].no_slot = true;
+                if (!variant_shape) { graph_prompt_seen[prompt_seen].no_slot = true; }
                 LLAMA_LOG_WARN("process_ubatch: retained shape with %u rows uses the main scheduler (the shared buffers do "
                         "not take it)\n", ubatch.n_tokens);
             }
             part(us_measure);
         }
-        // rebuild over a shape's own refused slot instead of evicting LRU
-        const bool rebuild_refused = take_slot && slot_refused != SIZE_MAX;
         bool devices_low = take_slot && graph_devices_low();
-        if (take_slot && !rebuild_refused) {
+        // Compatibility checks identify live layouts; a changed binding still replaces its stale slot.
+        size_t replace = slot_refused;
+        if (take_slot && replace == SIZE_MAX && (n_live_variants >= 2 || devices_low)) {
+            replace = oldest_variant;
+        }
+        if (take_slot && replace == SIZE_MAX) {
             if (graph_slots.size() < graph_slots_max && !devices_low) {
                 llama_decode_phase_timer t(LLAMA_DECODE_PHASE_GRAPH_NEW);
                 graph_slots.push_back({
@@ -3214,8 +3258,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
         if (take_slot && !graph_slots.empty()) {
             route = graph_build_route::kept_slot;
-            auto & slot = rebuild_refused ? graph_slots[slot_refused] : *std::min_element(graph_slots.begin(), graph_slots.end(),
-                    [](const graph_slot & a, const graph_slot & b) { return a.t_used < b.t_used; });
+            if (replace == SIZE_MAX) {
+                for (size_t i = 0; i < graph_slots.size(); ++i) {
+                    if (i != live_variant && (replace == SIZE_MAX || graph_slots[i].t_used < graph_slots[replace].t_used)) {
+                        replace = i;
+                    }
+                }
+            }
+            auto & slot = graph_slots[replace == SIZE_MAX ? live_variant : replace];
+            slot.shared_variant = variant_shape;
+            ggml_backend_sched_set_shared_only(slot.sched.get(), variant_shape);
             res      = slot.res.get();
             sched_gf = slot.sched.get();
             t_used   = &slot.t_used;
@@ -3248,6 +3300,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             const auto it = std::find_if(graph_slots.begin(), graph_slots.end(),
                     [&](const graph_slot & slot) { return slot.res.get() == res; });
             GGML_ASSERT(it != graph_slots.end());
+            it->sched.reset();
             graph_slots.erase(it);
             res = get_gf_res_prev();
             sched_gf = sched.get();
@@ -3286,6 +3339,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (mtp_index.tensor != nullptr && mtp_index.tensor == lru->res->t_mtp_index) {
                 mtp_index.tensor = nullptr; // an earlier ubatch of this decode left its draft index in that graph
             }
+            lru->sched.reset();
             graph_slots.erase(lru);
             if (t_used) {
                 t_used = &std::find_if(graph_slots.begin(), graph_slots.end(),
@@ -3347,19 +3401,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // main scheduler, whose buffers were reserved for the largest batch when the context was made.
         llama_decode_phase_timer t_alloc(LLAMA_DECODE_PHASE_ALLOC_GRAPH);
         bool allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
-        while (!allocated && evict("no_memory")) {
+        while (!allocated && !variant_shape && evict("no_memory")) {
             if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
             allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
         }
         if (!allocated && t_used) {
-            fallback(graph_build_route::main_alloc_failed, "no device memory");
+            if (variant_shape) {
+                fallback(graph_build_route::main_shared_no_fit, "variant does not fit the existing shared buffers");
+            } else {
+                fallback(graph_build_route::main_alloc_failed, "no device memory");
+            }
             if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
             allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
         }
         // a kept prompt graph stays only in the shared buffers: with a buffer of its own a slot would hold a prompt
         // step's memory on every device, so one that got one all the same (its plan was measured to fit) goes back
         // to the main scheduler and its shape is not tried again
-        if (allocated && t_used && prompt_kept) {
+        if (allocated && t_used && prompt_kept && !variant_shape) {
             bool own = false;
             for (ggml_backend_t backend : backend_ptrs) {
                 own = own || (!ggml_backend_sched_buffer_is_shared(sched_gf, backend) &&
@@ -5069,6 +5127,12 @@ llm_graph_params llama_context::graph_params(
             nextn_mode, nextn_store->t, &nextn_base, &nextn_src, nextn_store->n_batch, nextn_store->n_carry,
             nextn_store->n_devices, &nextn_store->owners, &nextn_store->carry, nextn_store->n_host },
         /*.loop_passes =*/ loop_passes,
+    };
+    params.binding_generation = {
+        params.layer_inp_dev ? layer_inp_generation : 0,
+        params.layer_inp_src ? cparams.ctx_other->layer_inp_generation : 0,
+        params.h_nextn_dev ? h_nextn_generation : 0,
+        params.h_nextn_src ? cparams.ctx_state_src->h_nextn_generation : 0,
     };
     if (graph_any_seqs && cparams.kv_unified && cparams.n_seq_devices == 1) {
         // Inkling reads and writes its fixed convolution rows through indices supplied with each batch.

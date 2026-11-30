@@ -2015,6 +2015,7 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    inkling_mask[0] = inkling_mask[1] = -1;
     t_mtp_index   = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);

@@ -68,6 +68,7 @@
 
 #include "llama-archs-gguf.h"
 #include "../ggml/src/ggml-attn-mask.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-kv-runs.h"
 #include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-model.h"
@@ -665,11 +666,68 @@ int test_graph_ledger(size_t seed) {
     return ok ? 0 : 1;
 }
 
+int test_graph_variants(size_t seed) {
+    GGML_ASSERT(ggml_ledger_on());
+    setenv("LLAMA_GRAPH_SLOTS", "4", 1);
+    setenv("LLAMA_GRAPH_ANY_SEQS", "1", 1);
+    setenv("LLAMA_RS_FIXED_ROWS", "1", 1);
+    setenv("LLAMA_PROMPT_SHAPES", "0", 1);
+    setenv("LLAMA_GRAPH_PROMPT_KEPT", "0", 1);
+    constexpr int n_verify = 20;
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f, {});
+    auto params = llama_context_default_params();
+    params.n_ctx = 2048;
+    params.n_batch = params.n_ubatch = 512;
+    params.n_seq_max = n_verify + 1;
+    params.n_rs_seq = 7;
+    params.n_threads = params.n_threads_batch = 4;
+    params.kv_unified = true;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.attn_mask_bits = false;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    GGML_ASSERT(ctx && llama_set_mtp_graph_reuse(ctx.get(), 7));
+
+    std::vector<std::array<int32_t, 3>> verify;
+    for (int seq = 0; seq < n_verify; ++seq) {
+        const auto rows = span(get_tokens(8, 128, seed + seq), 0, seq);
+        verify.insert(verify.end(), rows.begin(), rows.end());
+    }
+    const auto prefix = span(get_tokens(300, 128, seed + n_verify), 0, n_verify);
+    const graph_ledger_snapshot before;
+    std::vector<float> first[2];
+    bool ok = true;
+    for (int pass = 0; pass < 6; ++pass) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        const int variant = pass % 2;
+        std::vector<float> logits;
+        if (variant) {
+            decode(ctx.get(), prefix, logits, std::vector<size_t>{});
+        }
+        decode(ctx.get(), verify, logits);
+        if (pass < 2) {
+            first[variant] = std::move(logits);
+        } else {
+            ok &= !logits.empty() && logits == first[variant];
+        }
+    }
+    const graph_ledger_snapshot after;
+    const std::string route = "graph.build.route.inkling_target.verify_8.kept_slot";
+    const auto [n0, rows0] = before.totals(route);
+    const auto [n1, rows1] = after.totals(route);
+    printf("20x8 verify variants: kept builds=%lld rows=%lld correct=%d\n",
+        (long long) (n1 - n0), (long long) (rows1 - rows0), ok);
+    return ok && n1 - n0 == 2 && rows1 - rows0 == 320 ? 0 : 1;
+}
+
 } // namespace
 
 int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t dev) {
     if (path == "graph-ledger") {
         return test_graph_ledger(seed);
+    }
+    if (path == "graph-variants") {
+        return test_graph_variants(seed);
     }
     const size_t slash = path.find('/');
     const std::string fname = path.substr(0, slash);

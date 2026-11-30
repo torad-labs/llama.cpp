@@ -383,7 +383,7 @@ static bool check_reset_and_free(std::vector<ggml_backend_dev_t> gpus) {
         buffers[i] = ggml_backend_alloc_ctx_tensors(ctx[i], meta);
         GGML_ASSERT(buffers[i]);
     }
-    GGML_ASSERT(x[0]->data != x[1]->data && y[0]->data != y[1]->data);
+    GGML_ASSERT(buffers[0] != buffers[1]);
     log_counts counts;
     ggml_log_set(log_cb, &counts);
     bool ok = true;

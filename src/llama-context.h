@@ -617,6 +617,7 @@ private:
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched;
         uint64_t               t_used = 0;
+        bool                   shared_variant = false;
     };
     static constexpr uint32_t graph_slot_max_tokens = 32;
     // 3, or LLAMA_GRAPH_SLOTS: with LLAMA_GRAPH_ANY_SEQS a graph serves every set of as many sequences, and a slot for
@@ -702,6 +703,7 @@ private:
     ggml_backend_buffer_ptr buf_output;
 
     // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
+    uint64_t                layer_inp_generation = 0;
     ggml_context_ptr        ctx_layer_inp_dev;
     ggml_backend_buffer_ptr buf_layer_inp_dev;
     ggml_tensor *           layer_inp_dev = nullptr;
@@ -721,6 +723,7 @@ private:
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
+    uint64_t                h_nextn_generation = 0;
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;

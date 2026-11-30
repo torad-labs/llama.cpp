@@ -3024,6 +3024,11 @@ void ggml_backend_sched_set_shared_buffers(ggml_backend_sched_t sched, ggml_gall
     ggml_gallocr_set_shared(sched->galloc, shared);
 }
 
+void ggml_backend_sched_set_shared_only(ggml_backend_sched_t sched, bool shared_only) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_shared_only(sched->galloc, shared_only);
+}
+
 bool ggml_backend_sched_buffer_is_shared(ggml_backend_sched_t sched, ggml_backend_t backend) {
     GGML_ASSERT(sched);
     int backend_index = ggml_backend_sched_backend_id(sched, backend);

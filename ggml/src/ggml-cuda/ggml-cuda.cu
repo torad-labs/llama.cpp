@@ -258,6 +258,8 @@ struct ggml_cuda_ledger_device {
     int span_us      = -1;
     int launch_outer = -1;
     int instantiate  = -1;
+    int outer_instantiate = -1;
+    int outer_recycle = -1;
     int mem_used_mib = -1;
     int graphs_held  = -1;
 
@@ -276,6 +278,8 @@ struct ggml_cuda_ledger_device {
             span_us      = ggml_ledger_slot_at("cuda.span_us", device);
             launch_outer = ggml_ledger_slot_at("cuda.outer.launch", device);
             instantiate  = ggml_ledger_slot_at("cuda.graph.instantiate_us", device);
+            outer_instantiate = ggml_ledger_slot_at("cuda.outer.instantiate_us", device);
+            outer_recycle = ggml_ledger_slot_at("cuda.outer.recycle_us", device);
             mem_used_mib = ggml_ledger_slot_at("cuda.mem.used_mib", device);
             graphs_held  = ggml_ledger_slot_at("cuda.graph.held", device);
         });
@@ -12396,7 +12400,7 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
                 const int64_t t_recycle_us = ggml_time_us() - t_recycle_start;
                 if (ledger) {
                     ggml_ledger_add(ledger->recycle_us, t_recycle_us);
-                    ggml_ledger_add(ggml_ledger_slot_at("cuda.outer.recycle_us", cuda_ctx->device), t_recycle_us);
+                    ggml_ledger_add(ggml_cuda_ledger(cuda_ctx->device).outer_recycle, t_recycle_us);
                 }
                 std::unique_ptr<ggml_cuda_outer_exec> oe = std::move(*it);
                 cuda_ctx->outer_donors.erase(it);
@@ -12443,7 +12447,7 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
     const int64_t t_instantiate_us = ggml_time_us() - t_start_us;
     if (ledger) {
         ggml_ledger_add(ledger->instantiate_us, t_instantiate_us);
-        ggml_ledger_add(ggml_ledger_slot_at("cuda.outer.instantiate_us", cuda_ctx->device), t_instantiate_us);
+        ggml_ledger_add(ggml_cuda_ledger(cuda_ctx->device).outer_instantiate, t_instantiate_us);
     }
     if (mem_stats) { CUDA_CHECK(cudaMemGetInfo(&free_after, &total)); }
     if (mem_stats) {

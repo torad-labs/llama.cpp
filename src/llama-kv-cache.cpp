@@ -3165,7 +3165,11 @@ static void kv_delta_record(kv_delta_kind kind, size_t changed, size_t rebuilt, 
 }
 
 static int kv_delta_pinned_slot() {
-    static const int slot = ggml_ledger_slot("kv.delta.stage.pinned_bytes");
+    static const int slot = [] {
+        const int id = ggml_ledger_slot("kv.delta.stage.pinned_bytes");
+        ggml_ledger_set(id, 0);
+        return id;
+    }();
     return slot;
 }
 
@@ -3223,6 +3227,7 @@ struct llama_kv_delta_buf {
 
     void report_stage(const slot_t & sl) const {
         if (measure_stage) {
+            kv_delta_pinned_slot();
             static const int stage = ggml_ledger_slot("kv.delta.stage.bytes");
             static const int alignment = ggml_ledger_slot("kv.delta.stage.alignment_bytes");
             static const int spill = ggml_ledger_slot("kv.delta.stage.spill_bytes");

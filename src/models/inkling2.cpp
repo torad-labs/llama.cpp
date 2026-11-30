@@ -776,6 +776,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
     for (int i = 0; i < 2; ++i) {
         const auto mode = rel->mask_mode[i] = fused_rel ? rel->classify_mask(params, i) : inkling2_decode_mask::dense;
+        res->inkling_mask[i] = int(mode);
         n_kv_max[i] = mode == inkling2_decode_mask::short_rows ? mask_shapes().short_cells :
                 mode == inkling2_decode_mask::bounded_rows ? rel->cache[i]->get_n_kv()/mask_shapes().pool_share : 0;
         low_mean[i] = mode == inkling2_decode_mask::low_mean;
