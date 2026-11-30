@@ -345,7 +345,7 @@ public:
 
     void input_lost() override;
 
-    bool can_reuse(const llm_graph_params & params) override;
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) override;
 
     // gather the geometry the builder sizes the tensors with, for the check below; shared: a stream a sequence (shared_streams)
     static llm_graph_input_kpool_dims current_dims(

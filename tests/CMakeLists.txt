@@ -308,6 +308,9 @@ set_tests_properties(test-generate-models PROPERTIES
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # each architecture's own run and the recurrent state tests: they use internal functions, as the block above
     llama_test(test-llama-archs)
+    llama_test(test-llama-archs NAME test-inkling-graph-ledger ARGS --inkling-path graph-ledger --inkling-path-device CPU -s 1234)
+    llama_test(test-llama-archs NAME test-inkling-graph-variants ARGS --inkling-path graph-variants --inkling-path-device CPU -s 1234)
+    set_tests_properties(test-inkling-graph-ledger test-inkling-graph-variants PROPERTIES ENVIRONMENT "GGML_LEDGER=1")
     llama_test(test-llama-archs NAME test-glm5next ARGS -a glm5next -s 1234)
     llama_test(test-llama-archs NAME test-glm-nextn-store-cpu ARGS --glm-nextn-store-only --glm-dp-device CPU -s 1234)
     llama_test(test-llama-archs NAME test-qwen35 ARGS -a qwen35 -s 1234)

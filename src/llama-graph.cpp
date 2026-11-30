@@ -1127,88 +1127,66 @@ bool llm_graph_input_kpool::shapes_match(const llm_graph_input_kpool_dims & dims
     return res;
 }
 
-bool llm_graph_input_kpool::can_reuse(const llm_graph_params & params) {
+std::optional<graph_miss_reason> llm_graph_input_kpool::reuse_error(const llm_graph_params & params) {
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_context *>(params.mctx);
 
     mctx_attn = mctx_hyb->get_attn();
     mctx_idx  = mctx_hyb->get_idx();
 
     if (mctx_attn == nullptr || mctx_idx == nullptr) {
-        return false;
+        return graph_miss_reason::input_binding;
     }
 
     draft = params.cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? mctx_hyb->get_mtp_index() : nullptr;
 
-    // GGML_GRAPH_TRACE=1 names the condition that turned the kept graph down, under the reject line of its result
-    static const bool trace = ggml_env_switch("GGML_GRAPH_TRACE");
-    const auto no = [&](const char * why) {
-        // rare next to a step, so the name is looked up each time: the rows of the ubatch the kept graph refused
-        ggml_ledger_add(ggml_ledger_slot_of("graph.kept.reject.kpool", why), params.ubatch.n_tokens);
-        if (trace) {
-            LLAMA_LOG_INFO("graph_trace layer=llama event=kpool_reject why=%s rows=%u seqs=%u draft=%d\n",
-                    why, params.ubatch.n_tokens, params.ubatch.n_seqs_unq, draft != nullptr);
-        }
-        return false;
-    };
-
     // a unified pool's ubatch that can take a stream a sequence takes it, and one that no longer can leaves it
     std::vector<llama_seq_id> seqs;
     const bool shared_now = pool_cells != nullptr && shared_streams(mctx_attn, params.ubatch, params.cparams, params.model->hparams, kpool, seqs);
-    if (shared_now != shared) return no(shared ? "streams_lost" : "streams_gained");
+    if (shared_now != shared) return graph_miss_reason::kpool_streams;
     if (shared && seqs != resident_seqs) {
         // the bank holds every sequence's table and the streams' rows are this ubatch's (set_input): with as many
         // streams, the graph is another set's too
-        if (!params.any_seqs || seqs.size() != resident_seqs.size()) return no("stream_seqs");
+        if (!params.any_seqs || seqs.size() != resident_seqs.size()) return graph_miss_reason::kpool_streams;
         resident_seqs = seqs;
     }
 
     const auto dims = current_dims(mctx_attn, params.ubatch, params.cparams, params.model->hparams, kpool, shared);
     const bool reuse_selection = dims.scoring && !dims.rebuild && draft && draft->can_reuse(params.ubatch, dims.n_kv, kpool*dims.n_dump, kpool);
-    if ((draft_top_k != nullptr) != reuse_selection) return no(reuse_selection ? "selection_gained" : "selection_lost");
+    if ((draft_top_k != nullptr) != reuse_selection) return graph_miss_reason::kpool_selection;
     if (!draft_rows.empty()) {
-        if (draft_rows.size() != params.ubatch.n_tokens) return no("selection_rows");
+        if (draft_rows.size() != params.ubatch.n_tokens) return graph_miss_reason::kpool_selection;
         // one bank's rows are read by their slots, which set_input takes from the ubatch (draft_ids): the graph is then
         // another set's too, while every sequence's selection is in that bank
         const bool any_seqs = params.any_seqs && draft_ids != nullptr;
         for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
             const llama_seq_id seq = params.ubatch.seq_id[i][0];
-            if (draft_rows[i] != draft->backend_row(seq)) return no("selection_store");
+            if (draft_rows[i] != draft->backend_row(seq)) return graph_miss_reason::kpool_selection;
             if (draft_seqs[i] != seq) {
-                if (!any_seqs) return no("selection_seqs");
+                if (!any_seqs) return graph_miss_reason::kpool_selection;
                 draft_seqs[i] = seq;
             }
         }
     }
     if (resident_table) {
         if (resident_seqs.empty()) {
-            if (params.ubatch.n_seqs_unq != 1 || params.ubatch.seq_id_unq[0] != resident_seq) return no("resident_seq");
+            if (params.ubatch.n_seqs_unq != 1 || params.ubatch.seq_id_unq[0] != resident_seq) return graph_miss_reason::kpool_resident;
         } else if (!shared && (params.ubatch.n_seqs_unq != resident_seqs.size() ||
                 !std::equal(resident_seqs.begin(), resident_seqs.end(), params.ubatch.seq_id_unq))) {
-            return no("resident_seqs");
+            return graph_miss_reason::kpool_resident;
         }
         auto & views = mctx_attn->get_kv()->get_kpool_views();
         views.begin();
         for (uint32_t s = 0; s < params.ubatch.n_seqs_unq; ++s) {
             const auto seq = params.ubatch.seq_id_unq[s];
-            if (!views.serve(mctx_attn->get_kv()->get_cells(seq), seq, kpool, dims.n_kv, dims.n_pools)) return no("view");
+            if (!views.serve(mctx_attn->get_kv()->get_cells(seq), seq, kpool, dims.n_kv, dims.n_pools)) return graph_miss_reason::kpool_view;
         }
     }
     sched = params.sched;
 
-    if (shapes_match(dims, *this)) {
-        return true;
+    if (!shapes_match(dims, *this)) {
+        return graph_miss_reason::kpool_layout;
     }
-    if (trace) {
-        LLAMA_LOG_INFO("graph_trace layer=llama event=kpool_reject why=dims rows=%u seqs=%u draft=%d "
-                "now=kv:%lld,pools:%lld,dump:%lld,new:%lld,tail:%lld,rebuild:%d,scoring:%d,streams:%lld "
-                "kept=cells:%lld,sel:%lld,new:%lld,tail:%lld,rebuild:%d\n",
-                params.ubatch.n_tokens, params.ubatch.n_seqs_unq, draft != nullptr,
-                (long long) dims.n_kv, (long long) dims.n_pools, (long long) dims.n_dump, (long long) dims.n_new_max,
-                (long long) dims.n_tail, dims.rebuild, dims.scoring, (long long) dims.n_stream,
-                (long long) (pool_cells ? pool_cells->ne[0] : 0), (long long) (sel_mask ? sel_mask->ne[0] : 0),
-                (long long) n_new_max, (long long) n_tail, rebuild);
-    }
-    return false;
+    return {};
 }
 
 llm_graph_input_attn_kv_msa::llm_graph_input_attn_kv_msa(
@@ -2180,6 +2158,11 @@ const char * graph_miss_reason_name(graph_miss_reason reason) {
         "prune_layout",
         "tau_mode",
         "draft_output_layout",
+        "kpool_streams",
+        "kpool_selection",
+        "kpool_resident",
+        "kpool_view",
+        "kpool_layout",
     };
     static_assert(sizeof(names)/sizeof(names[0]) == size_t(graph_miss_reason::count));
     return names[size_t(reason)];

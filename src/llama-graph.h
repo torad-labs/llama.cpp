@@ -149,6 +149,11 @@ enum class graph_miss_reason {
     prune_layout,
     tau_mode,
     draft_output_layout,
+    kpool_streams,
+    kpool_selection,
+    kpool_resident,
+    kpool_view,
+    kpool_layout,
     count,
 };
 
