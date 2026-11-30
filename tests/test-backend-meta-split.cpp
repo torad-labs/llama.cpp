@@ -1891,52 +1891,72 @@ static bool test_candidates(ggml_backend_dev_t device, int vocab, int rows, int 
     return ok;
 }
 
-static bool test_candidates_sample(ggml_backend_dev_t device) {
-    auto run_once = [&](ggml_backend_dev_t dev, bool sharded, int vocab, int valid, int rows, int k,
-                        const std::array<int64_t, 4> & shards, const std::vector<float> & values,
-                        const std::vector<int32_t> & draw_params, std::vector<uint64_t> & out_records) {
-        ggml_backend_dev_t devs[] = {dev, second_device(dev), dev, second_device(dev)};
-        auto layout = shards;
-        ggml_backend_t backend = ggml_backend_dev_init(sharded ?
-            ggml_backend_meta_device(devs, 4, split_candidate_logits, &layout) : dev, nullptr);
-        ggml_context * weights = ggml_init({ggml_tensor_overhead(), nullptr, true});
-        ggml_context * ctx = ggml_init({16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
-        ggml_tensor * logits = ggml_new_tensor_2d(sharded ? weights : ctx, GGML_TYPE_F32, vocab, rows);
-        ggml_set_input(logits);
-        ggml_backend_buffer_t buffer = nullptr;
-        if (sharded) {
-            buffer = ggml_backend_alloc_ctx_tensors(weights, backend);
-            GGML_ASSERT(buffer);
-            ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+static void run_candidates(ggml_backend_dev_t dev, int ranks, int vocab, int valid, int rows, int k,
+                           const std::array<int64_t, 4> & shards, const std::vector<float> & values,
+                           const std::vector<int32_t> & draw_params, std::vector<uint64_t> & out_records,
+                           const std::vector<int32_t> & skips = {}, float cap = 0.0f, bool perf = false) {
+    const bool sharded = ranks > 1;
+    ggml_backend_dev_t devs[] = {dev, second_device(dev), dev, second_device(dev)};
+    auto layout = shards;
+    ggml_backend_t backend = ggml_backend_dev_init(sharded ?
+        ggml_backend_meta_device(devs, ranks, split_candidate_logits, &layout) : dev, nullptr);
+    ggml_context * weights = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    ggml_context * ctx = ggml_init({16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_tensor * logits = ggml_new_tensor_2d(sharded ? weights : ctx, GGML_TYPE_F32, vocab, rows);
+    ggml_set_input(logits);
+    ggml_backend_buffer_t buffer = nullptr;
+    if (sharded) {
+        buffer = ggml_backend_alloc_ctx_tensors(weights, backend);
+        GGML_ASSERT(buffer);
+        ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    ggml_tensor * dp = draw_params.empty() ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, rows);
+    if (dp) { ggml_set_input(dp); }
+    const int a_max = int(skips.size()/rows);
+    ggml_tensor * skip = a_max ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, a_max, rows) : nullptr;
+    if (skip) { ggml_set_input(skip); }
+    ggml_tensor * capped = cap ? ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, logits, 1.0f/cap)), cap) : logits;
+    ggml_tensor * out = ggml_top_k_candidates_sample(ctx, capped, dp, skip, k, ranks, valid, true);
+    ggml_set_output(out);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    ggml_backend_t backends[] = {backend, cpu};
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
+    ggml_backend_sched_set_tensor_backend(sched, logits, backend);
+    if (dp) { ggml_backend_sched_set_tensor_backend(sched, dp, backend); }
+    if (skip) { ggml_backend_sched_set_tensor_backend(sched, skip, backend); }
+    ggml_backend_sched_set_tensor_backend(sched, out, backend);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched, out) == backend);
+    if (perf) {
+        for (int r = 0; r < rows; ++r) {
+            ggml_backend_tensor_set(logits, values.data(), size_t(r)*vocab*sizeof(float), vocab*sizeof(float));
         }
-        ggml_tensor * dp = draw_params.empty() ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, rows);
-        if (dp) { ggml_set_input(dp); }
-        const int parts = sharded ? 4 : 1;
-        ggml_tensor * out = ggml_top_k_candidates_sample(ctx, logits, dp, k, parts, valid, true);
-        ggml_set_output(out);
-        ggml_cgraph * graph = ggml_new_graph(ctx);
-        ggml_build_forward_expand(graph, out);
-        ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
-        ggml_backend_t backends[] = {backend, cpu};
-        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
-        ggml_backend_sched_set_tensor_backend(sched, logits, backend);
-        if (dp) { ggml_backend_sched_set_tensor_backend(sched, dp, backend); }
-        ggml_backend_sched_set_tensor_backend(sched, out, backend);
-        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+    } else {
         ggml_backend_tensor_set(logits, values.data(), 0, ggml_nbytes(logits));
-        if (dp) { ggml_backend_tensor_set(dp, draw_params.data(), 0, ggml_nbytes(dp)); }
-        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+    }
+    if (dp) { ggml_backend_tensor_set(dp, draw_params.data(), 0, ggml_nbytes(dp)); }
+    if (skip) { ggml_backend_tensor_set(skip, skips.data(), 0, ggml_nbytes(skip)); }
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+    ggml_backend_synchronize(backend);
+    if (perf) {
+        for (int i = 0; i < 50; ++i) {
+            GGML_ASSERT(ggml_backend_sched_graph_compute_async(sched, graph) == GGML_STATUS_SUCCESS);
+        }
         ggml_backend_synchronize(backend);
-        out_records.resize(size_t(k)*parts*rows);
-        ggml_backend_tensor_get(out, out_records.data(), 0, ggml_nbytes(out));
-        ggml_backend_sched_free(sched);
-        ggml_backend_buffer_free(buffer);
-        ggml_free(weights);
-        ggml_free(ctx);
-        ggml_backend_free(backend);
-        ggml_backend_free(cpu);
-    };
+    }
+    out_records.resize(ggml_nelements(out));
+    ggml_backend_tensor_get(out, out_records.data(), 0, ggml_nbytes(out));
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(weights);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    ggml_backend_free(cpu);
+}
 
+static bool test_candidates_sample(ggml_backend_dev_t device) {
     auto pick_winner = [](const std::vector<uint64_t> & recs, int row, int k, int parts, bool check_sampled_clear) {
         float best_val = -INFINITY;
         int32_t best_id = -1;
@@ -1981,13 +2001,13 @@ static bool test_candidates_sample(ggml_backend_dev_t device) {
             dp[2*r + 1] = int32_t(0x9e3779b9u ^ uint32_t(r*131 + k));
         }
         std::vector<uint64_t> cpu_recs, single_recs, meta_recs;
-        run_once(cpu_dev, false, vocab, valid, rows, k, shards, values, dp, cpu_recs);
-        run_once(device,  false, vocab, valid, rows, k, shards, values, dp, single_recs);
-        run_once(device,  true,  vocab, valid, rows, k, shards, values, dp, meta_recs);
+        run_candidates(cpu_dev, 1, vocab, valid, rows, k, shards, values, dp, cpu_recs);
+        run_candidates(device,  1, vocab, valid, rows, k, shards, values, dp, single_recs);
+        run_candidates(device,  4,  vocab, valid, rows, k, shards, values, dp, meta_recs);
         bool k_ok = true;
         if (k == 1) {
             std::vector<uint64_t> greedy;
-            run_once(device, true, vocab, valid, rows, k, shards, values, {}, greedy);
+            run_candidates(device, 4, vocab, valid, rows, k, shards, values, {}, greedy);
             for (int r = 0; r < rows; r += 3) {
                 k_ok &= std::equal(greedy.begin() + 4*r, greedy.begin() + 4*r + 4, meta_recs.begin() + 4*r);
             }
@@ -2019,7 +2039,7 @@ static bool test_candidates_sample(ggml_backend_dev_t device) {
             dp[2*r + 1] = r + 42;
         }
         std::vector<uint64_t> meta_recs;
-        run_once(device, true, vocab, valid, rows, 1, shards, values, dp, meta_recs);
+        run_candidates(device, 4, vocab, valid, rows, 1, shards, values, dp, meta_recs);
         int counts[8] = {};
         for (int r = 0; r < rows; ++r) {
             const int32_t id = pick_winner(meta_recs, r, 1, 4, true);
@@ -2039,8 +2059,130 @@ static bool test_candidates_sample(ggml_backend_dev_t device) {
     return ok;
 }
 
-static bool test_candidates_all(ggml_backend_dev_t device) {
+static std::vector<float> full_softcap(ggml_backend_dev_t dev, const std::vector<float> & values, int vocab, int rows, float cap) {
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    ggml_context * ctx = ggml_init({8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, vocab, rows);
+    ggml_tensor * y = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/cap)), cap);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, y);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+    std::vector<float> result(values.size());
+    ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    return result;
+}
+
+static bool test_skip_candidates(ggml_backend_dev_t dev, int ranks, float cap, int vocab = 80) {
+    constexpr int rows = 10, a_max = 25;
+    const int valid = vocab - 7;
+    std::array<int64_t, 4> shards = {};
+    std::fill_n(shards.begin(), ranks, vocab/ranks);
+    std::vector<float> values(rows*vocab);
+    std::vector<int32_t> skips(rows*a_max, -1);
+    std::mt19937 rng(384718);
+    for (int r = 0; r < rows; ++r) {
+        float * v = values.data() + r*vocab;
+        int * ids = skips.data() + r*a_max;
+        for (int c = 0; c < valid; ++c) { v[c] = float(int(rng() % 10001) - 5000)/913.0f; }
+        std::fill(v + valid, v + vocab, INFINITY);
+        if (r != 0) {
+            for (int a = 0; a < a_max; ++a) { ids[a] = rng() % valid; }
+            ids[4] = ids[1];
+        }
+        if (r == 1) { ids[0] = 5; v[5] = 12; v[19] = v[20] = v[40] = 11; }
+        if (r == 2) { ids[0] = 5; v[5] = v[19] = v[20] = v[40] = 11; }
+        if (r == 3) { std::fill(v, v + valid, -0.0f); v[1] = 0.0f; ids[0] = 1; }
+        if (r == 4 || r == 5) { v[0] = v[21] = NAN; std::fill_n(ids, a_max, r == 4 ? 21 : 0); }
+        if (r == 6) { std::fill(v, v + valid, -INFINITY); std::fill_n(ids, a_max, valid); }
+        if (r == 7) { std::fill(v + 20, v + 40, NAN); ids[0] = valid; ids[1] = -1; }
+        if (r == 8) {
+            for (int a = 0; a < a_max; ++a) { ids[a] = a; }
+            std::fill(v, v + valid, -INFINITY);
+            v[0] = 1.0f;
+            v[1] = std::nextafter(1.0f, 2.0f);
+        }
+        if (r == 9) {
+            std::fill(v, v + valid, 0.0f);
+            std::fill_n(ids, a_max, valid - 1);
+            v[valid - 1] = 1.0f;
+            v[valid - 2] = std::nextafter(0.0f, 1.0f);
+        }
+    }
+    std::vector<uint64_t> recs;
+    run_candidates(dev, ranks, vocab, valid, rows, 1, shards, values, {}, recs, skips, cap);
+    const auto full = cap ? full_softcap(dev, values, vocab, rows, cap) : values;
+    const auto cpu = cap ? full_softcap(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), values, vocab, rows, cap) : values;
+    bool host_equal = true;
+    for (int r = 0; r < rows; ++r) {
+        const int * ids = skips.data() + r*a_max;
+        auto value = [&](int id) { return full[r*vocab + id]; };
+        auto record = [&](int id) -> uint64_t {
+            if (id < 0) { return UINT32_MAX; }
+            float z = value(id);
+            uint32_t bits;
+            memcpy(&bits, &z, sizeof(bits));
+            return (uint64_t(bits) << 32) | uint32_t(id);
+        };
+        for (int p = 0; p < ranks; ++p) {
+            int lo = p*(vocab/ranks), hi = std::min(valid, lo + vocab/ranks), best = -1;
+            bool saw_nan = false;
+            for (int c = lo; c < hi; ++c) {
+                float z = value(c);
+                saw_nan |= std::isnan(z);
+                if (std::find(ids, ids + a_max, c) != ids + a_max || (c != 0 && std::isnan(z))) { continue; }
+                if (best < 0 || z > value(best)) { best = c; }
+            }
+            for (int a = 0; a < a_max + 2; ++a) {
+                uint64_t want = a == 0 ? record(best) : a == 1 ? uint64_t(saw_nan) :
+                    record(ids[a-2] >= lo && ids[a-2] < hi ? ids[a-2] : -1);
+                uint64_t got = recs.at((r*ranks + p)*(a_max + 2) + a);
+                if (a >= 2 && uint32_t(got) != UINT32_MAX && got == want && host_equal) {
+                    uint32_t host;
+                    memcpy(&host, &cpu[r*vocab + uint32_t(got)], sizeof(host));
+                    host_equal = uint32_t(got >> 32) == host;
+                    if (!host_equal) {
+                        printf("FAIL sparse unfused CPU softcap ranks=%d row=%d id=%u GPU=%08x CPU=%08x\n",
+                               ranks, r, uint32_t(got), uint32_t(got >> 32), host);
+                    }
+                }
+                if (got != want) {
+                    printf("FAIL sparse candidates ranks=%d cap=%g row=%d part=%d slot=%d got=%016llx expected=%016llx\n",
+                           ranks, cap, r, p, a, (unsigned long long) got, (unsigned long long) want);
+                    return false;
+                }
+            }
+        }
+    }
+    printf("ok   full-row parity for sparse candidates ranks=%d cap=%g\n", ranks, cap);
+    return host_equal;
+}
+
+static void bench_verify_candidates(ggml_backend_dev_t dev, int a_max) {
+    constexpr int rows = 184, vocab = 50256;
+    std::vector<float> logits(vocab);
+    std::vector<int32_t> skips(rows*a_max);
+    std::mt19937 rng(184);
+    for (float & v : logits) { v = float(int(rng() % 60001) - 30000)/1024.0f; }
+    for (int & id : skips) { id = rng() % 200058; }
+    std::vector<uint64_t> out;
+    run_candidates(dev, 1, vocab, vocab, rows, 1, {}, logits, {}, out, skips, 30.0f, true);
+}
+
+static bool test_skip_candidates_all(ggml_backend_dev_t device) {
     bool ok = true;
+    for (int ranks : {1, 2, 4}) {
+        for (float cap : {0.0f, 30.0f}) { ok = test_skip_candidates(device, ranks, cap) && ok; }
+    }
+    return test_skip_candidates(device, 1, 0.0f, 65549) && ok;
+}
+
+static bool test_candidates_all(ggml_backend_dev_t device) {
+    bool ok = test_skip_candidates_all(device);
     ok = test_candidates_sample(device) && ok;
     for (int k : {1, 10, 40, 296}) {
         ok = test_candidates(device, 17, 3, k, -1, {}) && ok;
@@ -2488,7 +2630,13 @@ int main(int argc, char ** argv) {
     if (argc == 2 && strcmp(argv[1], "--audit") == 0) {
         return test_audit_meta_regressions(gpu) ? 0 : 1;
     }
+    if (argc == 2 && strcmp(argv[1], "--verify-candidates") == 0) { return test_skip_candidates_all(gpu) ? 0 : 1; }
     if (argc == 2 && strcmp(argv[1], "--candidates") == 0) { return test_candidates_all(gpu) ? 0 : 1; }
+    if (argc == 3 && strcmp(argv[1], "--verify-candidates-perf") == 0) {
+        if (strcmp(argv[2], "0") && strcmp(argv[2], "256")) { return 1; }
+        bench_verify_candidates(gpu, atoi(argv[2]));
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "--candidates-perf") == 0) {
         bool ok = true;
         for (int rows : {1, 23, 69}) {

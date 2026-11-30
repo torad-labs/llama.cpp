@@ -9036,8 +9036,39 @@ void ggml_compute_forward_top_k_candidates(const ggml_compute_params * params, g
     for (int64_t row = params->ith; row < dst->ne[2]; row += params->nth) {
         uint64_t * out = (uint64_t *) dst->data + row*parts*k;
         std::fill(out, out + parts*k, uint64_t(UINT32_MAX));
+        if (dst->src[2]) {
+            for (int64_t p = 0; p < parts; ++p) { out[p*k + 1] = 0; }
+        }
         if (count == 0) { continue; }
         const float * values = (const float *) src->data + row*stride;
+        if (const ggml_tensor * skip = dst->src[2]) {
+            const int64_t a_max = skip->ne[0];
+            const int64_t r = row + ggml_get_op_params_i32(dst, 3);
+            const int32_t * ids = (const int32_t *) skip->data + r*a_max;
+            std::fill_n(tmp, ncols, 0);
+            auto record = [&](int32_t col) {
+                uint32_t bits;
+                memcpy(&bits, values + col, sizeof(bits));
+                return (uint64_t(bits) << 32) | uint32_t(offset + col);
+            };
+            for (int64_t a = 0; a < a_max; ++a) {
+                if (ids[a] < offset || ids[a] >= offset + ncols) { continue; }
+                const int32_t col = ids[a] - offset;
+                tmp[col] = 1;
+                out[2 + a] = record(col);
+            }
+            int32_t best = -1;
+            bool saw_nan = false;
+            for (int32_t col = 0; col < ncols; ++col) {
+                const bool nan = std::isnan(values[col]);
+                saw_nan |= nan;
+                if (tmp[col] || (nan && !(first_nan && col == 0))) { continue; }
+                if (best < 0 || values[col] > values[best]) { best = col; }
+            }
+            if (best >= 0) { out[0] = record(best); }
+            out[1] = saw_nan;
+            continue;
+        }
         if (draw_ptr) {
             float inv_temp = 0.0f;
             memcpy(&inv_temp, draw_ptr + 2*row + 0, sizeof(inv_temp));

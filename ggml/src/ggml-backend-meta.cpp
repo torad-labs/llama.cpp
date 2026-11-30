@@ -2193,6 +2193,7 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
 
         if (tensor->op == GGML_OP_TOP_K_CANDIDATES) {
             GGML_ASSERT(!tensor->src[1] || src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(!tensor->src[2] || src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             auto ret = src_ss[0];
             if (ret.axis == GGML_BACKEND_SPLIT_AXIS_0) {
                 GGML_ASSERT(ret.n_segments == 1 && ret.nr[0] == 1);
@@ -2837,6 +2838,9 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
         memcpy(t_ij->op_params, tensor->op_params, sizeof(tensor->op_params));
         if (candidates) {
             ggml_set_op_params_i32(t_ij, 0, int32_t(candidate_offset));
+            candidate_offset += candidate_split.ne[j];
+        } else if (tensor->op == GGML_OP_TOP_K_CANDIDATES && tensor->src[2] && candidate_split.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+            ggml_set_op_params_i32(t_ij, 3, int32_t(candidate_offset));
             candidate_offset += candidate_split.ne[j];
         }
         if (gather) {

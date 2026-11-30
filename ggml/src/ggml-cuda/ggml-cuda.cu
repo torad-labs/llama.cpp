@@ -9844,7 +9844,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 sc0->src[0] && sc0->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(sc0->src[0]) &&
                 ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_TOP_K_CANDIDATES }, { i + 3 }) &&
                 ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, outs, 1)) {
-            ggml_cuda_op_top_k_candidates(*cuda_ctx, topk, sc0->src[0], s1);
+            ggml_cuda_op_top_k_candidates(*cuda_ctx, topk, sc0->src[0], s1, s0);
             return 3;
         }
     }
@@ -13777,7 +13777,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
             return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA &&
                 op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
-                (!op->src[1] || (op->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[1])));
+                (!op->src[1] || (op->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[1]))) &&
+                (!op->src[2] || (op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2])));
         }
         case GGML_OP_TOP_K:
             return op->src[0]->ne[0] <= INT_MAX;

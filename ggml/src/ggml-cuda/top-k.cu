@@ -857,14 +857,13 @@ static __global__ void topk_pack_candidates(const float * src, const int * ids, 
     dst[i] = record;
 }
 
-// 1-pass per-shard Gumbel-Max / greedy argmax for GGML_OP_TOP_K_CANDIDATES with draw_params:
-// inv_temp > 0: score = z*inv_temp + Gumbel(0,1) from SplitMix64(seed, global_id)
-// inv_temp <= 0 && !only_sampled: exact greedy argmax (matching topk_radix + first_nan)
-template <bool only_sampled>
+static constexpr int TOPK_SKIP_TILE = 65536;
+
+template <bool only_sampled, bool sparse = false>
 static __global__ void topk_gumbel_max_kernel(
         const float * __restrict__ src, const int32_t * __restrict__ draw, uint64_t * __restrict__ dst,
         const int stride, const int ncols, const int k, const int parts, const int offset, const bool first_nan,
-        const float inv_cap, const float cap) {
+        const float inv_cap, const float cap, const int32_t * skips = nullptr) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
 
@@ -876,14 +875,14 @@ static __global__ void topk_gumbel_max_kernel(
 
     uint64_t * out = dst + int64_t(row)*parts*k;
     if (ncols <= 0) {
-        for (int i = tid; i < parts*k; i += blockDim.x) {
-            out[i] = UINT32_MAX;
+        for (int64_t i = tid; i < int64_t(parts)*k; i += blockDim.x) {
+            out[i] = sparse && i % k == 1 ? 0 : UINT32_MAX;
         }
         return;
     }
 
     const float * vals = src + int64_t(row)*stride;
-    if (first_nan && offset == 0 && !(inv_temp > 0.0f)) {
+    if (!sparse && first_nan && offset == 0 && !(inv_temp > 0.0f)) {
         const float v0 = topk_apply_softcap(vals[0], inv_cap, cap);
         if (isnan(v0)) {
             if (tid == 0) {
@@ -903,11 +902,39 @@ static __global__ void topk_gumbel_max_kernel(
     uint32_t best_id = UINT32_MAX;
     bool     best_valid = false;
 
+    extern __shared__ uint32_t excluded[];
+    bool saw_nan = false;
+    float leading_nan = 0.0f;
+    auto better = [&](float score, uint32_t id, bool nan) {
+        if (!best_valid) { return true; }
+        if constexpr (sparse) {
+            // The CPU compares subnormals without flushing them. CUDA fast math otherwise merges them with zero.
+#if defined(__CUDA_ARCH__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            uint32_t gt, eq;
+            asm("set.gt.u32.f32 %0, %1, %2;" : "=r"(gt) : "f"(score), "f"(best_s));
+            asm("set.eq.u32.f32 %0, %1, %2;" : "=r"(eq) : "f"(score), "f"(best_s));
+            return gt || (eq && id < best_id);
+#else
+            return score > best_s || (score == best_s && id < best_id);
+#endif
+        }
+        return (!nan && (isnan(best_s) || score > best_s || (!(score < best_s) && id < best_id))) ||
+               (nan && isnan(best_s) && id < best_id);
+    };
     auto consider = [&](const float raw_z, const int col) {
         const float z = topk_apply_softcap(raw_z, inv_cap, cap);
         const uint32_t gid = uint32_t(offset + col);
         float score;
         bool  is_nan = isnan(z);
+        if constexpr (sparse) {
+            saw_nan |= is_nan;
+            const int bit = col % TOPK_SKIP_TILE;
+            if (excluded[bit/32] & (1u << (bit % 32))) { return; }
+            if (is_nan) {
+                if (gid == 0) { leading_nan = z; }
+                return;
+            }
+        }
         if (sample) {
             if (is_nan || z == -INFINITY) {
                 score = -INFINITY;
@@ -928,10 +955,7 @@ static __global__ void topk_gumbel_max_kernel(
             score = z;
         }
 
-        const bool better = !best_valid ||
-            (!is_nan && (isnan(best_s) || score > best_s || (!(score < best_s) && gid < best_id))) ||
-            (is_nan && isnan(best_s) && gid < best_id);
-        if (better) {
+        if (better(score, gid, is_nan)) {
             best_s     = score;
             best_id    = gid;
             best_valid = true;
@@ -939,20 +963,42 @@ static __global__ void topk_gumbel_max_kernel(
     };
 
     const uint64_t policy = ggml_cuda_l2_policy_evict_first();
-    const int nvec = ((((uintptr_t) vals) & 15u) == 0) ? (ncols >> 2) : 0;
-    const int4 * vals4 = reinterpret_cast<const int4 *>(vals);
-    for (int v = tid; v < nvec; v += blockDim.x) {
-        const int4 raw = ggml_cuda_ldg_128_evict_first(vals4 + v, policy);
-        float z4[4];
-        memcpy(z4, &raw, sizeof(z4));
-        const int col0 = v << 2;
-        consider(z4[0], col0 + 0);
-        consider(z4[1], col0 + 1);
-        consider(z4[2], col0 + 2);
-        consider(z4[3], col0 + 3);
+    const int tile = sparse ? TOPK_SKIP_TILE : ncols;
+    for (int64_t start = 0; start < ncols; start += tile) {
+        const int n = min(tile, ncols - int(start));
+        if constexpr (sparse) {
+            for (int i = tid; i < (n + 31)/32; i += blockDim.x) { excluded[i] = 0; }
+            __syncthreads();
+            for (int64_t a = tid; a < k - 2; a += blockDim.x) {
+                const int id = skips[int64_t(row)*(k - 2) + a];
+                const int64_t bit = int64_t(id) - offset - start;
+                if (bit >= 0 && bit < n) {
+                    atomicOr(excluded + bit/32, 1u << (bit % 32));
+                    const float z = topk_apply_softcap(vals[start + bit], inv_cap, cap);
+                    out[2 + a] = (uint64_t(__float_as_uint(z)) << 32) | uint32_t(id);
+                } else if (start == 0) {
+                    out[2 + a] = UINT32_MAX;
+                }
+            }
+            __syncthreads();
+        }
+        const int nvec = ((((uintptr_t) vals) & 15u) == 0) ? (n >> 2) : 0;
+        const int4 * vals4 = reinterpret_cast<const int4 *>(vals + start);
+        for (int v = tid; v < nvec; v += blockDim.x) {
+            const int4 raw = ggml_cuda_ldg_128_evict_first(vals4 + v, policy);
+            float z4[4];
+            memcpy(z4, &raw, sizeof(z4));
+            const int col0 = int(start) + (v << 2);
+            for (int i = 0; i < 4; ++i) { consider(z4[i], col0 + i); }
+        }
+        for (int c = (nvec << 2) + tid; c < n; c += blockDim.x) {
+            consider(vals[start + c], int(start) + c);
+        }
+        if constexpr (sparse) { __syncthreads(); }
     }
-    for (int col = (nvec << 2) + tid; col < ncols; col += blockDim.x) {
-        consider(vals[col], col);
+    if constexpr (sparse) {
+        const bool any_nan = __syncthreads_or(saw_nan);
+        if (tid == 0) { out[1] = any_nan; }
     }
 
     // warp reduce
@@ -962,12 +1008,7 @@ static __global__ void topk_gumbel_max_kernel(
         const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_id, mask);
         const int      ov = __shfl_xor_sync(0xffffffffu, best_valid ? 1 : 0, mask);
         if (ov) {
-            const bool o_nan = isnan(os);
-            const bool b_nan = isnan(best_s);
-            const bool better = !best_valid ||
-                (!o_nan && (b_nan || os > best_s || (!(os < best_s) && oi < best_id))) ||
-                (o_nan && b_nan && oi < best_id);
-            if (better) {
+            if (better(os, oi, isnan(os))) {
                 best_s     = os;
                 best_id    = oi;
                 best_valid = true;
@@ -997,12 +1038,7 @@ static __global__ void topk_gumbel_max_kernel(
             const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_id, mask);
             const int      ov = __shfl_xor_sync(0xffffffffu, best_valid ? 1 : 0, mask);
             if (ov) {
-                const bool o_nan = isnan(os);
-                const bool b_nan = isnan(best_s);
-                const bool better = !best_valid ||
-                    (!o_nan && (b_nan || os > best_s || (!(os < best_s) && oi < best_id))) ||
-                    (o_nan && b_nan && oi < best_id);
-                if (better) {
+                if (better(os, oi, isnan(os))) {
                     best_s     = os;
                     best_id    = oi;
                     best_valid = true;
@@ -1010,16 +1046,17 @@ static __global__ void topk_gumbel_max_kernel(
             }
         }
         if (lane == 0) {
+            if (sparse && isnan(leading_nan)) { best_s = leading_nan; best_id = 0; best_valid = true; }
             out[0] = best_valid ? ((uint64_t(__float_as_uint(best_s)) << 32) | best_id) : UINT32_MAX;
         }
     }
-    for (int i = tid + 1; i < parts*k; i += blockDim.x) {
-        out[i] = UINT32_MAX;
+    for (int64_t i = int64_t(tid) + (sparse ? k : 1); i < int64_t(parts)*k; i += blockDim.x) {
+        out[i] = sparse && i % k == 1 ? 0 : UINT32_MAX;
     }
 }
 
 void ggml_cuda_op_top_k_candidates(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * src_override, float softcap) {
+        const ggml_tensor * src_override, float softcap, float input_scale) {
     const ggml_tensor * src  = src_override ? src_override : dst->src[0];
     const ggml_tensor * draw = dst->src[1];
     GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I64);
@@ -1035,6 +1072,14 @@ void ggml_cuda_op_top_k_candidates(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int count = std::min(k, ncols);
     const float * values = (const float *) src->data;
     cudaStream_t stream = ctx.stream();
+    if (const ggml_tensor * skip = dst->src[2]) {
+        if (nrows == 0) { return; }
+        const int32_t * ids = (const int32_t *) skip->data + int64_t(ggml_get_op_params_i32(dst, 3))*skip->ne[0];
+        const size_t shared = sizeof(uint32_t)*((std::min(ncols, TOPK_SKIP_TILE) + 31)/32);
+        topk_gumbel_max_kernel<false, true><<<nrows, 256, shared, stream>>>(
+            values, nullptr, (uint64_t *) dst->data, stride, ncols, k, dst->ne[1], offset, first_nan, input_scale, softcap, ids);
+        return;
+    }
     if (k == 1 && nrows > 0) {
         topk_gumbel_max_kernel<false><<<nrows, 256, 0, stream>>>(
             values, draw ? (const int32_t *) draw->data : nullptr, (uint64_t *) dst->data,

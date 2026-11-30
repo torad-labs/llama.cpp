@@ -6232,7 +6232,7 @@ void llm_graph_context::build_candidates() const {
         (int) std::min<int64_t>(cparams.n_out_candidates, logits->ne[0]);
 
     ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
-    res->t_cand = ggml_top_k_candidates_sample(ctx0, logits, draw, k, cparams.n_logits_parts, 0, candidates_first_nan);
+    res->t_cand = ggml_top_k_candidates_sample(ctx0, logits, draw, nullptr, k, cparams.n_logits_parts, 0, candidates_first_nan);
     cb(res->t_cand, "result_candidates", -1);
 
     ggml_build_forward_expand(gf, res->t_cand);

@@ -1160,7 +1160,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     }
     if (candidates_only) {
         ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
-        res->t_cand = ggml_top_k_candidates_sample(ctx0, cur, draw, cparams.n_out_candidates, cparams.n_logits_parts,
+        res->t_cand = ggml_top_k_candidates_sample(ctx0, cur, draw, nullptr, cparams.n_out_candidates, cparams.n_logits_parts,
             hparams.n_vocab_unpadded, candidates_first_nan);
         cb(res->t_cand, "result_candidates", -1);
         ggml_build_forward_expand(gf, res->t_cand);
