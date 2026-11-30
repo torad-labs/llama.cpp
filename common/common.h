@@ -379,6 +379,9 @@ struct common_params_speculative_draft {
     // cost of a draft token past the first, as a share of a one-token round's time (0 = off: always n_max)
     float mtp_adaptive = 0.0f;
 
+    // true: Inkling DSpark adapts batch draft depth across discrete rungs from live acceptance and round time
+    bool dspark_adaptive = false;
+
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
     common_params_model mparams;
@@ -722,6 +725,8 @@ struct common_params {
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t checkpoint_every    = 0;     // also checkpoint every N prompt tokens and where a prompt forks from the cached one (0 = off)
+    int32_t prefix_cache_pins  = 0;     // max persistent prefixes in the host prompt cache
+    int32_t slot_idle_offload   = 0;     // seconds before an idle slot moves to host RAM (0 = off)
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     int32_t n_prompt_step       = 0;     // prompt tokens a step takes while another slot generates (0 = up to n_batch)
     int32_t n_prompt_step_ms    = 0;     // the time the prompt tokens of such a step may take, which sets how many it takes up to n_prompt_step (0 = off)

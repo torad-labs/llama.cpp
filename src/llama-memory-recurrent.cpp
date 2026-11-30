@@ -1414,6 +1414,22 @@ size_t llama_memory_recurrent::size_p_bytes() const {
     return size_p_bytes;
 }
 
+size_t llama_memory_recurrent::state_seq_row_bytes() const {
+    size_t bytes = 0;
+    for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+        if (r_l[il]) {
+            bytes += ggml_row_size(r_l[il]->type, hparams.n_embd_r());
+            if (p_l[il]) {
+                bytes += ggml_row_size(p_l[il]->type, hparams.ple_conv_state());
+            }
+        }
+        if (s_l[il]) {
+            bytes += ggml_row_size(s_l[il]->type, hparams.n_embd_s());
+        }
+    }
+    return bytes;
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 

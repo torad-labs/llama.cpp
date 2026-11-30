@@ -66,6 +66,7 @@
 #include "ggml-ledger.h"
 #include "test-llama-archs.h"
 
+#include "common.h"
 #include "llama-archs-gguf.h"
 #include "../ggml/src/ggml-attn-mask.h"
 #include "../src/llama-context.h"
@@ -81,6 +82,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -406,13 +409,12 @@ llama_context_ptr make_context(llama_model * model, const shape & s, nodes_seen 
 void decode(llama_context * ctx, const std::vector<std::array<int32_t, 3>> & rows, std::vector<float> & out,
         const std::optional<std::vector<size_t>> & output_rows = std::nullopt) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-    llama_batch batch = llama_batch_init(rows.size(), 0, 1);
+    common_batch batch(ctx);
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto & [token, pos, seq] = rows[i];
-        batch_add(batch, token, pos, {seq}, !output_rows || std::binary_search(output_rows->begin(), output_rows->end(), i));
+        batch.add(token, pos, seq, !output_rows || std::binary_search(output_rows->begin(), output_rows->end(), i));
     }
-    const int32_t ret = llama_decode(ctx, batch);
-    llama_batch_free(batch);
+    const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     if (ret != 0) {
         throw std::runtime_error("inkling2: decode failed with " + std::to_string(ret));
     }
@@ -727,6 +729,191 @@ int test_graph_variants(size_t seed) {
     return ok && n1 - n0 == 2 && rows1 - rows0 == 320 ? 0 : 1;
 }
 
+std::vector<uint8_t> hot_snapshot(llama_context * ctx, llama_seq_id seq) {
+    std::vector<uint8_t> data(llama_state_seq_get_size(ctx, seq));
+    GGML_ASSERT(!data.empty() && llama_state_seq_get_data(ctx, data.data(), data.size(), seq) == data.size());
+    return data;
+}
+
+bool hot_restore_logits_match(const char * test, bool async, const std::vector<float> & ref,
+        const std::vector<float> & actual, float tolerance) {
+    if (ref.size() != actual.size() || ref.empty()) {
+        return false;
+    }
+    float max_abs = 0;
+    size_t changed = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float diff = std::abs(ref[i] - actual[i]);
+        if (!std::isfinite(diff)) {
+            return false;
+        }
+        max_abs = std::max(max_abs, diff);
+        changed += memcmp(&ref[i], &actual[i], sizeof(float)) != 0;
+    }
+    fprintf(stderr, "inkling2: %s %s restore: %zu/%zu logits changed, max abs %.9g (limit %.9g)\n",
+            test, async ? "async" : "sync", changed, ref.size(), max_abs, tolerance);
+    return tolerance == 0.0f ? changed == 0 : max_abs <= tolerance;
+}
+
+bool test_hot_age(llama_context * ctx, size_t seed) {
+    auto * mem = llama_get_memory(ctx);
+    llama_memory_clear(mem, true);
+    std::vector<float> ignored;
+    decode(ctx, span(get_tokens(32, 128, seed), 0, 0), ignored, std::vector<size_t>{});
+    const auto snapshot = [&] { return hot_snapshot(ctx, 0); };
+    const auto young = snapshot();
+    for (int32_t pos = 0; pos < 160; pos += 32) {
+        decode(ctx, span(get_tokens(32, 128, seed + 9000 + pos), pos, 2), ignored, std::vector<size_t>{});
+    }
+    GGML_ASSERT(llama_memory_seq_rm(mem, 2, -1, -1));
+    const auto aged = snapshot();
+    const auto step = [&](int32_t t, std::vector<float> & out) {
+        decode(ctx, {{(17*t + 29)%128, 32 + t, 0}}, out);
+    };
+    std::vector<float> ref;
+    std::vector<std::vector<uint8_t>> ref_states;
+    for (int32_t t = 0; t < 8; ++t) {
+        step(t, ref);
+        ref_states.push_back(snapshot());
+    }
+    for (const bool async : { false, true }) {
+        llama_memory_clear(mem, true);
+        const size_t n = async ? llama_state_seq_set_data_async(ctx, aged.data(), aged.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) :
+            llama_state_seq_set_data(ctx, aged.data(), aged.size(), 0);
+        if (n != aged.size() || snapshot() != aged) {
+            fprintf(stderr, "inkling2: %s restore changed aged snapshot bytes\n", async ? "async" : "sync");
+            return false;
+        }
+        std::vector<float> out;
+        for (int32_t t = 0; t < 8; ++t) {
+            step(t, out);
+            if (snapshot() != ref_states[t]) {
+                fprintf(stderr, "inkling2: %s restore changed FIFO state after step %d\n", async ? "async" : "sync", t + 1);
+                return false;
+            }
+        }
+        if (!hot_restore_logits_match("aged ring", async, ref, out, 0.0f)) {
+            return false;
+        }
+    }
+    return young.size() == aged.size() && young != aged;
+}
+
+int test_hot_roundtrip(size_t seed, ggml_backend_dev_t dev, const feature & f) {
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    served_heads(gguf.get());
+    gguf_set_val_u32(gguf.get(), llama_arch_kv_name(LLM_ARCH_INKLING2, LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), 32);
+    const bool on_host = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f, on_host ? std::vector<ggml_backend_dev_t>{} :
+            std::vector<ggml_backend_dev_t>{dev});
+    feature fixture = f;
+    const auto configure = f.configure;
+    fixture.configure = [=](llama_context_params & params, bool legacy) {
+        configure(params, legacy);
+        setenv("LLAMA_INKLING2_KV_MIXED_HOT", "64", 1);
+        params.type_k_swa = params.type_v_swa = GGML_TYPE_Q8_0;
+    };
+    nodes_seen seen;
+    seen.f = &fixture;
+    seen.on_host = on_host;
+    auto ctx = make_context(model.get(), {3, true, 1024}, seen, false);
+    auto * mem = llama_get_memory(ctx.get());
+    constexpr int prompt = 128, hot_extent = 64;
+    const auto continuation = get_tokens(4, 128, seed + 1);
+    const auto step = [&](llama_seq_id seq) {
+        std::vector<float> logits;
+        for (size_t i = 0; i < continuation.size(); ++i) {
+            decode(ctx.get(), {{continuation[i], prompt + int32_t(i), seq}}, logits);
+        }
+        return logits;
+    };
+    const auto churn = [&] {
+        std::vector<float> ignored;
+        for (int32_t pos = 0; pos < 4*hot_extent; pos += hot_extent) {
+            decode(ctx.get(), span(get_tokens(hot_extent, 128, seed + pos + 2), pos, 2), ignored, std::vector<size_t>{});
+        }
+    };
+
+    std::vector<float> ignored;
+    decode(ctx.get(), span(get_tokens(prompt, 128, seed), 0, 0), ignored, std::vector<size_t>{});
+    std::vector<uint8_t> saved(llama_state_seq_get_size(ctx.get(), 0)), async(saved.size());
+    if (saved.empty() || llama_state_seq_get_data(ctx.get(), saved.data(), saved.size(), 0) != saved.size()) {
+        return 1;
+    }
+    const auto path = std::filesystem::temp_directory_path() / ("inkling-hot-state-" + std::to_string(std::random_device{}()));
+    const size_t file_size = llama_state_seq_save_file(ctx.get(), path.string().c_str(), 0, nullptr, 0);
+    std::vector<uint8_t> file(file_size);
+    {
+        std::ifstream in(path, std::ios::binary);
+        in.read(reinterpret_cast<char *>(file.data()), file.size());
+        if (!in) {
+            return 1;
+        }
+    }
+    std::filesystem::remove(path);
+    uint32_t version = 0, streams = 0;
+    constexpr size_t file_header = 3*sizeof(uint32_t);
+    constexpr size_t ram_header = sizeof(uint32_t) + sizeof(llama_seq_id);
+    if (file.size() < file_header + sizeof(streams)) {
+        return 1;
+    }
+    memcpy(&version, file.data() + sizeof(uint32_t), sizeof(version));
+    memcpy(&streams, file.data() + file_header, sizeof(streams));
+    std::vector<uint8_t> legacy(saved.begin(), saved.begin() + ram_header);
+    legacy.insert(legacy.end(), file.begin() + file_header, file.end());
+    llama_state_seq_size info;
+    if (version != 4 || streams != 1 || !llama_state_seq_size_info(ctx.get(), &info) ||
+            info.swa_window != 32 || info.swa_bytes_per_cell == 0 || info.fixed_bytes_per_seq == 0 ||
+            info.global_bytes_per_cell == 0 || info.hot_bytes_per_pair == 0 ||
+            saved.size() != legacy.size() + 2*sizeof(uint32_t) + hot_extent*(2*sizeof(uint32_t) + info.hot_bytes_per_pair)) {
+        fprintf(stderr, "inkling2: unexpected state sizes (%zu new, %zu legacy)\n", saved.size(), legacy.size());
+        return 1;
+    }
+    const auto expected = step(0);
+    if (!llama_memory_seq_rm(mem, 0, -1, -1)) {
+        return 1;
+    }
+
+    llama_memory_clear(mem, true);
+    decode(ctx.get(), span(get_tokens(prompt, 128, seed), 0, 0), ignored, std::vector<size_t>{});
+    if (llama_state_seq_get_data_async(ctx.get(), async.data(), async.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) != async.size()) {
+        return 1;
+    }
+    churn();
+    llama_state_seq_async_wait(ctx.get(), 0);
+    if (async != saved || !llama_memory_seq_rm(mem, 0, -1, -1) || !llama_memory_seq_rm(mem, 2, -1, -1)) {
+        fprintf(stderr, "inkling2: async snapshot changed during churn\n");
+        return 1;
+    }
+
+    // Repacking CUDA SWA rows changes the reduction order (max 1.87e-9 on RTX 5060 Ti across all three KV types).
+    const float tolerance = on_host ? 0.0f : 1.0e-8f;
+    for (const bool use_async : { false, true }) {
+        churn();
+        const size_t restored = use_async ?
+            llama_state_seq_set_data_async(ctx.get(), async.data(), async.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE) :
+            llama_state_seq_set_data(ctx.get(), saved.data(), saved.size(), 0);
+        if (restored != saved.size() || hot_snapshot(ctx.get(), 0) != saved) {
+            fprintf(stderr, "inkling2: %s restore changed snapshot bytes\n", use_async ? "async" : "sync");
+            return 1;
+        }
+        if (!hot_restore_logits_match("hot roundtrip", use_async, expected, step(0), tolerance)) {
+            return 1;
+        }
+        if (!llama_memory_seq_rm(mem, 0, -1, -1) || !llama_memory_seq_rm(mem, 2, -1, -1)) {
+            return 1;
+        }
+    }
+    if (llama_state_seq_set_data(ctx.get(), legacy.data(), legacy.size(), 1) != legacy.size()) {
+        fprintf(stderr, "inkling2: incompatible legacy snapshot\n");
+        return 1;
+    }
+
+    fprintf(stderr, "inkling2: hot roundtrip %zu B vs %zu B legacy (+%.1f B/token at %d tokens), state bytes identical\n",
+            saved.size(), legacy.size(), double(saved.size() - legacy.size()) / prompt, prompt);
+    return test_hot_age(ctx.get(), seed) && seen.ran["hot F16 mixed KV"] > 0 && seen.off_device == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t dev) {
@@ -742,6 +929,9 @@ int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t 
     const auto all = cases(seed);
     const auto it = all.find(name);
     const auto fit = features().find(fname);
+    if (name == "hot-roundtrip" && fname.compare(0, 8, "kv-mixed") == 0 && fit != features().end()) {
+        return test_hot_roundtrip(seed, dev, fit->second);
+    }
     if (it == all.end() || fit == features().end()) {
         fprintf(stderr, "inkling2 path: no feature or case in %s\n", path.c_str());
         return 1;

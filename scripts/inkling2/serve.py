@@ -54,7 +54,7 @@ SINGLE_DEVICE_DRAFT_CONTEXT = {"q8_0": 2097152, "f16": 1310720}
 #     tensor-4-quality  {SOURCE}-Q4_K_M-imatrix.gguf, f16 KV, context 2*SLOT_CONTEXT - a two-session quality box.
 PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
-                 "draft": True, "draft_sampling": "greedy", "draft_depth": 7,
+                 "draft": True, "draft_sampling": "greedy", "draft_depth": 7, "draft_adaptive": False,
                  "context": 6029312, "slot_context": CODING_SLOT_CONTEXT, "kv": "q4_0", "kv_mixed": True, "swa_kv": "q8_0",
                  "cache_ram": 262144, "keep_graphs": 64, "keep_prompt_graphs": True, "prompt_shapes": 32,
                  # v11 sweep (reports/inkling2-v11-host-and-ubatch): target ub2048 beat ub256 300.48 vs 217.59 tok/s warm23 e2e,
@@ -103,6 +103,8 @@ def arguments(argv=None):
     parser.add_argument("--draft-model", type=Path, help="An explicit Inkling DSpark GGUF with its own vocabulary tensors")
     parser.add_argument("--draft-depth", type=int, choices=range(1, 8),
                         help="Maximum DSpark proposals per verification (default: 7)")
+    parser.add_argument("--draft-adaptive", action=argparse.BooleanOptionalAction,
+                        help="Adapt DSpark batch draft depth from live acceptance and round time (default: off)")
     parser.add_argument("--draft-sampling", choices=["probabilistic", "greedy"],
                         help="probabilistic samples the draft at the request's temperature and verifies by rejection; "
                              "greedy proposes the draft's first choice and verifies by matching (tensor-4 default: greedy)")
@@ -171,9 +173,13 @@ def arguments(argv=None):
     parser.add_argument("--ledger-file", type=Path, metavar="PATH",
                         help="Write the engine profiling ledger snapshot to PATH on exit (implies --ledger)")
     parser.add_argument("--cache-ram", type=int, metavar="MIB",
-                        help="RAM budget for displaced sessions and their checkpoints, in MiB. Idle sessions stay "
+                        help="RAM budget for displaced sessions and their checkpoints, in MiB. By default idle sessions stay "
                              "resident until a slot is reused or KV is needed (tensor-4: 262144, otherwise 32768; -1 removes the byte "
                              "limit, 0 disables the cache)")
+    parser.add_argument("--prefix-cache-pins", type=int, metavar="N",
+                        help="Keep up to N shared prefixes in the host prompt cache (default: 0, off)")
+    parser.add_argument("--slot-idle-offload", type=int, metavar="SECONDS",
+                        help="Move idle sessions to the host prompt cache after SECONDS (default: 0, off)")
     parser.add_argument("--prefix-copy", action=argparse.BooleanOptionalAction,
                         help="Reuse matching KV cells across sessions, including simultaneous text requests with a long common prefix")
     parser.add_argument("--ctx-checkpoints", type=int, metavar="N",
@@ -253,7 +259,7 @@ def arguments(argv=None):
     args.keep_graphs, args.meta_graphs = graph_count(cli_args.keep_graphs, tuned, profile)
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
                           ("mean_mask_decode", True), ("reduction_route", "host"),
-                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("dspark_trim_block", True),
+                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("draft_adaptive", False), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
                           ("keep_prompt_graphs", False), ("prompt_shapes", None),
                           ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
@@ -329,6 +335,8 @@ def make_plan(args):
         if args.model is not None:
             raise ValueError("a draft for a different target requires --draft-model")
         draft = args.packs / DRAFT
+    if args.draft_adaptive and draft is None:
+        raise ValueError("draft-adaptive requires a draft")
     draft_layout = draft is not None or args.draft_layout
     kv = args.kv_cache or (profile["kv"] if draft_layout and profile["kv"] in ("q8_0", "f8_e4m3", "q4_0") else ("q8_0" if draft_layout else profile["kv"]))
     swa_kv = args.swa_kv_cache if args.swa_kv_cache is not None else profile.get("swa_kv")
@@ -373,6 +381,10 @@ def make_plan(args):
         raise ValueError("prompt-step must be nonnegative and prompt-step-ms 1 or more")
     if args.cache_ram < -1:
         raise ValueError("cache-ram is a size in MiB (-1: no limit)")
+    if args.prefix_cache_pins is not None and args.prefix_cache_pins < 0:
+        raise ValueError("prefix-cache-pins must be nonnegative")
+    if args.slot_idle_offload is not None and args.slot_idle_offload < 0:
+        raise ValueError("slot-idle-offload must be nonnegative")
     if args.ctx_checkpoints is not None and args.ctx_checkpoints < 0:
         raise ValueError("ctx-checkpoints must be nonnegative")
     if args.checkpoint_every is not None and args.checkpoint_every < 0:
@@ -408,6 +420,10 @@ def make_plan(args):
              "-c", str(context), "-np", str(slots), "--kv-unified",
              "--cache-ram", str(args.cache_ram), "--no-cache-idle-slots",
              "--metrics", "--host", args.host, "--port", str(args.port), "--log-timestamps"]
+    if args.prefix_cache_pins is not None:
+        argv += ["--prefix-cache-pins", str(args.prefix_cache_pins)]
+    if args.slot_idle_offload is not None:
+        argv += ["--slot-idle-offload", str(args.slot_idle_offload)]
     if args.ctx_checkpoints is not None:
         argv += ["--ctx-checkpoints", str(args.ctx_checkpoints)]
     if args.log_verbosity is not None:
@@ -423,6 +439,8 @@ def make_plan(args):
                  "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"]
         if "," in args.draft_device:
             argv += ["--spec-draft-split-mode", "tensor"]
+        if args.draft_adaptive:
+            argv += ["--spec-draft-dspark-adaptive"]
     env = {
         **args.tuned_env,
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3",

@@ -2550,6 +2550,469 @@ static bool test_coupled(llama_model * model) {
     return ok ? true : fail("a coupled proposal is not the token the sampler's chain then drew from the same candidates");
 }
 
+static bool test_dspark_adaptive(llama_model *) {
+    auto verify_rows = [](const std::vector<llama_seq_id> & members, int32_t d) {
+        std::vector<llama_seq_id> rows;
+        rows.reserve(members.size() * (size_t) (d + 1));
+        for (llama_seq_id s : members) {
+            for (int32_t i = 0; i < d + 1; ++i) {
+                rows.push_back(s);
+            }
+        }
+        return rows;
+    };
+
+    // Rung ladder construction
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 3, 5, 7 }) || !c.enabled()) return fail("rung ladder (7,1)");
+        c.reset(7, 3);
+        if (c.rungs != std::vector<int32_t>({ 3, 5, 7 })) return fail("rung ladder (7,3)");
+        c.reset(6, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 2, 4, 6 })) return fail("rung ladder (6,1)");
+        c.reset(5, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 3, 5 })) return fail("rung ladder (5,1)");
+        c.reset(3, 1);
+        if (c.rungs != std::vector<int32_t>({ 1, 3 })) return fail("rung ladder (3,1)");
+        c.reset(4, 4);
+        if (c.rungs != std::vector<int32_t>({ 4 }) || !c.enabled()) return fail("single rung should keep row-cap active");
+        c.reset(0, 0);
+        if (c.enabled() || c.begin_round({ 0 }, 20000, 0, 10.0) != 0) return fail("n_max=0 must stay disabled and return 0");
+    }
+
+    // 256-row MOE_EXPERT_BANKS cap (drafting + server-padded generating slots, and single-rung depth 1)
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        std::vector<llama_seq_id> m36(36);
+        std::iota(m36.begin(), m36.end(), 0);
+        if (c.begin_round(m36, 20000, 7, 10.0) > 5) return fail("36 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m63(63);
+        std::iota(m63.begin(), m63.end(), 0);
+        if (c.begin_round(m63, 20000, 3, 15.0, 65) > 2) return fail("63 drafting + 2 excluded slots exceeded 256-row padded cap");
+        std::vector<llama_seq_id> m64(64);
+        std::iota(m64.begin(), m64.end(), 0);
+        if (c.begin_round(m64, 20000, 7, 20.0) > 3) return fail("64 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m128(128);
+        std::iota(m128.begin(), m128.end(), 0);
+        if (c.begin_round(m128, 20000, 7, 22.0) != 1) return fail("128 slots should cap at d=1 (256 rows)");
+        if (c.begin_round(m128, 20000, 7, 23.0, 129) != 0) return fail("128 drafting + 1 anchor-only exceeded 256-row cap");
+        if (c.begin_round({ 0 }, 20000, 0, 23.5) != 0) return fail("slot_n_max=0 must return 0");
+        std::vector<llama_seq_id> m129(129);
+        std::iota(m129.begin(), m129.end(), 0);
+        if (c.begin_round(m129, 20000, 7, 24.0) != 0) return fail("129 slots exceeded 256-row cap");
+        std::vector<llama_seq_id> m256(256);
+        std::iota(m256.begin(), m256.end(), 0);
+        if (c.begin_round(m256, 20000, 7, 26.0) != 0) return fail("256 slots exceeded 256-row cap");
+        if (c.begin_round({ 0, 1 }, 20000, 3, 30.0) > 3) return fail("slot_n_max cap ignored");
+        common_dspark_depth c1;
+        c1.reset(1, 1);
+        if (c1.begin_round(m128, 20000, 1, 10.0) != 1) return fail("single-rung d=1 at 128 slots");
+        if (c1.begin_round(m129, 20000, 1, 20.0) != 0) return fail("single-rung d=1 at 129 slots exceeded 256-row cap");
+    }
+
+    // First-sample cold CUDA graph discard and contamination rejection
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        double now = 100.0;
+        // 1st sighting of (c=1, rung=3) with 5000ms cold graph spike must be discarded
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        if (d != 7) return fail("cold start at 20K should begin at top rung 7");
+        c.observe_verify(verify_rows(m, d), false);
+        c.observe_accept(0, d, d, 5, false, false);
+        now += 5000.0;
+        d = c.begin_round(m, 20000, 7, now);
+        if (c.n_samples[3] != 0) return fail("first cold-graph sighting was not discarded");
+        // 2nd and 3rd sightings record real timing
+        for (int i = 0; i < 2; ++i) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, 5, false, false);
+            now += 30.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.n_samples[3] != 2 || std::abs(c.median_time(3) - 30.0) > 1e-6) return fail("warm timing not recorded cleanly");
+
+        // Contaminated rounds must produce zero new samples
+        for (int kind = 0; kind < 7; ++kind) {
+            const int before = c.n_samples[3];
+            auto rows = verify_rows(m, d);
+            if (kind == 0) rows.push_back(0);                          // mixed prefill chunk
+            if (kind == 1) rows[0] = 9;                                // foreign slot
+            c.observe_verify(rows, kind == 2);                         // kind 2: has_embd
+            if (kind == 3) c.observe_verify(verify_rows(m, d), false); // replay verify
+            if (kind == 4) c.observe_accept(0, d, d, 5, false, true);  // is_other
+            else if (kind == 6) c.observe_accept(0, d, d, 1, true, false); // is_replay
+            else if (kind != 5) c.observe_accept(0, d, d, 5, false, false); // kind 5: missing accept
+            now += 999.0;
+            d = c.begin_round(m, 20000, 7, now);
+            if (c.n_samples[3] != before) return fail("contaminated round recorded a timing sample");
+        }
+    }
+
+    auto sim_regime = [&](const std::vector<llama_seq_id> & members, llama_pos pos,
+            const std::array<double, 4> & step_ms, double p_pos, int n_rounds) {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        std::mt19937 rng(42);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        double now = 1000.0;
+        int32_t d = c.begin_round(members, pos, 7, now);
+        for (int r = 0; r < n_rounds; ++r) {
+            c.observe_verify(verify_rows(members, d), false);
+            for (llama_seq_id s : members) {
+                int32_t acc = 0;
+                while (acc < d && u01(rng) < p_pos) {
+                    ++acc;
+                }
+                c.observe_accept(s, d, d, acc, false, false);
+            }
+            const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
+            now += step_ms[ridx];
+            d = c.begin_round(members, pos, 7, now);
+        }
+        return c.rungs[c.cur_rung];
+    };
+
+    // Measured pro6000-4x regimes:
+    // c=1 @ 20K: d=5 beats d=3 and d=7 across 100 random seeds (>= 95/100)
+    {
+        int hits_d5 = 0;
+        for (int seed = 1; seed <= 100; ++seed) {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            std::mt19937 rng(seed);
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const std::vector<llama_seq_id> m = { 0 };
+            const std::array<double, 4> step_ms = { 21.0, 23.8, 27.1, 35.5 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            for (int r = 0; r < 160; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                int32_t acc = 0;
+                while (acc < d && u01(rng) < 0.82) {
+                    ++acc;
+                }
+                c.observe_accept(0, d, d, acc, false, false);
+                const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
+                now += step_ms[ridx];
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] == 5) {
+                ++hits_d5;
+            }
+        }
+        if (hits_d5 < 95) {
+            fprintf(stderr, "c=1 @ 20K converged to d=5 in only %d/100 seeds\n", hits_d5);
+            return fail("c=1 @ 20K stochastic convergence below 95/100");
+        }
+    }
+    // c=8 @ 20K (measured mean_len=5.85 at d=7 -> p~0.91): d=7 beats d=5 and d=3
+    {
+        std::vector<llama_seq_id> m8(8);
+        std::iota(m8.begin(), m8.end(), 0);
+        if (sim_regime(m8, 20000, { 46.0, 58.0, 71.0, 82.0 }, 0.91, 160) != 7) {
+            return fail("c=8 @ 20K did not converge to d=7");
+        }
+    }
+    // c=23 @ 237K: d=3 beats d=5 and d=7
+    {
+        std::vector<llama_seq_id> m23(23);
+        std::iota(m23.begin(), m23.end(), 0);
+        if (sim_regime(m23, 237000, { 56.0, 82.7, 114.0, 145.0 }, 0.82, 160) != 3) {
+            return fail("c=23 @ 237K did not converge to d=3");
+        }
+    }
+
+    // Acceptance collapse to d=1 and recovery back to d=7 (clean rounds)
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0, 1, 2, 3 };
+        const std::array<double, 4> step_ms = { 46.0, 58.0, 72.0, 82.0 };
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        auto run_phase = [&](double p_pos, int n_rounds) {
+            for (int r = 0; r < n_rounds; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                for (llama_seq_id s : m) {
+                    int32_t acc = 0;
+                    while (acc < d && u01(rng) < p_pos) {
+                        ++acc;
+                    }
+                    c.observe_accept(s, d, d, acc, false, false);
+                }
+                const int ridx = (int) (std::find(c.rungs.begin(), c.rungs.end(), d) - c.rungs.begin());
+                now += step_ms[ridx];
+                d = c.begin_round(m, 20000, 7, now);
+            }
+        };
+        run_phase(0.15, 64);
+        if (c.rungs[c.cur_rung] != 1) return fail("low acceptance did not collapse to d=1");
+        run_phase(0.90, 260);
+        if (c.rungs[c.cur_rung] != 7) return fail("recovered high acceptance did not climb back to d=7");
+    }
+
+    // Recovery under sustained mixed prefill+decode (every verify batch carries extra prompt rows)
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0, 1 };
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        auto run_mixed = [&](bool accept_all, int n_rounds) {
+            for (int r = 0; r < n_rounds; ++r) {
+                auto rows = verify_rows(m, d);
+                rows.push_back(99); // prompt chunk prevents timing samples
+                c.observe_verify(rows, false);
+                for (llama_seq_id s : m) {
+                    c.observe_accept(s, d, d, accept_all ? d : 0, false, false);
+                }
+                now += 50.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+        };
+        run_mixed(false, 40);
+        if (c.rungs[c.cur_rung] != 1) return fail("mixed prefill collapse did not drop to d=1");
+        run_mixed(true, 160);
+        if (c.rungs[c.cur_rung] != 7) return fail("mixed prefill recovery failed to climb back to d=7");
+        for (int n : c.n_samples) {
+            if (n != 0) return fail("mixed prefill rounds leaked a timing sample");
+        }
+    }
+
+    // Trimmed non-causal block: d=5 accepts all 5 (6 tok/step) while d=7 rejects pos 0 (1 tok/step) at equal timing
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        // Warm timings equally for d=7 and d=5
+        for (int r = 0; r < 40; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, d, false, false);
+            now += 30.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        // Now d=7 rejects pos 0 (yield 1) while d=5 accepts all 5 (yield 6)
+        for (int r = 0; r < 60; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, d == 5 ? 5 : 0, false, false);
+            now += 30.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] != 5) return fail("trimmed block with higher acceptance at d=5 did not promote d=5");
+    }
+
+    // Warmed timing followed by sustained mixed prefill+decode must expire stale timing and recover
+    {
+        for (bool trimmed_only_d3 : { false, true }) {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            const std::vector<llama_seq_id> m = { 0 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            // Warm d=1 (30ms) and d=3 (69ms) under zero acceptance so controller settles at d=1 with warm timing
+            for (int r = 0; r < 120; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                c.observe_accept(0, d, d, 0, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 1) return fail("warmed zero-acc phase did not settle at d=1");
+            // Switch to sustained mixed prefill+decode with high acceptance
+            for (int r = 0; r < 240; ++r) {
+                auto rows = verify_rows(m, d);
+                rows.push_back(99);
+                c.observe_verify(rows, false);
+                const int32_t acc = trimmed_only_d3 ? (d >= 3 ? d : 0) : d;
+                c.observe_accept(0, d, d, acc, false, false);
+                now += 300.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] < 3) {
+                return fail(trimmed_only_d3 ? "warmed mixed trimmed-block recovery stuck at d=1"
+                                            : "warmed mixed prefill recovery stuck at d=1");
+            }
+        }
+        // Mixed traffic where d=1 stays cleanly timed while every upward d=3 probe is contaminated by prompt rows
+        {
+            common_dspark_depth c;
+            c.reset(7, 1);
+            const std::vector<llama_seq_id> m = { 0 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            for (int r = 0; r < 120; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                c.observe_accept(0, d, d, 0, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 1) return fail("contaminated-probe test did not settle at d=1");
+            for (int r = 0; r < 300; ++r) {
+                auto rows = verify_rows(m, d);
+                if (d >= 3) {
+                    rows.push_back(99);
+                }
+                c.observe_verify(rows, false);
+                c.observe_accept(0, d, d, d >= 3 ? d : 0, false, false);
+                now += d == 1 ? 30.0 : 300.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] < 3) {
+                return fail("cleanly-timed incumbent blocked upward promotion when upward probes were mixed");
+            }
+        }
+        // Mixed n-gram + DSpark traffic where server pads DSpark d=3 probe to 8 rows (with extra pad hit)
+        {
+            // Direct unit check on the production verified-row accounting helper
+            common_dspark_depth v;
+            v.reset(7, 1);
+            v.observe_accept_verified(0, /*drafted=*/ 3, /*checked=*/ 3, /*verified_rows=*/ 8, /*verify_passes=*/ 1, /*n_accepted=*/ 4, false);
+            v.flush_ema();
+            if (std::abs(v.rung_weight[1] - 1.0) > 1e-9 || std::abs(v.rung_delivered[1] - 4.0) > 1e-9) {
+                return fail("observe_accept_verified did not record exact 4.0 yield for server-padded d=3 probe");
+            }
+            // Shortened verify (drafted 7, only 4 rows = 3 draft rows verified): must not record d=7 yield
+            v.observe_accept_verified(0, /*drafted=*/ 7, /*checked=*/ 7, /*verified_rows=*/ 4, /*verify_passes=*/ 1, /*n_accepted=*/ 3, false);
+            v.flush_ema();
+            if (v.rung_weight[3] != 0.0) {
+                return fail("observe_accept_verified recorded bogus d=7 yield on shortened verification");
+            }
+
+            common_dspark_depth c;
+            c.reset(7, 1);
+            const std::vector<llama_seq_id> m = { 0 };
+            double now = 1000.0;
+            int32_t d = c.begin_round(m, 20000, 7, now);
+            for (int r = 0; r < 120; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                c.observe_accept_verified(0, d, d, d + 1, 1, 0, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 1) return fail("padded-probe test did not settle at d=1");
+            for (int r = 0; r < 300; ++r) {
+                if (d >= 3) {
+                    // slot 0 padded to 8 rows alongside slot 1 (7-tok n-gram); server reports 4 accepted (3 real + 1 pad)
+                    std::vector<llama_seq_id> rows;
+                    rows.insert(rows.end(), 8, 0);
+                    rows.insert(rows.end(), 8, 1);
+                    c.observe_verify(rows, false);
+                    c.observe_accept_verified(0, d, d, 8, 1, d + 1, false);
+                    now += 90.0;
+                } else {
+                    c.observe_verify(verify_rows(m, d), false);
+                    c.observe_accept_verified(0, d, d, d + 1, 1, 0, false);
+                    now += 30.0;
+                }
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] < 3) {
+                return fail("padded DSpark probe failed to record yield and promote d=3");
+            }
+            if (c.rung_expected_tokens(1) > 4.01) {
+                return fail("padded DSpark probe inflated d=3 expected tokens past real proposal count");
+            }
+        }
+    }
+
+    // 3-of-4 mixed traffic with clean upward probes: sparse probe yield must accumulate and hold d=3 without oscillating
+    for (int32_t d3_acc : { 3, 2 }) {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        for (int r = 0; r < 120; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, 0, false, false);
+            now += d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] != 1) return fail("3-of-4 mixed test did not settle at d=1");
+        bool promoted = false;
+        for (int r = 0; r < 800; ++r) {
+            auto rows = verify_rows(m, d);
+            const bool clean = (d >= 3) || (r % 4 == 0);
+            if (!clean) rows.push_back(99);
+            c.observe_verify(rows, false);
+            c.observe_accept(0, d, d, d >= 3 ? d3_acc : 0, false, false);
+            now += clean ? (d == 1 ? 30.0 : d == 3 ? 69.0 : 90.0) : 300.0;
+            d = c.begin_round(m, 20000, 7, now);
+            if (c.rungs[c.cur_rung] == 3) {
+                promoted = true;
+            } else if (promoted) {
+                return fail("3-of-4 mixed trimmed-block changed rung after settling at d=3");
+            }
+        }
+        if (!promoted || c.rungs[c.cur_rung] != 3) {
+            return fail("3-of-4 mixed trimmed-block probes failed to promote d=3");
+        }
+        // Then make d=5 deliver 6 tokens/90ms (+53% over d=3's 3/69ms) under clean traffic: must promote d=5
+        if (d3_acc == 2) {
+            for (int r = 0; r < 600; ++r) {
+                c.observe_verify(verify_rows(m, d), false);
+                const int32_t acc = d == 5 ? 5 : d == 3 ? 2 : 0;
+                c.observe_accept(0, d, d, acc, false, false);
+                now += d == 1 ? 30.0 : d == 3 ? 69.0 : d == 5 ? 90.0 : 120.0;
+                d = c.begin_round(m, 20000, 7, now);
+            }
+            if (c.rungs[c.cur_rung] != 5) {
+                return fail("d=3 -> d=5 trimmed-block 6-tok/90ms transition failed to promote d=5");
+            }
+        }
+    }
+
+    // Replay, output-limit truncation (n_checked == 0), and shortened-verify (reservation retry) must not corrupt EMA
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const float h0_before = c.hits[0];
+        const float t0_before = c.trials[0];
+        const float h3_before = c.hits[3];
+        const float t3_before = c.trials[3];
+        c.observe_accept(0, 7, 7, 1, true, false);  // replay reporting 1 accepted
+        c.observe_accept(0, 7, 0, 0, false, false); // output limit n_remaining == 1 (0 checked)
+        c.flush_ema();
+        if (c.hits[0] != h0_before || c.trials[0] != t0_before || c.rung_weight[3] != 0.0) {
+            return fail("replay or zero-checked output limit corrupted EMA");
+        }
+        // Shortened verify (drafted 7, only 3 verified and all 3 matched): no pos-3 miss and no d=7 rung yield sample
+        c.observe_accept(0, 7, 3, 3, false, false);
+        c.flush_ema();
+        if (c.rung_weight[3] != 0.0 || std::abs((c.hits[3] / c.trials[3]) - (h3_before / t3_before)) > 1e-6f) {
+            return fail("shortened verify recorded bogus pos-3 miss or d=7 yield sample");
+        }
+    }
+
+    // 5% hysteresis prevents switching on small (< 5%) differences
+    {
+        common_dspark_depth c;
+        c.reset(7, 1);
+        const std::vector<llama_seq_id> m = { 0 };
+        // Seed identical acceptance at every position (always accept all)
+        // E(5) = 6, E(7) = 8 -> ratio 8/6 = 1.3333; give T(5)=30, T(7)=40.8 -> TPS(5)=0.200, TPS(7)=0.196 (+2% < 5%)
+        double now = 1000.0;
+        int32_t d = c.begin_round(m, 20000, 7, now);
+        for (int r = 0; r < 120; ++r) {
+            c.observe_verify(verify_rows(m, d), false);
+            c.observe_accept(0, d, d, d, false, false);
+            const double dt = d == 7 ? 40.8 : d == 5 ? 30.0 : d == 3 ? 25.0 : 20.0;
+            now += dt;
+            d = c.begin_round(m, 20000, 7, now);
+        }
+        if (c.rungs[c.cur_rung] != 7) return fail("hysteresis failed to hold rung on 2% margin");
+    }
+
+    return true;
+}
+
 int main(int argc, char ** argv) {
     common_init();
     common_log_set_verbosity_thold(LOG_LEVEL_WARN);
@@ -2608,6 +3071,7 @@ int main(int argc, char ** argv) {
             { "candidates", test_output_candidates },
             { "packed-candidates", [](llama_model *) { return test_packed_candidates(); } },
             { "service-timing", test_service_timing },
+            { "dspark-adaptive", test_dspark_adaptive },
             { "timed-driver", test_timed_driver },
             { "baseline",  test_baseline  },
             { "adaptive",  test_adaptive  },

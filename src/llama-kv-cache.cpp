@@ -26,6 +26,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 
 static bool ggml_is_power_of_2(int n) {
@@ -525,7 +526,8 @@ llama_kv_cache::llama_kv_cache(
         if (all_ok) {
             kv_mixed_slot_to_cell.assign(n_stream, std::vector<uint32_t>(kv_mixed_hot_rows, UINT32_MAX));
             kv_mixed_cell_to_slot.assign(n_stream, std::vector<int32_t>(kv_size, -1));
-            kv_mixed_cursor.assign(n_stream, 0);
+            kv_mixed_fifo.resize(n_stream);
+            kv_mixed_reset();
             LLAMA_LOG_INFO("%s: mixed recency hot F16 pool allocated (%u streams, extent %u, rows/stream %u)\n",
                     __func__, n_stream, kv_mixed_extent, kv_mixed_hot_rows);
         } else {
@@ -625,11 +627,16 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         auto & cells = v_cells[strm];
         auto & head  = v_heads[strm];
 
-        if (has_kv_mixed() && strm == 0 && !kv_mixed_dirty_all) {
+        if (has_kv_mixed()) {
             const auto & sp = cells.seq_pos_get(seq_id);
             for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
-                if (kv_mixed_cell_to_slot[0][it->second] >= 0) {
-                    kv_mixed_mark_dirty(0, it->second);
+                const uint32_t cell = it->second;
+                if (kv_mixed_cell_to_slot[strm][cell] >= 0) {
+                    if (cells.seq_count(cell) == 1) {
+                        kv_mixed_unlink(strm, &cell, 1);
+                    } else {
+                        kv_mixed_mark_dirty(strm, cell);
+                    }
                 }
             }
         }
@@ -659,6 +666,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                     continue;
                 }
 
+                kv_mixed_unlink(s, &i, 1);
                 cells.rm(i);
 
                 if (new_head == cells.size()) {
@@ -802,6 +810,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.seq_keep(i, seq_id)) {
+            kv_mixed_unlink(seq_to_stream[seq_id], &i, 1);
             if (new_head == cells.size()) {
                 new_head = i;
             }
@@ -1401,6 +1410,17 @@ void llama_kv_cache::kv_mixed_unlink(uint32_t strm, const uint32_t * idxs, size_
         const uint32_t idx = idxs[i];
         const int32_t old_slot = kv_mixed_cell_to_slot[strm][idx];
         if (old_slot >= 0) {
+            auto & fifo = kv_mixed_fifo[strm];
+            const auto & link = fifo.slots[old_slot];
+            if (link.prev == UINT32_MAX) {
+                fifo.expiry[link.bucket] = link.next;
+            } else {
+                fifo.slots[link.prev].next = link.next;
+            }
+            if (link.next != UINT32_MAX) {
+                fifo.slots[link.next].prev = link.prev;
+            }
+            fifo.free.push_back(old_slot);
             kv_mixed_slot_to_cell[strm][old_slot] = UINT32_MAX;
             kv_mixed_cell_to_slot[strm][idx]      = -1;
             kv_mixed_mark_dirty(strm, idx);
@@ -1414,7 +1434,15 @@ void llama_kv_cache::kv_mixed_reset_stream(uint32_t strm) {
     }
     std::fill(kv_mixed_slot_to_cell[strm].begin(), kv_mixed_slot_to_cell[strm].end(), UINT32_MAX);
     std::fill(kv_mixed_cell_to_slot[strm].begin(), kv_mixed_cell_to_slot[strm].end(), -1);
-    kv_mixed_cursor[strm] = 0;
+    auto & fifo = kv_mixed_fifo[strm];
+    fifo.cursor = 0;
+    fifo.expiry.assign(kv_mixed_hot_rows, UINT32_MAX);
+    fifo.slots.resize(kv_mixed_hot_rows);
+    fifo.free.clear();
+    fifo.free.reserve(kv_mixed_hot_rows);
+    for (uint32_t slot = kv_mixed_hot_rows; slot > 0; --slot) {
+        fifo.free.push_back(slot - 1);
+    }
     if (strm == 0) {
         kv_mixed_dirty.clear();
         kv_mixed_dirty_all = true;
@@ -1432,12 +1460,53 @@ void llama_kv_cache::kv_mixed_reset() {
     kv_mixed_hot_v_idxs.clear();
 }
 
+void llama_kv_cache::kv_mixed_make_room(uint32_t strm, size_t count) {
+    auto & fifo = kv_mixed_fifo[strm];
+    uint32_t bucket = fifo.cursor;
+    while (fifo.free.size() < count) {
+        const uint32_t slot = fifo.expiry[bucket];
+        if (slot != UINT32_MAX) {
+            const uint32_t cell = kv_mixed_slot_to_cell[strm][slot];
+            kv_mixed_unlink(strm, &cell, 1);
+        } else {
+            bucket = (bucket + 1) % kv_mixed_hot_rows;
+        }
+    }
+}
+
+uint32_t llama_kv_cache::kv_mixed_reserve(uint32_t strm, uint32_t cell) {
+    auto & fifo = kv_mixed_fifo[strm];
+    const uint32_t bucket = fifo.cursor;
+    while (fifo.expiry[bucket] != UINT32_MAX) {
+        const uint32_t expired = kv_mixed_slot_to_cell[strm][fifo.expiry[bucket]];
+        kv_mixed_unlink(strm, &expired, 1);
+    }
+    fifo.cursor = (bucket + 1) % kv_mixed_hot_rows;
+    kv_mixed_make_room(strm, 1);
+    return kv_mixed_link(strm, cell, bucket);
+}
+
+uint32_t llama_kv_cache::kv_mixed_link(uint32_t strm, uint32_t cell, uint32_t bucket) {
+    auto & fifo = kv_mixed_fifo[strm];
+    const uint32_t slot = fifo.free.back();
+    fifo.free.pop_back();
+    const uint32_t next = fifo.expiry[bucket];
+    fifo.slots[slot] = {bucket, UINT32_MAX, next};
+    if (next != UINT32_MAX) {
+        fifo.slots[next].prev = slot;
+    }
+    fifo.expiry[bucket] = slot;
+    kv_mixed_slot_to_cell[strm][slot] = cell;
+    kv_mixed_cell_to_slot[strm][cell] = (int32_t) slot;
+    kv_mixed_mark_dirty(strm, cell);
+    return slot;
+}
+
 void llama_kv_cache::kv_mixed_apply(const slot_info & sinfo, const llama_ubatch & ubatch) {
     if (!has_kv_mixed()) {
         return;
     }
     const uint32_t n_tokens = ubatch.n_tokens;
-    const uint32_t kv_size  = get_size();
     GGML_ASSERT(n_tokens == sinfo.n_stream()*sinfo.size());
 
     kv_mixed_hot_k_idxs.resize(n_tokens);
@@ -1470,15 +1539,7 @@ void llama_kv_cache::kv_mixed_apply(const slot_info & sinfo, const llama_ubatch 
             if (assigned[strm] >= kv_mixed_hot_rows || kv_mixed_cell_to_slot[strm][idx] >= 0 || !kv_mixed_is_near(strm, idx)) {
                 continue;
             }
-            const uint32_t slot = (uint32_t) (kv_mixed_cursor[strm]++ % kv_mixed_hot_rows);
-            const uint32_t old_cell = kv_mixed_slot_to_cell[strm][slot];
-            if (old_cell != UINT32_MAX && old_cell < kv_size && kv_mixed_cell_to_slot[strm][old_cell] == (int32_t) slot) {
-                kv_mixed_cell_to_slot[strm][old_cell] = -1;
-                kv_mixed_mark_dirty(strm, old_cell);
-            }
-            kv_mixed_slot_to_cell[strm][slot] = idx;
-            kv_mixed_cell_to_slot[strm][idx]  = (int32_t) slot;
-            kv_mixed_mark_dirty(strm, idx);
+            const uint32_t slot = kv_mixed_reserve(strm, idx);
             kv_mixed_hot_k_idxs[i] = row_offs + 2 * (int64_t) slot;
             kv_mixed_hot_v_idxs[i] = row_offs + 2 * (int64_t) slot + 1;
             assigned[strm]++;
@@ -4623,6 +4684,35 @@ static bool llama_kv_cache_partial_state_empty(llama_state_seq_flags flags, llam
     return !legacy && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE;
 }
 
+void llama_kv_cache::add_state_seq_size(llama_state_seq_size & info) const {
+    if (other || layers.empty()) {
+        return;
+    }
+    size_t cold_bytes = 0;
+    for (const auto & layer : layers) {
+        if (layer.k) {
+            cold_bytes += ggml_row_size(layer.k->type, hparams.n_embd_k_gqa(layer.il));
+        }
+        if (layer.v) {
+            cold_bytes += ggml_row_size(layer.v->type, hparams.n_embd_v_gqa(layer.il));
+        }
+        if (has_kv_mixed()) {
+            info.hot_bytes_per_pair += 2*layer.hot_kv->nb[1];
+        }
+    }
+    if (swa_type == LLAMA_SWA_TYPE_NONE) {
+        info.global_bytes_per_cell += cold_bytes;
+    } else {
+        info.swa_bytes_per_cell += cold_bytes;
+        info.swa_window = std::max(info.swa_window, std::min(n_swa, get_size()));
+    }
+    info.hot_pairs_per_stream = std::max(info.hot_pairs_per_stream, kv_mixed_hot_rows);
+}
+
+// Reserved in place of the stream count for a host cache record with F16 hot pairs.
+static constexpr uint32_t kv_mixed_state_v1 = 0x484f5401;
+static constexpr uint32_t kv_mixed_state_v2 = 0x484f5402;
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -4633,55 +4723,49 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         return;
     }
 
+    const bool hot = seq_id >= 0 && flags == LLAMA_STATE_SEQ_FLAGS_NONE && io.seq_hot && has_kv_mixed();
+    if (hot) {
+        io.write(&kv_mixed_state_v2, sizeof(kv_mixed_state_v2));
+    }
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         cell_ranges_t cr { s, {} };
-
         uint32_t cell_count = 0;
-
         const auto & cells = v_cells[s];
-
-        // Count the number of cells with the specified seq_id
-        // Find all the ranges of cells with this seq id (or all, when -1)
-        uint32_t cell_range_begin = cells.size();
-
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            bool add_cell = true;
-
-            add_cell = add_cell && !cells.is_empty(i);
-            add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
-
-            // check the cell is not SWA-masked
-            if (add_cell && seq_id != -1) {
-                const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
-
-                add_cell = !is_masked;
-            }
-
-            if (add_cell) {
-                ++cell_count;
-                if (cell_range_begin == cells.size()) {
-                    cell_range_begin = i;
-                }
+        const auto add = [&](uint32_t cell) {
+            ++cell_count;
+            if (cr.data.empty() || cr.data.back().second != cell) {
+                cr.data.emplace_back(cell, cell + 1);
             } else {
-                if (cell_range_begin != cells.size()) {
-                    cr.data.emplace_back(cell_range_begin, i);
-                    cell_range_begin = cells.size();
+                ++cr.data.back().second;
+            }
+        };
+
+        if (seq_id < 0) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.is_empty(i)) {
+                    add(i);
                 }
             }
+        } else {
+            const auto & positions = cells.seq_pos_get(seq_id);
+            std::vector<uint32_t> indices;
+            const llama_pos tip = cells.seq_pos_max(seq_id);
+            const auto first = swa_type == LLAMA_SWA_TYPE_STANDARD ?
+                positions.lower_bound({tip - (llama_pos) n_swa + 1, 0}) : positions.begin();
+            for (auto it = first; it != positions.end(); ++it) {
+                if (!llama_hparams::is_masked_swa(n_swa, swa_type, it->first, tip)) {
+                    indices.push_back(it->second);
+                }
+            }
+            if (!std::is_sorted(indices.begin(), indices.end())) {
+                std::sort(indices.begin(), indices.end());
+            }
+            for (const uint32_t i : indices) {
+                add(i);
+            }
         }
-
-        if (cell_range_begin != cells.size()) {
-            cr.data.emplace_back(cell_range_begin, cells.size());
-        }
-
-        // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
-        uint32_t cell_count_check = 0;
-        for (const auto & range : cr.data) {
-            cell_count_check += range.second - range.first;
-        }
-        GGML_ASSERT(cell_count == cell_count_check);
 
         io.write(&cell_count, sizeof(cell_count));
 
@@ -4691,7 +4775,101 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
         }
 
         state_write_meta(io, cr, seq_id);
-        state_write_data(io, cr);
+        state_write_data(io, cr, seq_id);
+        if (hot) {
+            state_write_hot(io, cr);
+        }
+    }
+}
+
+template<typename Copy>
+static void state_hot_copy_runs(ggml_tensor * tensor, uint32_t strm, const std::vector<uint32_t> & slots, Copy copy) {
+    const size_t pair_size = 2*tensor->nb[1];
+    for (size_t first = 0, end; first < slots.size(); first = end) {
+        end = first + 1;
+        while (end < slots.size() && slots[end] == slots[end - 1] + 1) {
+            ++end;
+        }
+        copy(tensor, strm*tensor->nb[2] + slots[first]*pair_size, (end - first)*pair_size);
+    }
+}
+
+void llama_kv_cache::state_write_hot(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    const uint32_t strm = cr.strm;
+    struct pair_info { uint32_t ordinal, remaining, slot; };
+    std::vector<pair_info> pairs;
+    const auto & fifo = kv_mixed_fifo[strm];
+    uint32_t ordinal = 0;
+    for (const auto & range : cr.data) {
+        for (uint32_t cell = range.first; cell < range.second; ++cell, ++ordinal) {
+            const int32_t slot = kv_mixed_cell_to_slot[strm][cell];
+            if (slot >= 0 && kv_mixed_slot_to_cell[strm][slot] == cell) {
+                const uint32_t remaining = (fifo.slots[slot].bucket + kv_mixed_hot_rows - fifo.cursor) % kv_mixed_hot_rows;
+                pairs.push_back({ordinal, remaining, (uint32_t) slot});
+            }
+        }
+    }
+
+    // Wire order depends on logical age and ordinal, not on the storage slot.
+    std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) {
+        return std::tie(a.remaining, a.ordinal) < std::tie(b.remaining, b.ordinal);
+    });
+    const uint32_t count = pairs.size();
+    io.write(&count, sizeof(count));
+    std::vector<uint32_t> slots;
+    slots.reserve(count);
+    for (const auto & pair : pairs) {
+        slots.push_back(pair.slot);
+        io.write(&pair.ordinal, sizeof(pair.ordinal));
+        io.write(&pair.remaining, sizeof(pair.remaining));
+    }
+    for (const auto & layer : layers) {
+        state_hot_copy_runs(layer.hot_kv, strm, slots, [&](ggml_tensor * t, size_t offset, size_t size) {
+            io.write_tensor_now(t, offset, size);
+        });
+    }
+}
+
+void llama_kv_cache::state_read_hot(llama_io_read_i & io, uint32_t strm, const slot_info & sinfo, bool has_expiry) {
+    const auto & idxs = sinfo.idxs[0];
+    uint32_t count;
+    io.read(&count, sizeof(count));
+    if (count > kv_mixed_hot_rows || count > idxs.size()) {
+        throw std::runtime_error("invalid mixed KV state pair count");
+    }
+
+    if (count == 0) {
+        return;
+    }
+    std::vector<uint32_t> ordinals(count), remaining(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        io.read(&ordinals[i], sizeof(uint32_t));
+        if (has_expiry) {
+            io.read(&remaining[i], sizeof(uint32_t));
+            if (remaining[i] >= kv_mixed_hot_rows) {
+                throw std::runtime_error("mixed KV pair expiry exceeds the ring capacity");
+            }
+        } else {
+            remaining[i] = kv_mixed_hot_rows - count + i;
+        }
+    }
+    auto sorted = ordinals;
+    std::sort(sorted.begin(), sorted.end());
+    if (sorted.back() >= idxs.size() || std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) {
+        throw std::runtime_error("invalid mixed KV state cell ordinal");
+    }
+
+    // A restore does not advance the stream clock. Coincident deadlines can share a bucket, not a storage slot.
+    kv_mixed_make_room(strm, count);
+    const auto & fifo = kv_mixed_fifo[strm];
+    std::vector<uint32_t> slots(fifo.free.rbegin(), fifo.free.rbegin() + count);
+    for (const auto & layer : layers) {
+        state_hot_copy_runs(layer.hot_kv, strm, slots, [&](ggml_tensor * t, size_t offset, size_t size) {
+            io.read_tensor_immediate(t, offset, size);
+        });
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        kv_mixed_link(strm, idxs[ordinals[i]], (fifo.cursor + remaining[i]) % kv_mixed_hot_rows);
     }
 }
 
@@ -4846,6 +5024,14 @@ const slot_info_vec_t *   sinfos_in) {
 
     uint32_t n_stream_cur;
     io.read(&n_stream_cur, sizeof(n_stream_cur));
+    const bool hot_expiry = n_stream_cur == kv_mixed_state_v2;
+    const bool hot = hot_expiry || n_stream_cur == kv_mixed_state_v1;
+    if (hot) {
+        if (seq_id < 0 || flags != LLAMA_STATE_SEQ_FLAGS_NONE || !has_kv_mixed()) {
+            throw std::runtime_error("incompatible mixed KV state");
+        }
+        io.read(&n_stream_cur, sizeof(n_stream_cur));
+    }
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
@@ -4883,7 +5069,10 @@ const slot_info_vec_t *   sinfos_in) {
         }
 
         try {
-            res = res && state_read_data(io, strm, cell_count, sinfo);
+            res = res && state_read_data(io, strm, cell_count, sinfo, seq_id);
+            if (res && hot) {
+                state_read_hot(io, strm, sinfo, hot_expiry);
+            }
         } catch (const std::exception & err) {
             LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
             res = false;
@@ -4935,8 +5124,46 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
-void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
     const auto & cells = v_cells[cr.strm];
+
+    // Capture reclaimable SWA rows before returning; keep them in the blob for checkpoint replay.
+    struct copy_run { uint32_t from; uint32_t to; bool now; };
+    std::vector<copy_run> runs;
+    const bool swa_async = seq_id >= 0 && swa_type != LLAMA_SWA_TYPE_NONE && io.defers_tensors();
+    if (swa_async) {
+        const llama_pos next = cells.seq_pos_max(seq_id) + 1;
+        const auto now = [&](uint32_t cell) {
+            return llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(cell), next);
+        };
+        for (const auto & r : cr.data) {
+            for (uint32_t first = r.first, end; first < r.second; first = end) {
+                const bool immediate = now(first);
+                end = first + 1;
+                while (end < r.second && now(end) == immediate) {
+                    ++end;
+                }
+                runs.push_back({first, end, immediate});
+            }
+        }
+    }
+    const auto write_rows = [&](ggml_tensor * t, size_t offset, size_t stride) {
+        if (swa_async) {
+            for (const auto & r : runs) {
+                const size_t at = offset + r.from*stride;
+                const size_t size = (r.to - r.from)*stride;
+                if (r.now) {
+                    io.write_tensor_now(t, at, size);
+                } else {
+                    io.write_tensor(t, at, size);
+                }
+            }
+        } else {
+            for (const auto & r : cr.data) {
+                io.write_tensor(t, offset + r.first*stride, (r.second - r.first)*stride);
+            }
+        }
+    };
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
     const uint32_t n_layer = layers.size();
@@ -4963,12 +5190,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
 
-        // Read each range of cells of k_size length and write out
-        for (const auto & range : cr.data) {
-            const size_t range_size = range.second - range.first;
-            const size_t buf_size = range_size * k_size_row;
-            io.write_tensor(k, range.first * k_size_row, buf_size);
-        }
+        write_rows(k, 0, k_size_row);
     }
 
     if (!v_trans) {
@@ -4990,12 +5212,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
             io.write(&v_size_row, sizeof(v_size_row));
 
-            // Read each range of cells of v_size length and write out
-            for (const auto & range : cr.data) {
-                const size_t range_size = range.second - range.first;
-                const size_t buf_size = range_size * v_size_row;
-                io.write_tensor(v, range.first * v_size_row, buf_size);
-            }
+            write_rows(v, 0, v_size_row);
         }
     } else {
         // When v is transposed, we also need the element size and get the element ranges from each row
@@ -5022,16 +5239,8 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             // Write GQA embedding size
             io.write(&n_embd_v_gqa, sizeof(n_embd_v_gqa));
 
-            // For each row, we get the element values of each cell
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                // Read each range of cells of v_size_el length and write out
-                for (const auto & range : cr.data) {
-                    const size_t range_size = range.second - range.first;
-                    // in 64 bits: n_embd_v_gqa * kv_size can reach 2^32
-                    const size_t src_offset = (range.first + (size_t) j * kv_size) * v_size_el;
-                    const size_t buf_size = range_size * v_size_el;
-                    io.write_tensor(v, src_offset, buf_size);
-                }
+                write_rows(v, (size_t) j * kv_size * v_size_el, v_size_el);
             }
         }
     }
@@ -5220,7 +5429,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 #include "llama-kv-state-migrate.h"
-bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo, llama_seq_id seq_id) {
     // with the knob on a state saved under another cache configuration migrates into this one (see the helpers
     // above); unset, every mismatch below fails exactly as it always has
     const bool migrate = llama_kv_state_migrate_enabled();
@@ -5231,21 +5440,39 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     // contiguous cells yield a single run covering the whole block
     // LLAMA_KV_RESTORE_PER_CELL_LEGACY=1: scattered cells are read one cell at a time, as before
     static const bool per_cell = ggml_env_switch("LLAMA_KV_RESTORE_PER_CELL_LEGACY");
-    struct cell_run { uint32_t from; uint32_t to; };
+    struct cell_run { uint32_t from; uint32_t to; bool now; };
     std::vector<cell_run> runs;
+    const bool swa_async = seq_id >= 0 && swa_type != LLAMA_SWA_TYPE_NONE && io.defers_tensors();
+    const llama_pos next = swa_async ? cells.seq_pos_max(seq_id) + 1 : 0;
+    const auto reclaimable = [&](uint32_t cell) {
+        return swa_async && llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(cell), next);
+    };
     if (cell_count > 0) {
         const auto & idxs = sinfo.idxs[0];
         const bool runs_ok = !per_cell || sinfo.is_contiguous();
         uint32_t i0 = 0;
         while (i0 < cell_count) {
             uint32_t i1 = i0 + 1;
-            while (runs_ok && i1 < cell_count && idxs[i1] == idxs[i1 - 1] + 1) {
+            const bool now = reclaimable(idxs[i0]);
+            while (runs_ok && i1 < cell_count && idxs[i1] == idxs[i1 - 1] + 1 && reclaimable(idxs[i1]) == now) {
                 ++i1;
             }
-            runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
+            runs.push_back({idxs[i0], idxs[i1 - 1] + 1, now});
             i0 = i1;
         }
     }
+
+    const auto read_rows = [&](ggml_tensor * t, size_t offset, size_t stride) {
+        for (const auto & r : runs) {
+            const size_t at = offset + r.from*stride;
+            const size_t size = (r.to - r.from)*stride;
+            if (r.now) {
+                io.read_tensor_now(t, at, size);
+            } else {
+                io.read_tensor(t, at, size);
+            }
+        }
+    };
 
     uint32_t v_trans;
     uint32_t n_layer;
@@ -5357,9 +5584,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 return false;
             }
 
-            for (const auto & r : runs) {
-                io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
-            }
+            read_rows(k, 0, k_size_row);
             continue;
         }
 
@@ -5412,9 +5637,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                     return false;
                 }
 
-                for (const auto & r : runs) {
-                    io.read_tensor(v, (size_t) r.from * v_size_row, (size_t) (r.to - r.from) * v_size_row);
-                }
+                read_rows(v, 0, v_size_row);
                 continue;
             }
 
@@ -5479,10 +5702,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             // the offsets in 64 bits: n_embd_v_gqa * kv_size can reach 2^32
             for (uint32_t j = 0; j < n_embd_v_gqa; ++j) {
-                for (const auto & r : runs) {
-                    const size_t dst_offset = ((size_t) r.from + (size_t) j * cells.size()) * v_size_el;
-                    io.read_tensor(v, dst_offset, (size_t) (r.to - r.from) * v_size_el);
-                }
+                read_rows(v, (size_t) j * cells.size() * v_size_el, v_size_el);
             }
         }
     }

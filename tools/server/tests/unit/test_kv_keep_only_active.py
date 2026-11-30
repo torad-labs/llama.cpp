@@ -3,6 +3,7 @@ import re
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
+from typing import Generator, cast
 
 import pytest
 import requests
@@ -245,12 +246,16 @@ def _held_exchange(fifo, pool, prompt):
     log = LogReader(server.log_path)
     displaced = pool.submit(_exchange_turn, prompt, id_slot=0)
     assert "save=saving" in log.wait_for("save=saving")
+    _wait_held_save(fifo)
+    return displaced
+
+
+def _wait_held_save(fifo):
     held = fifo.with_suffix(".held")
     deadline = time.monotonic() + 2
     while (not held.exists() or not held.read_text().strip()) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert held.read_text().strip() == "0"
-    return displaced
 
 
 def _release_exchange(fifo):
@@ -527,7 +532,8 @@ def test_idle_slot_kept_when_snapshot_exceeds_ram_limit():
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.wait_for("__TEST_TAG_CACHE_IDLE_SLOT__")
 
 
-def test_kv_pressure_preserves_idle_tool_continuation():
+def test_pool_pressure_purges_idle_before_rejecting():
+    server.server_metrics = True
     server.no_cache_idle_slots = True
     server.n_ctx = 512
     server.n_batch = 128
@@ -546,12 +552,135 @@ def test_kv_pressure_preserves_idle_tool_continuation():
         "prompt": list(reversed(tokens[:350])), "id_slot": 1, "cache_prompt": True, "n_predict": 1,
     })
     assert other.status_code == 200
-    assert "purging slot 0" in log.wait_for("purging slot 0")
+    assert "reason=pressure" in log.wait_for("slot_offload slot=0")
+    metrics = server.make_request("GET", "/metrics")
+    assert metrics.status_code == 200
+    assert 'llamacpp:slot_offloads_total{reason="pressure"} 1\n' in metrics.body
     resumed = server.make_request("POST", "/completion", data={
         "prompt": tokens[:370], "id_slot": 0, "cache_prompt": True, "n_predict": 1,
     })
     assert resumed.status_code == 200
     assert resumed.body["timings"]["cache_n"] >= 349
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+
+
+@pytest.mark.parametrize("save_reason", ["exchange", "idle"])
+def test_pool_pressure_reuses_slot_after_its_save(hold_victim_save, save_reason):
+    fifo = hold_victim_save
+    server.server_metrics = True
+    server.no_cache_idle_slots = True
+    server.slot_idle_offload = int(save_reason == "idle")
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    tokenized = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5})
+    assert tokenized.status_code == 200
+    tokens = tokenized.body["tokens"]
+    assert len(tokens) > 370
+
+    _exchange_turn(tokens[:350], id_slot=0)
+    displaced = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            if save_reason == "exchange":
+                displaced = _held_exchange(fifo, pool, "A violet flower.")
+            else:
+                _wait_held_save(fifo)
+            log = LogReader(server.log_path)
+            log.drain()
+            request = pool.submit(_exchange_turn, list(reversed(tokens[:350])), id_slot=1)
+            assert "processing task, is_child =" in log.wait_for("processing task, is_child =")
+            done, _ = wait([request], timeout=0.5)
+            assert not done, "admission rejected a request while its chosen victim was still saving"
+        finally:
+            _release_exchange(fifo)
+        assert request.result()["id_slot"] == 1
+        if displaced is not None:
+            assert displaced.result()["id_slot"] == 0
+
+    resumed = _exchange_turn(tokens[:370], id_slot=0)
+    assert resumed["timings"]["cache_n"] >= 349
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in server.make_request("GET", "/metrics").body
+
+
+@pytest.mark.parametrize("stream,ctx_size", [(False, 512), (True, 512), (False, 1024)])
+def test_pool_pressure_preserves_generators(stream, ctx_size):
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = ctx_size
+    server.n_slots = 3
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 9}).body["tokens"]
+    assert len(tokens) >= 450
+    generators = [
+        cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+            "prompt": tokens[i * 90:(i + 1) * 90], "id_slot": i,
+            "stream": True, "ignore_eos": True, "n_predict": 145,
+        }))
+        for i in range(2)
+    ]
+    try:
+        for generation in generators:
+            assert next(generation)["stop"] is False
+
+        with requests.post(server.make_url("/completion"), stream=stream, json={
+            "prompt": tokens[:450][::-1], "id_slot": 2, "stream": stream, "n_predict": 1,
+        }) as response:
+            if ctx_size == 512:
+                assert response.status_code == 503
+                assert 1 <= int(response.headers["Retry-After"]) <= 5
+                assert response.json()["error"]["type"] == "pool_pressure_error"
+            else:
+                assert response.status_code == 200
+
+        for generation in generators:
+            final = list(generation)[-1]
+            assert final["stop"] is True
+            assert final["tokens_predicted"] == 145
+    finally:
+        for generation in generators:
+            generation.close()
+
+    metrics = server.make_request("GET", "/metrics").body
+    assert f"llamacpp:requests_rejected_pool_pressure_total {int(ctx_size == 512)}\n" in metrics
+
+
+@pytest.mark.parametrize("admitting", [True, False])
+def test_pool_pressure_open_stream_error(admitting):
+    server.no_cache_idle_slots = True
+    server.n_ctx = 512
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.prompt_step = 1 if admitting else None
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    n_prompt, n_predict = (230, 270) if admitting else (120, 220)
+    older = cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+        "prompt": tokens[:n_prompt], "id_slot": 0, "stream": True, "ignore_eos": True, "n_predict": n_predict,
+    }))
+    try:
+        assert next(older)["stop"] is False
+        newer = server.make_stream_request("POST", "/completion", data={
+            "prompt": tokens[-160:][::-1], "id_slot": 1, "stream": True, "return_progress": admitting,
+            "ignore_eos": True, "n_predict": 1 if admitting else 220,
+        })
+        first = next(newer)
+        assert "error" not in first
+        error = list(newer)[-1]["error"]
+        assert error["type"] == "pool_pressure_error"
+        assert 1 <= error["retry_after"] <= 5
+        final = list(older)[-1]
+        assert final["stop"] is True
+        assert final["tokens_predicted"] == n_predict
+    finally:
+        older.close()
 
 
 # A conversation parked in RAM stays recoverable whatever takes its slot next: restoring it for a few shared tokens
@@ -787,7 +916,7 @@ def test_shared_prefix_takes_the_slot_that_costs_least_to_cut(monkeypatch):
         assert other.body["id_slot"] == cut.body["id_slot"]
         assert ("selected slot by LRU" if legacy else "selected slot by cost") in content
         assert ("selected slot by cost" if legacy else "selected slot by LRU") not in content
-        assert re.search(rf"cache_save reason=saved slot={cut.body['id_slot']} tokens=\d+ bytes=\d+ checkpoints=\d+ copies=[1-9]\d*\n", content)
+        assert re.search(rf"cache_save reason=saved slot={cut.body['id_slot']} tokens=\d+ bytes=\d+ checkpoints=\d+ copies=[1-9]\d* offload_reason=exchange elapsed_ms=", content)
         if legacy is None:
             # Age the long conversation enough to outweigh its size, then refresh the short one: after 6 s its chance of a
             # return is 0.17 + 0.83 / 13 = 0.23, and the refreshed one's is over 0.76 for its first 200 ms, so the long one
@@ -1055,3 +1184,532 @@ def test_copied_prefix_is_not_shifted(monkeypatch):
         replies.append([res.body["content"] for res in (first, other, again)])
         server.stop()
     assert replies[0] == replies[1]
+
+
+def _idle_offload_turn(prompt, slot=0, **options):
+    response = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": slot, "cache_prompt": True, "n_predict": 4, **options,
+    })
+    assert response.status_code == 200
+    return response.body
+
+
+def test_pressure_with_timer_off_preserves_parked_conversation(monkeypatch):
+    monkeypatch.delenv("LLAMA_ARG_SLOT_IDLE_OFFLOAD", raising=False)
+    server.no_cache_idle_slots = True
+    server.cache_ram = -1
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    for token, slot in ((13, 0), (23, 0), (33, 1)):
+        _idle_offload_turn([token] * 350, slot, n_predict=1)
+    resumed = _idle_offload_turn([13] * 350 + [42], 1, n_predict=1)
+    assert resumed["timings"]["cache_n"] == 350
+    assert resumed["timings"]["prompt_n"] == 1
+
+
+def test_pressure_prefers_unrelated_idle_slot_to_active_prefix_donor(monkeypatch):
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    server.slot_idle_offload = 10
+    server.no_cache_idle_slots = True
+    server.n_slots = 3
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    log = LogReader(server.log_path)
+    prefix = [33, 34, 35, 36] * 65
+    _idle_offload_turn(prefix + [13] * 70, 0, n_predict=1)
+    _idle_offload_turn([47] * 115, 1, n_predict=1)
+    branch = _idle_offload_turn(prefix + [23] * 150, -1, n_predict=1)
+    assert branch["id_slot"] == 2
+    assert branch["timings"]["cache_n"] == len(prefix)
+    events = log.wait_for("slot_offload slot=1")
+    assert re.findall(r"slot_offload slot=(\d+) .*reason=pressure", events) == ["1"]
+    assert _idle_offload_turn(prefix + [13] * 70 + [42], 0, n_predict=1)["timings"]["cache_n"] == 330
+
+
+def _offload_metrics():
+    result = server.make_request("GET", "/metrics")
+    assert result.status_code == 200, result.body
+    return {key: int(re.search(rf"^llamacpp:{key} (\d+)$", result.body, re.MULTILINE)[1])
+            for key in ("slots_resident", "slots_offloaded", "prompt_cache_entries", "slot_restores_total")}
+
+
+def _wait_for_offloaded(count):
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        metrics = _offload_metrics()
+        if metrics["slots_offloaded"] == count:
+            return metrics
+        time.sleep(0.05)
+    pytest.fail(f"expected {count} offloaded slots, got {metrics}")
+
+
+@pytest.mark.parametrize("operation", ["erase", "replace", "resume"])
+def test_idle_offload_deduplicated_snapshot_keeps_each_slot_claim(tmp_path, operation):
+    server.slot_save_path = str(tmp_path)
+    server.server_metrics = server.no_cache_idle_slots = True
+    server.n_ctx = 1024
+    if operation == "replace":
+        server.start()
+        _idle_offload_turn([44] * 157, 0, n_predict=1)
+        saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "replacement.bin"})
+        assert saved.status_code == 200, saved.body
+        server.stop()
+
+    server.slot_idle_offload = 1
+    server.start()
+    prompt = [35] * 140
+    for slot in (0, 1):
+        _idle_offload_turn(prompt, slot, n_predict=1)
+    assert _wait_for_offloaded(2)["prompt_cache_entries"] == 1
+
+    if operation == "erase":
+        result = server.make_request("POST", "/slots/0?action=erase")
+        assert result.status_code == 200, result.body
+        assert result.body["n_erased"] == 140
+    elif operation == "replace":
+        result = server.make_request("POST", "/slots/0?action=restore", data={"filename": "replacement.bin"})
+        assert result.status_code == 200, result.body
+        assert result.body["n_restored"] == 157
+    else:
+        assert _idle_offload_turn(prompt + [73], 0, n_predict=1)["timings"]["cache_n"] == 140
+    after = _offload_metrics()
+    assert after["slots_offloaded"] == after["prompt_cache_entries"] == 1
+
+    peer = server.make_request("POST", "/slots/1?action=save", data={"filename": "peer.bin"})
+    assert peer.status_code == 200, peer.body
+    assert peer.body["n_saved"] == 140
+    assert _idle_offload_turn(prompt + [74], 1, n_predict=1)["timings"]["cache_n"] == 140
+    assert _offload_metrics()["prompt_cache_entries"] == 0
+
+
+def test_idle_offload_exports_snapshot_without_free_kv(tmp_path):
+    server.slot_save_path = str(tmp_path)
+    server.server_metrics = server.no_cache_idle_slots = True
+    server.slot_idle_offload = 2
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    prompt = [35] * 350
+    _idle_offload_turn(prompt, 0, n_predict=1)
+    warm = server.make_request("POST", "/slots/0?action=save", data={"filename": "warm.bin"})
+    assert warm.status_code == 200, warm.body
+    _wait_for_offloaded(1)
+    _idle_offload_turn([44] * 350, 1, n_predict=1)
+    before = _offload_metrics()
+    assert before["slots_resident"] == before["slots_offloaded"] == 1
+
+    saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "parked.bin"})
+    assert saved.status_code == 200, saved.body
+    assert saved.body["n_saved"] == 350
+    assert saved.body["n_written"] == warm.body["n_written"]
+    assert _offload_metrics() == before
+
+    server.stop()
+    server.slot_idle_offload = None
+    server.start()
+    restored = server.make_request("POST", "/slots/0?action=restore", data={"filename": "parked.bin"})
+    assert restored.status_code == 200, restored.body
+    assert restored.body["n_restored"] == 350
+    resumed = _idle_offload_turn(prompt + [42], 0, n_predict=1)
+    assert resumed["timings"]["cache_n"] == 350
+    assert resumed["timings"]["prompt_n"] == 1
+
+
+def test_idle_offload_default_off():
+    server.no_cache_idle_slots = True
+    server.start()
+    log = LogReader(server.log_path)
+    _idle_offload_turn(LONG_PROMPT)
+    time.sleep(1.2)
+    again = _idle_offload_turn(LONG_PROMPT + " Then he saw the castle.")
+    assert again["timings"]["cache_n"] > 0
+    assert "slot_offload" not in log.drain()
+
+
+def test_idle_offload_timer_restores_continuation(monkeypatch):
+    monkeypatch.setenv("LLAMA_STATE_SAVE_ASYNC", "0")
+    server.no_cache_idle_slots = True
+    extension = LONG_PROMPT + " Then he saw the castle."
+    server.start()
+    _idle_offload_turn(LONG_PROMPT)
+    expected = _idle_offload_turn(extension)
+    server.stop()
+
+    server.slot_idle_offload = 1
+    server.start()
+    log = LogReader(server.log_path)
+    begin = time.monotonic()
+    _idle_offload_turn(LONG_PROMPT)
+    parked = log.wait_for("slot_offload slot=0")
+    assert "cache_save reason=saving slot=0" in parked
+    assert re.search(r"slot_offload slot=0 tokens=\d+ bytes=[1-9]\d* reason=idle elapsed_ms=", parked)
+    assert time.monotonic() - begin >= 1
+    resumed = _idle_offload_turn(extension)
+    assert resumed["content"] == expected["content"]
+    assert resumed["timings"]["cache_n"] == expected["timings"]["cache_n"] > 0
+    assert re.search(r"cache_restore reason=restored slot=0 .*offload_reason=idle elapsed_ms=",
+                     log.wait_for("cache_restore reason=restored"))
+
+
+def test_idle_offload_one_copy_at_a_time():
+    server.slot_idle_offload = 1
+    server.no_cache_idle_slots = True
+    server.n_slots = 3
+    server.start()
+    log = LogReader(server.log_path)
+    for slot, prompt in enumerate((LONG_PROMPT, OTHER_PROMPT, "An unrelated prompt.")):
+        _idle_offload_turn(prompt, slot)
+    events = log.wait_for("slot_offload slot=2")
+    assert re.findall(r"cache_save reason=saving slot=(\d+)|slot_offload slot=(\d+)", events) == [
+        ("0", ""), ("", "0"), ("1", ""), ("", "1"), ("2", ""), ("", "2"),
+    ]
+
+
+def test_idle_offload_skips_slots_with_active_sharers(monkeypatch):
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    server.slot_idle_offload = 1
+    server.no_cache_idle_slots = True
+    server.n_ctx = 8192
+    server.n_batch = 2
+    server.n_ubatch = 2
+    server.n_threads = 1
+    server.start()
+    log = LogReader(server.log_path)
+    prefix = SHARED_PREFIX * 3
+    long_branch = server.make_request("POST", "/tokenize", data={"content": prefix + TAIL_C * 5, "add_special": True})
+    assert long_branch.status_code == 200
+    first = _one_token(prefix + TAIL_A)
+    first_id = first.body["id_slot"]
+    deadline = time.monotonic() + 1
+    log.drain()
+    time.sleep(0.75)
+    # The sharer starts before the deadline and reads a long suffix within the model's 2048-token context.
+    second = _idle_offload_turn(long_branch.body["tokens"][:1900], n_predict=96, ignore_eos=True, id_slot=-1)
+    assert time.monotonic() > deadline
+    second_id = second["id_slot"]
+    events = log.wait_for(f"slot_offload slot={first_id}")
+    assert f"copied the prompt of slot {first_id}," in events
+    assert second_id != first_id
+    first_offload = events.index(f"slot_offload slot={first_id}")
+    assert re.search(rf"slot +release: id {second_id:2} .*stop processing", events[:first_offload])
+
+
+def test_idle_offload_drops_oldest_when_cache_is_full():
+    server.slot_idle_offload = 1
+    server.server_metrics = True
+    server.no_cache_idle_slots = True
+    server.cache_ram = 1
+    server.n_ctx = 2048
+    server.start()
+    log = LogReader(server.log_path)
+    for slot, prompt in enumerate((LONG_PROMPT * 9, OTHER_PROMPT * 9)):
+        _idle_offload_turn(prompt, slot)
+    events = log.wait_for("slot_offload slot=1")
+    assert len(re.findall(r"slot_offload slot=\d+", events)) == 2
+    assert "cache_evict reason=admission" in events
+    result = server.make_request("GET", "/metrics")
+    assert result.status_code == 200
+    assert "llamacpp:prompt_cache_evictions_total 1\n" in result.body
+
+
+def test_idle_offload_keeps_resident_state_when_snapshot_cannot_fit():
+    server.slot_idle_offload = 1
+    server.no_cache_idle_slots = True
+    server.cache_ram = 1
+    server.n_ctx = 4096
+    server.start()
+    log = LogReader(server.log_path)
+    prompt = LONG_PROMPT * 10
+    first = _idle_offload_turn(prompt)
+    assert "exceeds cache size limit" in log.wait_for("exceeds cache size limit")
+    time.sleep(0.25)
+    events = log.drain()
+    assert "slot_offload slot=0" not in events
+    assert "exceeds cache size limit" not in events
+    assert _idle_offload_turn(prompt + " Then he saw the castle.")["timings"]["cache_n"] >= first["timings"]["prompt_n"] - 1
+
+
+def test_idle_offload_inkling_dspark_continuation(tmp_path, monkeypatch):
+    import inkling_fixture as fx
+
+    monkeypatch.setenv("LLAMA_ARG_CHECKPOINT_EVERY", "16")
+    server.model_hf_file = server.model_hf_repo = None
+    server.model_file = fx.write_model(str(tmp_path))
+    server.model_draft = str(tmp_path / "draft.gguf")
+    fx.write_dspark_draft(server.model_draft, server.model_file)
+    server.spec_type = "draft-dspark"
+    server.spec_draft_n_max = 3
+    server.slot_save_path = str(tmp_path)
+    server.no_cache_idle_slots = True
+    server.n_slots = 1
+    server.n_ctx = 512
+    tokens = [3 + (i * 17) % 80 for i in range(96)]
+
+    def complete(prompt):
+        return _idle_offload_turn(prompt, n_predict=8, ignore_eos=True, return_tokens=True)
+
+    server.start()
+    first = complete(tokens)
+    extension = tokens + first["tokens"] + [14, 51, 27]
+    expected = complete(extension)
+    server.stop()
+
+    server.slot_idle_offload = 1
+    server.start()
+    log = LogReader(server.log_path)
+    assert complete(tokens)["tokens"] == first["tokens"]
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+    saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "inkling.bin"})
+    assert saved.status_code == 200, saved.body
+    restored = complete(extension)
+    assert restored["tokens"] == expected["tokens"]
+    assert restored["timings"]["cache_n"] == expected["timings"]["cache_n"] >= len(tokens)
+
+    server.stop()
+    server.slot_idle_offload = None
+    server.start()
+    loaded = server.make_request("POST", "/slots/0?action=restore", data={"filename": "inkling.bin"})
+    assert loaded.status_code == 200, loaded.body
+    assert loaded.body["n_restored"] == saved.body["n_saved"]
+    restored = complete(extension)
+    assert restored["tokens"] == expected["tokens"]
+    assert restored["timings"]["cache_n"] == expected["timings"]["cache_n"]
+
+
+PIN_PATH = "/prefix-cache"
+PIN_KEY = {"Authorization": "Bearer test-prefix-cache"}
+PIN_TOKENS = [3 + (17 * i) % 80 for i in range(300)]
+PIN_SUFFIX = [14, 51, 27]
+
+
+def _pin_server(monkeypatch, limit):
+    if limit:
+        monkeypatch.setenv("LLAMA_ARG_PREFIX_CACHE_PINS", str(limit))
+    else:
+        monkeypatch.delenv("LLAMA_ARG_PREFIX_CACHE_PINS", raising=False)
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    server.n_ctx = 2048
+    server.n_threads = 2
+    server.no_cache_idle_slots = True
+    server.api_key = "test-prefix-cache"
+    server.server_metrics = True
+
+
+def _pins():
+    res = server.make_request("GET", PIN_PATH, headers=PIN_KEY)
+    assert res.status_code == 200
+    return res.body["pins"]
+
+
+def _set_pin(tokens):
+    res = server.make_request("POST", PIN_PATH, data={"tokens": tokens}, headers=PIN_KEY)
+    assert res.status_code == 200
+    return res.body
+
+
+def _pin_turn(tokens, **options):
+    res = server.make_request("POST", "/completion", headers=PIN_KEY, data={
+        "prompt": tokens, "cache_prompt": True, "n_predict": 4, "return_tokens": True, **options,
+    })
+    assert res.status_code == 200
+    return res.body
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+def test_prefix_pin_detected_on_donor_copy(monkeypatch, limit):
+    _pin_server(monkeypatch, limit)
+    server.start()
+    log = LogReader(server.log_path)
+    _pin_turn(PIN_TOKENS + [81, 82])
+    second = _pin_turn(PIN_TOKENS + PIN_SUFFIX)
+    assert second["timings"]["cache_n"] == len(PIN_TOKENS)
+    if limit:
+        assert "prefix_pin action=create" in log.wait_for("prefix_pin action=create")
+        assert [pin["tokens"] for pin in _pins()] == [len(PIN_TOKENS)]
+    else:
+        assert "prefix_pin action=" not in log.drain()
+        assert server.make_request("GET", PIN_PATH, headers=PIN_KEY).status_code == 501
+
+
+def test_prefix_pin_detected_on_live_copy(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    server.n_batch = server.n_ubatch = 64
+    server.start()
+    replies = _pin_turn([PIN_TOKENS + [81, 82], PIN_TOKENS + PIN_SUFFIX])
+    assert sorted(reply["timings"]["cache_n"] for reply in replies) == [0, len(PIN_TOKENS)]
+    assert [pin["tokens"] for pin in _pins()] == [len(PIN_TOKENS)]
+
+
+def test_prefix_pin_detected_survives_offload_and_cache_churn(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    server.cache_ram = 1
+    server.start()
+    expected = _pin_turn(PIN_TOKENS + PIN_SUFFIX, cache_prompt=False)
+    server.stop()
+
+    server.slot_idle_offload = 1
+    server.start()
+    log = LogReader(server.log_path)
+    _pin_turn(PIN_TOKENS + [81, 82])
+    _pin_turn(PIN_TOKENS + [83, 84])
+    events = log.wait_for("slot_offload slot=1")
+    assert "slot_offload slot=0" in events
+    assert "reason=idle" in events
+    for i in range(2):
+        _pin_turn([90 + i] * 400, id_slot=0)
+        assert "slot_offload slot=0" in log.wait_for("slot_offload slot=0")
+    stats = server.make_request("GET", "/metrics", headers=PIN_KEY).body
+    assert "llamacpp:prompt_cache_pins 1\n" in stats
+    assert re.search(r"llamacpp:prompt_cache_evictions_total [1-9]\d*", stats)
+    assert re.search(r"llamacpp:prompt_cache_pin_bytes [1-9]\d*", stats)
+
+    restored = _pin_turn(PIN_TOKENS + PIN_SUFFIX)
+    assert restored["timings"]["prompt_n"] == len(PIN_SUFFIX)
+    assert restored["tokens"] == expected["tokens"]
+    assert "llamacpp:prompt_cache_pin_hits_total 1\n" in server.make_request("GET", "/metrics", headers=PIN_KEY).body
+
+
+def test_prefix_pin_parallel_requests_share_restored_cells(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    monkeypatch.setenv("LLAMA_KV_CACHE_DEBUG", "1")
+    server.n_slots = 3
+    server.slot_idle_offload = 1
+    server.start()
+    _set_pin(PIN_TOKENS)
+    log = LogReader(server.log_path)
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+
+    tails = [[81, 82], [83, 84], [85, 86]]
+    results = _pin_turn([PIN_TOKENS + tail for tail in tails], n_predict=8, ignore_eos=True)
+    assert [res["timings"]["prompt_n"] for res in results] == [len(tail) for tail in tails]
+    events = log.drain()
+    cells = [int(n) for n in re.findall(r"find_slot: stream\[0\].*used =\s*(\d+)", events)]
+    assert cells and max(cells) <= len(PIN_TOKENS) + sum(map(len, tails)) + 3 * 8
+    assert events.count("prefix_pin action=hit") == 1
+
+
+def _pin_inkling(tmp_path):
+    import inkling_fixture as fx
+
+    server.model_hf_file = server.model_hf_repo = None
+    server.model_file = fx.write_model(str(tmp_path))
+    server.model_draft = str(tmp_path / "draft.gguf")
+    fx.write_dspark_draft(server.model_draft, server.model_file)
+    server.spec_type = "draft-dspark"
+    server.spec_draft_n_max = 3
+    server.override_kv = "inkling2.context_length=int:1024"
+
+
+def test_prefix_pin_detected_at_exact_hybrid_fork(tmp_path, monkeypatch):
+    _pin_server(monkeypatch, 2)
+    _pin_inkling(tmp_path)
+    server.n_slots = 4
+    server.n_batch = server.n_ubatch = 64
+    server.slot_save_path = str(tmp_path)
+    prompt = PIN_TOKENS + PIN_SUFFIX
+    server.start()
+    cold = _pin_turn(prompt, cache_prompt=False, ignore_eos=True)
+    server.stop()
+    server.start()
+    _pin_turn(PIN_TOKENS + [81, 82], ignore_eos=True)
+    _pin_turn(PIN_TOKENS + [83, 84, 85], ignore_eos=True)
+    assert [pin["tokens"] for pin in _pins()] == [len(PIN_TOKENS)]
+    for slot in range(server.n_slots):
+        res = server.make_request("POST", f"/slots/{slot}?action=erase", data={}, headers=PIN_KEY)
+        assert res.status_code == 200
+    restored = _pin_turn(prompt, ignore_eos=True)
+    assert restored["timings"]["prompt_n"] == len(PIN_SUFFIX)
+    assert restored["tokens"] == cold["tokens"]
+
+
+def test_prefix_pin_resident_use_refreshes_lru(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    server.n_slots = 4
+    server.start()
+    first = _set_pin(PIN_TOKENS)
+    _set_pin([91] * 180)
+    warm = _pin_turn(PIN_TOKENS + PIN_SUFFIX)
+    assert warm["timings"]["cache_n"] == len(PIN_TOKENS)
+    assert next(pin["hits"] for pin in _pins() if pin["id"] == first["id"]) == 0
+    third = _set_pin([92] * 130)
+    assert {pin["id"] for pin in _pins()} == {first["id"], third["id"]}
+
+
+def test_prefix_pin_prefill_yields_the_only_slot(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    _pin_server(monkeypatch, 2)
+    server.n_slots = 1
+    server.n_threads = 1
+    server.n_batch = server.n_ubatch = 8
+    server.start()
+    log = LogReader(server.log_path)
+    log.drain()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        background = pool.submit(_set_pin, PIN_TOKENS * 5)
+        assert "new prompt," in log.wait_for("new prompt,")
+        assert not background.done()
+        result = _pin_turn([12, 18, 33], n_predict=1)
+        assert result["timings"]["prompt_n"] == 3
+        background.result()
+    events = log.drain()
+    assert "no slot is available, defer task" not in events
+    assert events.index("stop processing: n_tokens = 3,") < events.index("prefix_pin action=create")
+
+
+def test_prefix_pin_rejects_empty_text(monkeypatch):
+    _pin_server(monkeypatch, 2)
+    server.start()
+    assert server.make_request("POST", PIN_PATH, data={"content": ""}, headers=PIN_KEY).status_code == 400
+
+
+def test_prefix_pin_shared_checkpoint_fits_idle_budget(tmp_path, monkeypatch):
+    _pin_server(monkeypatch, 2)
+    _pin_inkling(tmp_path)
+    server.cache_ram = 1
+    server.n_ctx = 1536
+    server.n_batch = server.n_ubatch = 64
+    server.slot_idle_offload = 1
+    server.start()
+
+    prefix = PIN_TOKENS[:208]
+    log = LogReader(server.log_path)
+    pin = _set_pin(prefix)
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+    _pin_turn(prefix + PIN_SUFFIX, n_predict=1, ignore_eos=True, id_slot=0)
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+    stats = server.make_request("GET", "/metrics", headers=PIN_KEY).body
+    assert "llamacpp:slots_resident 0\n" in stats
+    assert "llamacpp:prompt_cache_entries 2\n" in stats
+    charged = int(re.search(r"llamacpp:prompt_cache_bytes (\d+)", stats).group(1))
+    assert pin["bytes"] < charged <= 1024 * 1024
+
+
+def test_prefix_pin_runtime_set_delete_and_limit(tmp_path, monkeypatch):
+    _pin_server(monkeypatch, 1)
+    _pin_inkling(tmp_path)
+    server.slot_idle_offload = 1
+    server.n_ctx = 512
+    server.n_slots = 1
+    prefix = PIN_TOKENS[:96]
+    server.start()
+    expected = _pin_turn(prefix + PIN_SUFFIX, cache_prompt=False, ignore_eos=True)
+    server.stop()
+    server.start()
+
+    log = LogReader(server.log_path)
+    assert server.make_request("POST", PIN_PATH, data={"tokens": prefix}).status_code == 401
+    pin = _set_pin(prefix)
+    assert "reason=idle" in log.wait_for("slot_offload slot=0")
+    restored = _pin_turn(prefix + PIN_SUFFIX, ignore_eos=True)
+    assert restored["timings"]["prompt_n"] == len(PIN_SUFFIX)
+    assert restored["tokens"] == expected["tokens"]
+    assert "prefix_pin action=hit" in log.wait_for("prefix_pin action=hit")
+
+    newer = _set_pin([77] * 80)
+    assert newer["id"] != pin["id"]
+    assert [entry["id"] for entry in _pins()] == [newer["id"]]
+    assert server.make_request("DELETE", f"{PIN_PATH}/{newer['id']}", headers=PIN_KEY).status_code == 200
+    assert _pins() == []

@@ -203,6 +203,22 @@ class ProfilePlanTest(unittest.TestCase):
 
 
 class OptionTest(unittest.TestCase):
+    def test_idle_offload_is_opt_in(self):
+        self.assertNotIn("--slot-idle-offload", plan()[0])
+        for seconds in ("0", "900"):
+            argv, _ = plan("--slot-idle-offload", seconds)
+            self.assertEqual(argv[argv.index("--slot-idle-offload") + 1], seconds)
+        with self.assertRaisesRegex(ValueError, "slot-idle-offload"):
+            plan("--slot-idle-offload", "-1")
+
+    def test_prefix_cache_pins_is_opt_in(self):
+        self.assertNotIn("--prefix-cache-pins", plan()[0])
+        for limit in ("0", "4"):
+            argv, _ = plan("--prefix-cache-pins", limit)
+            self.assertEqual(argv[argv.index("--prefix-cache-pins") + 1], limit)
+        with self.assertRaisesRegex(ValueError, "prefix-cache-pins"):
+            plan("--prefix-cache-pins", "-1")
+
     def test_cross_session_prefix_copy_can_be_disabled(self):
         self.assertEqual(plan("--prefix-copy")[1], TENSOR4_ENV)
         self.assertEqual(plan("--no-prefix-copy")[1]["LLAMA_SLOT_PREFIX_COPY"], "0")
@@ -569,6 +585,15 @@ class DryRunTest(unittest.TestCase):
         with mock.patch.object(os, "execve") as execve, self.assertRaisesRegex(ValueError, "missing local model"):
             serve.main(args)
         execve.assert_not_called()
+
+    def test_draft_adaptive_option(self):
+        self.assertNotIn("--spec-draft-dspark-adaptive", plan()[0])
+        self.assertIn("--spec-draft-dspark-adaptive", plan("--draft-adaptive")[0])
+        self.assertNotIn("--spec-draft-dspark-adaptive", plan("--draft-adaptive", "--no-draft-adaptive")[0])
+        with self.assertRaisesRegex(ValueError, "draft-adaptive requires a draft"):
+            plan("--no-draft", "--draft-adaptive")
+        with self.assertRaisesRegex(ValueError, "draft-adaptive requires a draft"):
+            plan("--model", "/tmp/custom.gguf", "--draft-adaptive")
 
 
 if __name__ == "__main__":

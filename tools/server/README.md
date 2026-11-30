@@ -1268,6 +1268,18 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:spec_decode_num_drafts_total` | Counter | Total speculative decoding verification steps (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
 
+### `/prefix-cache`: shared prompt pins
+
+With `--kv-unified` and a host prompt cache, `--prefix-cache-pins N` keeps up to N shared prefixes after the last resident slot is offloaded. The default is 0. Pins count against `--cache-ram`; ordinary cache traffic cannot evict them. When adding a pin at the limit, the least recently used pin is replaced.
+
+Matching completions with prompt caching enabled restore the longest usable snapshot. A resident or shared prefix wins a tie. A pin matches a strict token prefix; each request still needs at least one token to produce logits. Pins survive slot eviction, not server restart.
+
+With `--api-key` configured, the standalone server exposes these authenticated routes:
+
+- `POST /prefix-cache` with `{"content":"..."}` or `{"tokens":[...]}`: prefill and publish a pin before replying. Text uses the server tokenizer with special tokens enabled; send exact token IDs for a templated chat prefix.
+- `GET /prefix-cache`: list pin IDs, token counts, bytes and restore hits.
+- `DELETE /prefix-cache/{id}`: remove a pin. It does not erase KV already held by live slots or ordinary conversation snapshots.
+
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 
 *Options:*

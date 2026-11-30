@@ -457,6 +457,14 @@ static void test(void) {
     }
 
     {
+        common_params dspark_ad;
+        assert(dspark_ad.speculative.draft.dspark_adaptive == false);
+        argv = {"binary_name", "--spec-type", "draft-dspark", "--spec-draft-n-max", "7", "--spec-draft-dspark-adaptive"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_ad, LLAMA_EXAMPLE_SERVER));
+        assert(dspark_ad.speculative.draft.dspark_adaptive == true);
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));

@@ -1715,6 +1715,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_EVERY").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--prefix-cache-pins"}, "N",
+        string_format("keep up to N shared prefixes in the host prompt cache (requires --kv-unified and --cache-ram; default: %d, 0 = off)",
+            params.prefix_cache_pins),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("prefix-cache-pins must be non-negative");
+            }
+            params.prefix_cache_pins = value;
+        }
+    ).set_env("LLAMA_ARG_PREFIX_CACHE_PINS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--slot-idle-offload"}, "SECONDS",
+        string_format("move an idle slot to the host prompt cache after SECONDS (requires --kv-unified and --cache-ram; default: %d, 0 = off)",
+            params.slot_idle_offload),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("slot-idle-offload must be non-negative");
+            }
+            params.slot_idle_offload = value;
+        }
+    ).set_env("LLAMA_ARG_SLOT_IDLE_OFFLOAD").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -4474,6 +4496,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.mtp_adaptive = v;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_MTP_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-draft-dspark-adaptive"},
+        "adapt Inkling DSpark batch draft depth across discrete rungs from live per-position acceptance and round service time (default: off)",
+        [](common_params & params) {
+            params.speculative.draft.dspark_adaptive = true;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_DSPARK_ADAPTIVE"));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),

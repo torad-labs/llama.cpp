@@ -8,8 +8,10 @@
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -164,24 +166,185 @@ static void llama_state_read_batch(const llama_state_async::copy * copies, size_
     }
 }
 
-template <bool write>
-static void llama_state_transfer_split(const std::vector<llama_state_async::copy> & copies, size_t limit, std::vector<uint8_t> & scratch) {
-    using copy = llama_state_async::copy;
-    struct group {
-        ggml_backend_buffer_t buffer;
-        std::vector<const copy *> copies;
-    };
-    std::vector<group> groups;
-    for (const auto & c : copies) {
-        auto buffer = c.tensor->view_src ? c.tensor->view_src->buffer : c.tensor->buffer;
-        auto it = std::find_if(groups.begin(), groups.end(), [&](const group & g) { return g.buffer == buffer; });
-        if (it == groups.end()) {
-            groups.push_back({ buffer, {} });
-            it = groups.end() - 1;
+struct llama_state_transfer_group {
+    ggml_backend_buffer_t buffer;
+    std::vector<const llama_state_async::copy *> copies;
+};
+
+using llama_state_transfer_groups = std::vector<llama_state_transfer_group>;
+
+static ggml_backend_buffer_t llama_state_copy_buffer(const llama_state_async::copy & c) {
+    return c.tensor->view_src ? c.tensor->view_src->buffer : c.tensor->buffer;
+}
+
+static ggml_backend_dev_t llama_state_copy_device(ggml_backend_buffer_t buffer) {
+    return ggml_backend_buffer_is_host(buffer) ? nullptr : ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+}
+
+static ggml_backend_dev_t llama_state_physical_device(ggml_backend_dev_t dev) {
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg) {
+        using physical_device_fn = ggml_backend_dev_t (*)(ggml_backend_dev_t);
+        const auto physical_device = reinterpret_cast<physical_device_fn>(
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_physical_device"));
+        if (physical_device) {
+            return physical_device(dev);
         }
-        it->copies.push_back(&c);
+    }
+    return dev;
+}
+
+struct llama_state_transfer_stage {
+    llama_state_transfer_stage(ggml_backend_dev_t device, size_t limit) {
+        const auto buft = device ? ggml_backend_dev_host_buffer_type(device) : nullptr;
+        buffer.reset(buft ? ggml_backend_buft_alloc_buffer(buft, 2*limit) : nullptr);
+        if (buffer) {
+            data = static_cast<uint8_t *>(ggml_backend_buffer_get_base(buffer.get()));
+            if (ggml_backend_buffer_get_type(buffer.get()) == buft) {
+                events[0].reset(ggml_backend_event_new(device));
+                if (events[0]) {
+                    events[1].reset(ggml_backend_event_new(device));
+                }
+            }
+        } else {
+            pageable.reset(new uint8_t[limit]);
+            data = pageable.get();
+        }
     }
 
+    ggml_backend_t stream(ggml_backend_buffer_t buf) {
+        const auto dev = llama_state_copy_device(buf);
+        if (!dev || ggml_backend_buffer_get_type(buf) != ggml_backend_dev_buffer_type(dev)) {
+            return nullptr;
+        }
+        auto it = streams.find(dev);
+        if (it == streams.end()) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            ggml_backend_ptr backend(props.caps.async ? ggml_backend_dev_init(dev, nullptr) : nullptr);
+            it = streams.emplace(dev, std::move(backend)).first;
+        }
+        return it->second.get();
+    }
+
+    ggml_backend_buffer_ptr buffer;
+    ggml_backend_buffer_ptr device_buffer;
+    std::unique_ptr<uint8_t[]> pageable;
+    std::array<ggml_backend_event_ptr, 2> events;
+    std::map<ggml_backend_dev_t, ggml_backend_ptr> streams;
+    uint8_t * data;
+};
+
+static bool llama_state_transfer_canonical(const std::vector<llama_state_async::copy> & copies, size_t limit,
+        llama_state_transfer_stage & stage, bool write) {
+    const auto buffer = llama_state_copy_buffer(copies.front());
+    const auto dev = llama_state_copy_device(buffer);
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg) {
+        return false;
+    }
+    using copy_rows_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, void *, ggml_tensor * const *,
+            const size_t *, const size_t *, const size_t *, size_t, size_t, size_t, bool);
+    const auto copy_rows = reinterpret_cast<copy_rows_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_copy_split_rows"));
+    if (!copy_rows) {
+        return false;
+    }
+
+    struct run {
+        size_t first, count;
+        uint8_t * host;
+        size_t rows, stride;
+    };
+    std::vector<run> runs;
+    std::vector<ggml_tensor *> tensors;
+    std::vector<size_t> offsets, widths, pitches;
+    for (size_t i = 0; i < copies.size();) {
+        const auto & first = copies[i];
+        if (first.rows < 2 || first.data_stride > limit || first.size >= first.data_stride) {
+            return false;
+        }
+        const size_t start = i;
+        size_t width = 0;
+        for (; i < copies.size() && width < first.data_stride; ++i) {
+            const auto & c = copies[i];
+            if (c.rows != first.rows || c.data_stride != first.data_stride || c.ptr != first.ptr + width ||
+                    c.size > first.data_stride - width || c.tensor_stride != c.size) {
+                return false;
+            }
+            tensors.push_back(c.tensor);
+            offsets.push_back(c.offset);
+            widths.push_back(c.size);
+            pitches.push_back(c.tensor_stride);
+            width += c.size;
+        }
+        if (width != first.data_stride) {
+            return false;
+        }
+        runs.push_back({ start, i - start, first.ptr, first.rows, first.data_stride });
+    }
+
+    const auto stream = stage.stream(buffer);
+    if (!stream || !copy_rows(stream, nullptr, nullptr, tensors.data(), nullptr, nullptr, nullptr, tensors.size(), 0, 0, write)) {
+        return false;
+    }
+    if (!stage.device_buffer) {
+        stage.device_buffer.reset(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(buffer), limit));
+        if (!stage.device_buffer) {
+            return false;
+        }
+    }
+    struct window {
+        uint8_t * host = nullptr;
+        size_t size = 0;
+    };
+    window pending[2];
+    const bool pipelined = bool(stage.events[1]);
+    size_t slot = 0;
+    const auto drain = [&]() {
+        auto & w = pending[slot];
+        if (w.host) {
+            ggml_backend_event_synchronize(stage.events[slot].get());
+            if (!write) {
+                memcpy(w.host, stage.data + slot*limit, w.size);
+            }
+            w.host = nullptr;
+        }
+    };
+
+    // Assemble complete rows on the device to avoid crossing the host blob once per shard.
+    for (const auto & r : runs) {
+        for (size_t done = 0; done < r.rows;) {
+            const size_t rows = std::min(r.rows - done, limit/r.stride);
+            const size_t bytes = rows*r.stride;
+            auto * host = r.host + done*r.stride;
+            auto * scratch = pipelined ? stage.data + slot*limit : host;
+            if (write && pipelined) {
+                memcpy(scratch, host, bytes);
+            }
+            const size_t i = r.first;
+            copy_rows(stream, stage.device_buffer.get(), scratch, tensors.data() + i, offsets.data() + i,
+                    widths.data() + i, pitches.data() + i, r.count, rows, r.stride, write);
+            if (pipelined) {
+                ggml_backend_event_record(stage.events[slot].get(), stream);
+                pending[slot] = { host, bytes };
+                slot ^= 1;
+                drain();
+            } else {
+                ggml_backend_synchronize(stream);
+            }
+            for (size_t j = i; j < i + r.count; ++j) {
+                offsets[j] += rows*pitches[j];
+            }
+            done += rows;
+        }
+    }
+    slot ^= 1;
+    drain();
+    return true;
+}
+
+template <bool write>
+static void llama_state_transfer_split(const llama_state_transfer_groups & groups, size_t limit, llama_state_transfer_stage & stage) {
     constexpr size_t max_ranges = 16*1024;
     std::vector<ggml_tensor *> tensors;
     std::vector<size_t> offsets, sizes, host_offsets;
@@ -189,22 +352,58 @@ static void llama_state_transfer_split(const std::vector<llama_state_async::copy
         uint8_t * host;
         size_t start, width, rows, stride;
     };
-    std::vector<piece> pieces;
+    std::array<std::vector<piece>, 2> pieces;
+    bool queued[2] = {};
+    size_t slot = 0;
     size_t used = 0;
+    ggml_backend_t stream = nullptr;
+
+    const auto drain = [&](size_t index) {
+        if (queued[index]) {
+            ggml_backend_event_synchronize(stage.events[index].get());
+            queued[index] = false;
+        }
+        if constexpr (!write) {
+            const auto * data = stage.data + index*limit;
+            for (const auto & p : pieces[index]) {
+                if (p.rows == 1 || p.stride == p.width) {
+                    memcpy(p.host, data + p.start, p.rows*p.width);
+                } else {
+                    for (size_t j = 0; j < p.rows; ++j) {
+                        memcpy(p.host + j*p.stride, data + p.start + j*p.width, p.width);
+                    }
+                }
+            }
+            pieces[index].clear();
+        }
+    };
+
     const auto flush = [&]() {
         if (tensors.empty()) {
             return;
         }
-        if constexpr (write) {
-            ggml_backend_tensor_set_n(tensors.data(), scratch.data(), offsets.data(), sizes.data(), host_offsets.data(), tensors.size());
-        } else {
-            ggml_backend_tensor_get_n(tensors.data(), scratch.data(), offsets.data(), sizes.data(), host_offsets.data(), tensors.size());
-            for (const auto & p : pieces) {
-                for (size_t j = 0; j < p.rows; ++j) {
-                    memcpy(p.host + j*p.stride, scratch.data() + p.start + j*p.width, p.width);
+        auto * scratch = stage.data + slot*limit;
+        if (stream && (tensors.size() < 4 || used/tensors.size() >= 16*1024)) {
+            for (size_t i = 0; i < tensors.size(); ++i) {
+                if constexpr (write) {
+                    ggml_backend_tensor_set_async(stream, tensors[i], scratch + host_offsets[i], offsets[i], sizes[i]);
+                } else {
+                    ggml_backend_tensor_get_async(stream, tensors[i], scratch + host_offsets[i], offsets[i], sizes[i]);
                 }
             }
-            pieces.clear();
+            ggml_backend_event_record(stage.events[slot].get(), stream);
+            queued[slot] = true;
+            slot ^= 1;
+            drain(slot);
+        } else {
+            // Keep fragmented ranges on the batched buffer hooks.
+            drain(slot ^ 1);
+            if constexpr (write) {
+                ggml_backend_tensor_set_n(tensors.data(), scratch, offsets.data(), sizes.data(), host_offsets.data(), tensors.size());
+            } else {
+                ggml_backend_tensor_get_n(tensors.data(), scratch, offsets.data(), sizes.data(), host_offsets.data(), tensors.size());
+                drain(slot);
+            }
         }
         tensors.clear();
         offsets.clear();
@@ -213,7 +412,8 @@ static void llama_state_transfer_split(const std::vector<llama_state_async::copy
         used = 0;
     };
     for (const auto & g : groups) {
-        for (const copy * c : g.copies) {
+        stream = stage.events[1] ? stage.stream(g.buffer) : nullptr;
+        for (const auto * c : g.copies) {
             if (c->size == 0) {
                 continue;
             }
@@ -222,15 +422,19 @@ static void llama_state_transfer_split(const std::vector<llama_state_async::copy
                 for (size_t r = 0; r < c->rows; ++r) {
                     const size_t pos = c->offset + r*c->tensor_stride;
                     uint8_t * host = c->ptr + r*c->data_stride;
-                    // A strided copy still transfers whole rows when one exceeds the batch budget.
-                    const size_t step = c->rows > 1 ? c->size : limit;
-                    for (size_t done = 0; done < c->size; done += step) {
-                        const size_t n = std::min(step, c->size - done);
+                    for (size_t done = 0; done < c->size; done += limit) {
+                        const size_t n = std::min(limit, c->size - done);
                         if constexpr (write) {
-                            ggml_backend_tensor_set(c->tensor, host + done, pos + done, n);
+                            memcpy(stage.data + slot*limit, host + done, n);
                         } else {
-                            ggml_backend_tensor_get(c->tensor, host + done, pos + done, n);
+                            pieces[slot].push_back({host + done, 0, n, 1, 0});
                         }
+                        tensors.push_back(c->tensor);
+                        offsets.push_back(pos + done);
+                        sizes.push_back(n);
+                        host_offsets.push_back(0);
+                        used = n;
+                        flush();
                     }
                 }
                 continue;
@@ -250,16 +454,18 @@ static void llama_state_transfer_split(const std::vector<llama_state_async::copy
                     flush();
                     continue;
                 }
-                if (scratch.size() < limit) {
-                    scratch.resize(limit);
-                }
                 uint8_t * host = c->ptr + r*c->data_stride;
                 if constexpr (write) {
-                    for (size_t j = 0; j < n; ++j) {
-                        memcpy(scratch.data() + used + j*c->size, host + j*c->data_stride, c->size);
+                    auto * scratch = stage.data + slot*limit;
+                    if (n == 1 || c->data_stride == c->size) {
+                        memcpy(scratch + used, host, n*c->size);
+                    } else {
+                        for (size_t j = 0; j < n; ++j) {
+                            memcpy(scratch + used + j*c->size, host + j*c->data_stride, c->size);
+                        }
                     }
                 } else {
-                    pieces.push_back({ host, used, c->size, n, c->data_stride });
+                    pieces[slot].push_back({ host, used, c->size, n, c->data_stride });
                 }
                 if (contiguous) {
                     add(r, n, used);
@@ -274,10 +480,149 @@ static void llama_state_transfer_split(const std::vector<llama_state_async::copy
         }
         flush();
     }
+    drain(slot ^ 1);
+}
+
+class llama_state_transfer_lane {
+public:
+    llama_state_transfer_lane(ggml_backend_dev_t dev, size_t limit, bool background) : dev(dev), limit(limit) {
+        if (background) {
+            worker = std::thread([this]() { run(); });
+        }
+    }
+
+    ~llama_state_transfer_lane() {
+        if (!worker.joinable()) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_one();
+        worker.join();
+    }
+
+    void start(const llama_state_transfer_groups & groups, bool write) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending = &groups;
+            to_device = write;
+        }
+        cv.notify_one();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this]() { return !pending; });
+    }
+
+    bool background() const { return worker.joinable(); }
+
+    void transfer(const llama_state_transfer_groups & groups, bool write, const std::vector<llama_state_async::copy> * canonical = nullptr) {
+        if (!stage) {
+            stage = std::make_unique<llama_state_transfer_stage>(dev, limit);
+        }
+        if (canonical && llama_state_transfer_canonical(*canonical, limit, *stage, write)) {
+            return;
+        }
+        if (write) {
+            llama_state_transfer_split<true>(groups, limit, *stage);
+        } else {
+            llama_state_transfer_split<false>(groups, limit, *stage);
+        }
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex);
+        while (true) {
+            cv.wait(lock, [this]() { return stop || pending; });
+            if (!pending) {
+                return;
+            }
+            const auto & groups = *pending;
+            const bool write = to_device;
+            lock.unlock();
+
+            transfer(groups, write);
+
+            lock.lock();
+            pending = nullptr;
+            cv.notify_all();
+        }
+    }
+
+    ggml_backend_dev_t dev;
+    size_t limit;
+    std::unique_ptr<llama_state_transfer_stage> stage;
+    std::mutex mutex;
+    std::condition_variable cv;
+    const llama_state_transfer_groups * pending = nullptr;
+    bool to_device = false;
+    bool stop = false;
+    std::thread worker;
+};
+
+using llama_state_transfer_lanes = std::map<ggml_backend_dev_t, std::unique_ptr<llama_state_transfer_lane>>;
+
+static void llama_state_dispatch_lanes(llama_state_transfer_lanes & lanes, const std::vector<llama_state_async::copy> & copies,
+        size_t limit, bool write) {
+    llama_state_transfer_groups groups;
+    for (const auto & c : copies) {
+        const auto buffer = llama_state_copy_buffer(c);
+        auto it = std::find_if(groups.begin(), groups.end(), [&](const llama_state_transfer_group & g) { return g.buffer == buffer; });
+        if (it == groups.end()) {
+            groups.push_back({ buffer, {} });
+            it = groups.end() - 1;
+        }
+        it->copies.push_back(&c);
+    }
+
+    std::map<ggml_backend_dev_t, llama_state_transfer_groups> by_device;
+    for (auto & g : groups) {
+        const auto dev = llama_state_physical_device(llama_state_copy_device(g.buffer));
+        by_device[dev].push_back(std::move(g));
+    }
+
+    llama_state_transfer_lane * primary = nullptr;
+    const llama_state_transfer_groups * primary_batch = nullptr;
+    for (const auto & [dev, batch] : by_device) {
+        const bool background = !lanes.empty();
+        auto & lane = lanes[dev];
+        if (!lane) {
+            lane = std::make_unique<llama_state_transfer_lane>(dev, limit, background);
+        }
+        if (lane->background()) {
+            lane->start(batch, write);
+        } else {
+            primary = lane.get();
+            primary_batch = &batch;
+        }
+    }
+    if (primary) {
+        primary->transfer(*primary_batch, write, by_device.size() == 1 ? &copies : nullptr);
+    }
+    // The FIFO job owns its plan until every lane has finished, including host scatter.
+    for (const auto & entry : by_device) {
+        auto & lane = lanes.at(entry.first);
+        if (lane->background()) {
+            lane->wait();
+        }
+    }
+}
+
+static bool llama_state_spans_devices(const std::vector<llama_state_async::copy> & copies) {
+    const auto first = llama_state_copy_device(llama_state_copy_buffer(copies.front()));
+    return std::any_of(copies.begin() + 1, copies.end(), [first](const llama_state_async::copy & c) {
+        return llama_state_copy_device(llama_state_copy_buffer(c)) != first;
+    });
 }
 
 void llama_state_async::run() {
-    std::vector<uint8_t> scratch;
+    static const bool batched = !ggml_env_switch("GGML_TENSOR_N_STAGE_LEGACY");
+    const size_t limit = chunk ? std::min(chunk, llama_state_read_scratch_bytes) : llama_state_read_scratch_bytes;
+    llama_state_transfer_lanes lanes;
     std::unique_lock<std::mutex> lock(mutex);
     while (true) {
         cv.wait(lock, [this]() { return stop || !jobs.empty(); });
@@ -297,16 +642,10 @@ void llama_state_async::run() {
             }
         }
 
-        if (cur.packed_split) {
-            const size_t limit = chunk ? std::min(chunk, llama_state_read_scratch_bytes) : llama_state_read_scratch_bytes;
-            if (cur.to_device) {
-                llama_state_transfer_split<true>(cur.copies, limit, scratch);
-            } else {
-                llama_state_transfer_split<false>(cur.copies, limit, scratch);
-            }
+        if (cur.packed_split || (batched && llama_state_spans_devices(cur.copies))) {
+            llama_state_dispatch_lanes(lanes, cur.copies, limit, cur.to_device);
         } else {
             // Batch consecutive copies up to the copy budget.
-            static const bool batched = !ggml_env_switch("GGML_TENSOR_N_STAGE_LEGACY");
             std::vector<ggml_tensor *> tensors;
             std::vector<size_t> offsets, sizes, data_offsets;
             for (size_t i = 0; i < cur.copies.size();) {
@@ -404,6 +743,8 @@ public:
         return size_read;
     }
 
+    bool defers_tensors() const override { return true; }
+
     std::vector<llama_state_async::copy> copies;
 
 private:
@@ -466,6 +807,8 @@ public:
     size_t n_bytes() override {
         return size_written;
     }
+
+    bool defers_tensors() const override { return true; }
 
     std::vector<llama_state_async::copy> copies;
 

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -459,6 +460,16 @@ int main() {
         struct kv_io_buf : llama_io_write_i, llama_io_read_i {
             std::vector<uint8_t> bytes;
             size_t offset = 0;
+            bool deferred = false;
+            std::vector<std::function<void()>> copies;
+
+            void finish() {
+                for (const auto & copy : copies) {
+                    copy();
+                }
+                copies.clear();
+            }
+
             void write(const void * src, size_t size) override {
                 const auto * p = static_cast<const uint8_t *>(src);
                 bytes.insert(bytes.end(), p, p + size);
@@ -467,8 +478,19 @@ int main() {
             void write_tensor(ggml_tensor * tensor, size_t at, size_t size) override {
                 const size_t start = bytes.size();
                 bytes.resize(start + size);
-                ggml_backend_tensor_get(tensor, bytes.data() + start, at, size);
+                const auto copy = [=] { ggml_backend_tensor_get(tensor, bytes.data() + start, at, size); };
+                if (deferred) {
+                    copies.push_back(copy);
+                } else {
+                    copy();
+                }
                 offset += size;
+            }
+            void write_tensor_now(ggml_tensor * tensor, size_t at, size_t size) override {
+                const bool was_deferred = deferred;
+                deferred = false;
+                write_tensor(tensor, at, size);
+                deferred = was_deferred;
             }
             void read(void * dst, size_t size) override {
                 if (offset > bytes.size() || size > bytes.size() - offset) { throw std::runtime_error("short kv state"); }
@@ -477,9 +499,21 @@ int main() {
             }
             void read_tensor(ggml_tensor * tensor, size_t at, size_t size) override {
                 if (offset > bytes.size() || size > bytes.size() - offset) { throw std::runtime_error("short kv tensor"); }
-                ggml_backend_tensor_set(tensor, bytes.data() + offset, at, size);
+                const auto copy = [=, start = offset] { ggml_backend_tensor_set(tensor, bytes.data() + start, at, size); };
+                if (deferred) {
+                    copies.push_back(copy);
+                } else {
+                    copy();
+                }
                 offset += size;
             }
+            void read_tensor_now(ggml_tensor * tensor, size_t at, size_t size) override {
+                const bool was_deferred = deferred;
+                deferred = false;
+                read_tensor(tensor, at, size);
+                deferred = was_deferred;
+            }
+            bool defers_tensors() const override { return deferred; }
             size_t n_bytes() override { return offset; }
         };
 
@@ -511,6 +545,72 @@ int main() {
         kv.state_read(empty_snap, /*seq_id =*/ 0, 0);
         GGML_ASSERT(empty_snap.offset == empty_snap.bytes.size());
         GGML_ASSERT(kv.seq_pos_max(0) == -1);
+
+        const auto place = [&](llama_kv_cache & cache, llama_seq_id seq, llama_pos pos, int cell) {
+            s0 = seq;
+            pos0 = pos;
+            if (cell >= 0) {
+                slot.idxs[0][0] = cell;
+            } else {
+                slot = cache.find_slot(ub, false);
+                GGML_ASSERT(!slot.empty());
+            }
+            cache.apply_ubatch(slot, ub);
+            return slot.head();
+        };
+        place(kv, 0, 4, 3);
+        place(kv, 1, 3, 4);
+        place(kv, 0, 1, 27);
+        place(kv, 0, 4, 40);
+        kv.seq_cp(0, 2, 4, 5);
+        ggml_tensor * key = kv.get_k_storage(0);
+        std::vector<float> values(ggml_nelements(key));
+        std::iota(values.begin(), values.end(), 1.0f);
+        ggml_backend_tensor_set(key, values.data(), 0, ggml_nbytes(key));
+        kv_io_buf indexed, scanned;
+        kv.state_write(indexed, 0, 0);
+        kv.seq_keep(0);
+        kv.state_write(scanned, -1, 0);
+        GGML_ASSERT(indexed.bytes == scanned.bytes);
+
+        llama_kv_cache swa(*model, false, model->hparams, GGML_TYPE_F32, GGML_TYPE_F32, false, false, true, 8, 3,
+                4, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+        key = swa.get_k_storage(0);
+        const auto set_edge = [&](float value) { ggml_backend_tensor_set(key, &value, 0, sizeof(value)); };
+        const auto fill = [&](llama_seq_id seq) {
+            for (int i = 0; i < 4; ++i) {
+                GGML_ASSERT(place(swa, seq, i, -1) == uint32_t(4*seq + i));
+            }
+        };
+        fill(0);
+        fill(1);
+        set_edge(1.0f);
+        kv_io_buf stable, in_flight;
+        swa.state_write(stable, 0, 0);
+        in_flight.deferred = true;
+        swa.state_write(in_flight, 0, 0);
+        // Keep the transfer open until an unrelated sequence reuses the row at P-W+1.
+        GGML_ASSERT(place(swa, 1, 4, -1) == 0);
+        set_edge(2.0f);
+        in_flight.finish();
+        const bool save_preserved_edge = in_flight.bytes == stable.bytes;
+
+        swa.clear(true);
+        stable.offset = 0;
+        stable.deferred = true;
+        swa.state_read(stable, 0, 0);
+        GGML_ASSERT(swa.seq_pos_min(0) == 0 && swa.seq_pos_max(0) == 3);
+        fill(1);
+        GGML_ASSERT(place(swa, 1, 4, -1) == 0);
+        set_edge(2.0f);
+        stable.finish();
+        float restored_edge = 0.0f;
+        ggml_backend_tensor_get(key, &restored_edge, 0, sizeof(restored_edge));
+        if (!save_preserved_edge || restored_edge != 2.0f) {
+            fprintf(stderr, "SWA edge race: save preserved edge=%d, new owner's row=%g (expected 2)\n",
+                    save_preserved_edge, restored_edge);
+            return 1;
+        }
     }
 
     llama_backend_free();

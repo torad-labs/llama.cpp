@@ -167,8 +167,9 @@ bool server_queue::pop_deferred_task(
             }
             const bool pinned_ready = ready_slots == nullptr || it->id_slot == -1 || ready_slots->count(it->id_slot) > 0;
             const bool parent_ready = it->is_parent() && ready_slots != nullptr && ready_slots->count(it->id_slot) > 0;
-            if (first_any == queue_tasks_deferred.end() &&
-                    (it->id_slot == -1 || (it->deferred_need_children && pinned_ready) || parent_ready)) {
+            if ((it->id_slot == -1 || (it->deferred_need_children && pinned_ready) || parent_ready) &&
+                    (first_any == queue_tasks_deferred.end() ||
+                        (first_any->type == SERVER_TASK_TYPE_PREFIX_PIN_CREATE && it->type != SERVER_TASK_TYPE_PREFIX_PIN_CREATE))) {
                 first_any = it;
             }
         }
@@ -361,6 +362,18 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     }
 }
 
+bool server_queue::has_task_for_slot(int id_slot) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    const auto names_slot = [id_slot](const server_task & task) {
+        return task.id_slot == id_slot ||
+            ((task.type == SERVER_TASK_TYPE_SLOT_SAVE || task.type == SERVER_TASK_TYPE_SLOT_RESTORE ||
+              task.type == SERVER_TASK_TYPE_SLOT_ERASE) && task.slot_action.id_slot == id_slot);
+    };
+    return std::any_of(queue_tasks.begin(), queue_tasks.end(), names_slot) ||
+           std::any_of(queue_tasks_deferred.begin(), queue_tasks_deferred.end(), names_slot) ||
+           std::any_of(queue_tasks_unhandled.begin(), queue_tasks_unhandled.end(), names_slot);
+}
+
 void server_queue::start_loop(int64_t idle_sleep_ms) {
     running = true;
     time_last_task = ggml_time_ms();
@@ -372,7 +385,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
     worker.yielding = false;
     worker.thread = std::thread([this]() { worker_loop(); });
 
-    constexpr auto max_wait_time = std::chrono::seconds(1);
+    constexpr auto max_wait_time = std::chrono::microseconds(1000000);
     auto should_sleep = [&]() -> bool {
         // caller must hold mutex_tasks
         if (idle_sleep_ms < 0 || n_inflight > 0) {
@@ -437,15 +450,21 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 condition_tasks.notify_all(); // notify wait_until_no_sleep()
                 break; // process new tasks
             } else {
-                // wait for new tasks or timeout for checking sleeping condition
-                bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
+                auto wait_time = max_wait_time;
+                if (update_deadline_us != 0) {
+                    const int64_t until_update = update_deadline_us - ggml_time_us();
+                    if (until_update <= 0) {
+                        break;
+                    }
+                    wait_time = std::min(wait_time, std::chrono::microseconds(until_update));
+                }
+                bool res = condition_tasks.wait_for(lock, wait_time, [&]{
                     return !queue_tasks.empty() || state_copy_ready || !running;
                 });
-                if (res) {
+                if (res || (update_deadline_us != 0 && ggml_time_us() >= update_deadline_us)) {
                     state_copy_ready = false;
-                    break; // new task, state copy completion, or termination
+                    break;
                 }
-                // otherwise, loop again to check sleeping condition
             }
         }
     }

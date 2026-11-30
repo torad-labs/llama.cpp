@@ -23,6 +23,7 @@ private:
     bool req_stop_sleeping = false;
     bool state_copy_ready = false;
     int64_t time_last_task = 0;
+    int64_t update_deadline_us = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
     // queues
@@ -114,6 +115,13 @@ public:
      * - Exit sleeping state
      */
     void start_loop(int64_t idle_sleep_ms = -1);
+
+    // Called on the update_slots thread. Zero means no timer update is needed.
+    void set_update_deadline(int64_t deadline_us) {
+        update_deadline_us = deadline_us;
+    }
+
+    bool has_task_for_slot(int id_slot);
 
     // while waiting for work() to finish, run process_new_tasks on the worker thread
     // returns once work() is done (may throw exceptions)
