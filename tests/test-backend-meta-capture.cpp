@@ -57,7 +57,7 @@ static ggml_backend_meta_split_state split_by_name(const ggml_tensor * tensor, v
 }
 
 struct log_counts {
-    int executables  = 0; // ggml_backend_cuda_capture_end made one
+    int captures = 0;
     int evicted_executables = 0;
     int hc_fused = 0;
     int not_captured = 0; // the meta backend refused a capture
@@ -71,8 +71,8 @@ struct log_counts {
 static void log_cb(ggml_log_level level, const char * text, void * user_data) {
     log_counts * counts = (log_counts *) user_data;
     if (strstr(text, "captured LL collective + HC_POST") != nullptr) { counts->hc_fused++; }
-    if (strstr(text, "ggml_backend_cuda_capture_end") != nullptr && strstr(text, " nodes, ") != nullptr) {
-        counts->executables++;
+    if (strstr(text, "layer=meta event=capture ") != nullptr) {
+        counts->captures++;
     }
     if (strstr(text, "layer=meta event=evict") != nullptr) {
         const char * size = strstr(text, "executables=");
@@ -391,11 +391,11 @@ static bool check_split_capture(std::vector<ggml_backend_dev_t> gpus, int n_frag
         }
         expected_fragments += (expected_captures - last_expected_captures)*fragments[slot];
         last_expected_captures = expected_captures;
-        const int expected = legacy ? 0 : expected_fragments*n_devices;
-        const bool passed = computed && output == input && counts.executables == expected && counts.not_captured == 0;
+        const int expected = legacy ? 0 : expected_fragments;
+        const bool passed = computed && output == input && counts.captures == expected && counts.not_captured == 0;
         if (!passed) {
-            fprintf(stderr, "FAIL %d fragments, slot %d: identity=%d, executables=%d (expected %d), refused=%d\n",
-                n_fragments, slot, int(computed && output == input), counts.executables, expected, counts.not_captured);
+            fprintf(stderr, "FAIL %d fragments, slot %d: identity=%d, captures=%d (expected %d), refused=%d\n",
+                n_fragments, slot, int(computed && output == input), counts.captures, expected, counts.not_captured);
         }
         ok = ok && passed;
     };
@@ -410,8 +410,7 @@ static bool check_split_capture(std::vector<ggml_backend_dev_t> gpus, int n_frag
     run(4, 4, "evict");
     // Four newer logical graphs must retire the old wide graph, not retain its
     // executables under a historical 4*max_fragments budget.
-    if (transition && !legacy && ggml_env_switch("GGML_GRAPH_TRACE") &&
-            counts.evicted_executables != fragments[0]*n_devices) {
+    if (transition && !legacy && counts.evicted_executables != fragments[0]*n_devices) {
         fprintf(stderr, "FAIL wide-to-narrow: retired %d executables, expected %d\n",
                 counts.evicted_executables, fragments[0]*n_devices);
         ok = false;
@@ -448,6 +447,12 @@ static bool check_split_capture(std::vector<ggml_backend_dev_t> gpus, int n_frag
 }
 
 int main(int argc, char ** argv) {
+    // Count successful meta captures whether the CUDA executable was created or recycled.
+#ifdef _WIN32
+    _putenv_s("GGML_GRAPH_TRACE", "1");
+#else
+    setenv("GGML_GRAPH_TRACE", "1", 1);
+#endif
     // tests below expect 4-slot LRU eviction unless caller overrides GGML_META_CAPTURE_GRAPHS
     if (getenv("GGML_META_CAPTURE_GRAPHS") == nullptr) {
 #ifdef _WIN32
@@ -567,14 +572,14 @@ int main(int argc, char ** argv) {
     }
 
     const bool legacy      = ggml_env_switch("GGML_META_CAPTURE_LEGACY"); // as the backend reads it
-    const int  executables = legacy ? 0 : (n_graphs + 1)*n_devices;
-    const bool ok_captures = counts.executables == executables && counts.not_captured == 0;
-    printf("%s %d executables made (%d expected), %d graphs not captured\n", ok_captures ? "ok  " : "FAIL",
-        counts.executables, executables, counts.not_captured);
+    const int expected_captures = legacy ? 0 : n_graphs + 1;
+    const bool ok_captures = counts.captures == expected_captures && counts.not_captured == 0;
+    printf("%s %d meta graphs captured (%d expected), %d graphs not captured\n", ok_captures ? "ok  " : "FAIL",
+        counts.captures, expected_captures, counts.not_captured);
     ok = ok && ok_captures;
-    // A transient graph marked no_capture runs steps directly and creates zero outer executables.
+    // A transient graph marked no_capture runs without an outer capture.
     {
-        const int execs_before = counts.executables;
+        const int captures_before = counts.captures;
         auto g_nc     = std::make_unique<ffn_graph>(w_meta.up, w_meta.down, 5);
         auto g_nc_cpu = std::make_unique<ffn_graph>(w_cpu.up,  w_cpu.down,  5);
         ggml_graph_set_no_capture(g_nc->gf, true);
@@ -590,9 +595,9 @@ int main(int argc, char ** argv) {
             const double e = nmse(compute(s_nc_cpu, *g_nc_cpu, x), compute(s_nc, *g_nc, x));
             nc_ok = nc_ok && std::isfinite(e) && e < 1e-4;
         }
-        nc_ok = nc_ok && counts.executables == execs_before;
-        printf("%s no_capture transient graph: %d new executables (0 expected)\n",
-               nc_ok ? "ok  " : "FAIL", counts.executables - execs_before);
+        nc_ok = nc_ok && counts.captures == captures_before;
+        printf("%s no_capture transient graph: %d new captures (0 expected)\n",
+               nc_ok ? "ok  " : "FAIL", counts.captures - captures_before);
         ok = ok && nc_ok;
         ggml_backend_sched_free(s_nc_cpu);
         ggml_backend_sched_free(s_nc);
@@ -606,7 +611,7 @@ int main(int argc, char ** argv) {
 
         // Under a GGML_CUDA_NO_VMM build + TEST_LEGACY_POOL_FLUSH=1, trigger a legacy pool flush and verify meta recaptures.
         if (ggml_env_switch("TEST_LEGACY_POOL_FLUSH") && !legacy) {
-            const int execs_before = counts.executables;
+            const int captures_before = counts.captures;
             auto run_cel = [&](int64_t nrows, size_t reserve_bytes) {
                 ggml_context * c = ggml_init({8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
                 ggml_tensor * a = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, nrows);
@@ -637,9 +642,9 @@ int main(int argc, char ** argv) {
             // Eval 1 invalidates and runs uncaptured; Eval 2 recaptures graph 0 cleanly.
             run(0);
             run(0);
-            const bool ok_flush = counts.executables == execs_before + n_devices;
-            printf("%s legacy pool flush invalidated meta capture: %d new executables (%d expected)\n",
-                   ok_flush ? "ok  " : "FAIL", counts.executables - execs_before, n_devices);
+            const bool ok_flush = counts.captures == captures_before + 1;
+            printf("%s legacy pool flush invalidated meta capture: %d new captures (1 expected)\n",
+                   ok_flush ? "ok  " : "FAIL", counts.captures - captures_before);
             ok = ok && ok_flush;
         }
     }
