@@ -50,6 +50,35 @@ static bool test_update_eviction_accounting() {
     return true;
 }
 
+static bool test_prompt_cache_lru() {
+    server_prompt_cache cache(0, 0);
+    server_prompt_cache_test_access::insert(cache, 1);
+    server_prompt_cache_test_access::insert(cache, 2);
+    server_prompt_cache_test_access::insert(cache, 3);
+
+    server_prompt empty;
+    server_tokens incoming;
+    incoming.push_back(1);
+    incoming.push_back(4);
+    auto * hit = cache.find_best(empty, incoming, -1, 0);
+    if (!hit || hit->prompt.tokens.get_tokens().front() != 1 ||
+            hit != &server_prompt_cache_test_access::back(cache)) {
+        fprintf(stderr, "FAIL: a selected snapshot did not become most recent\n");
+        return false;
+    }
+
+    cache.limit_size = 200;
+    cache.update();
+    if (server_prompt_cache_test_access::front(cache).prompt.tokens.get_tokens().front() != 3 ||
+            server_prompt_cache_test_access::back(cache).prompt.tokens.get_tokens().front() != 1 ||
+            cache.size() != 200 || cache.stats.evictions != 1) {
+        fprintf(stderr, "FAIL: room was not made by evicting exactly the least recently used snapshot\n");
+        return false;
+    }
+    server_prompt_cache_test_access::erase_front(cache);
+    return cache.stats.evictions == 1;
+}
+
 static bool test_idle_refusal_invalidation() {
     server_prompt_cache cache(1, 100);
     server_prompt empty;
@@ -263,6 +292,7 @@ int main() {
     if (!test_idle_refusal_invalidation()) { return 6; }
     if (!test_store_open()) { return 7; }
     if (!test_is_cached_checkpoints()) { return 8; }
+    if (!test_prompt_cache_lru()) { return 9; }
 
     server_slot_stats stats;
     // Nine delivered decode tokens over three verification rounds. The first
