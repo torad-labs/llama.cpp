@@ -942,6 +942,12 @@ public:
     // this slot currently has an in-flight async save
     bool is_saving_slot(int32_t id_slot) const;
 
+    // active save generation for an in-flight async save on id_slot, or 0 if none
+    uint64_t saving_gen(int32_t id_slot) const;
+
+    // allocate a monotonic save generation from this cache's single allocator
+    uint64_t alloc_save_gen() { return next_save_gen++; }
+
     // exact state (tokens, lora, pos_min, checkpoints) is already stored in the cache
     bool is_cached(const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
 

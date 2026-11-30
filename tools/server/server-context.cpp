@@ -6,6 +6,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "server-orchestration-fsm.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
@@ -1580,6 +1581,15 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    // Pure-CPU orchestration FSM governing slot admission, eviction, saves, restores, and steps.
+    orch::input_facts fsm_inputs;
+    orch::State fsm_state{ orch::Lane{}, fsm_inputs, {}, {}, {}, {} };
+    uint64_t fsm_epoch = 0;
+    uint64_t fsm_view_rev = 1;
+    uint64_t fsm_entry_id = 1;
+    uint64_t fsm_fork_id = 1;
+    std::unordered_set<int> fsm_cancel_pending;
+
     // slots that recently finished saving or released and can wake deferred tasks
     std::deque<int> ready_wake_slots;
     int ready_wake_slot = -1;
@@ -1627,6 +1637,8 @@ private:
         if (prompt_cache) {
             prompt_cache->reap(/*wait =*/ true);
         }
+
+        fsm_close_epoch();
 
         for (server_slot & slot : slots) {
             slot.checkpoints_wait(); // while the context they are copied from is there
@@ -2278,6 +2290,7 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                fsm_on_slot_released(id_slot);
                 wake_deferred_for_slot(id_slot);
             };
 
@@ -2290,6 +2303,8 @@ private:
 
             slot.reset();
         }
+
+        fsm_init_epoch();
 
         {
             const char * LLAMA_TRACE = getenv("LLAMA_TRACE");
@@ -2561,26 +2576,334 @@ private:
         return nullptr;
     }
 
+    orch::view fsm_make_view(const server_slot & slot) {
+        orch::view v;
+        v.rev = ++fsm_view_rev;
+        v.evaluated = slot.prompt.n_tokens();
+        v.next_pos = slot.prompt.tokens.pos_next();
+        return v;
+    }
+
+    static orch::refusal fsm_map_cache_refusal(server_prompt_cache_result res) noexcept {
+        switch (res) {
+            case server_prompt_cache_result::too_large: return orch::refusal::too_large;
+            case server_prompt_cache_result::no_space:  return orch::refusal::no_space;
+            case server_prompt_cache_result::empty:     return orch::refusal::invalid;
+            case server_prompt_cache_result::failed:    return orch::refusal::io_error;
+            case server_prompt_cache_result::saved:
+            case server_prompt_cache_result::already_cached:
+            case server_prompt_cache_result::saving:
+                return orch::refusal::busy;
+        }
+        return orch::refusal::io_error;
+    }
+
+    orch::slot_state fsm_slot_state(int32_t id_slot) const {
+        const orch::Slot * sl = orch::lookup_slot_id(fsm_state, id_slot);
+        return sl ? orch::phase_state(sl->phase) : orch::slot_state::idle;
+    }
+
+    void fsm_init_epoch() {
+        if (fsm_state.lane.state != orch::service::offline) {
+            (void) orch::reduce(fsm_state, orch::EpochLost{ fsm_state.lane.epoch });
+        }
+        fsm_cancel_pending.clear();
+        std::vector<orch::certified_slot_fact> init_slots;
+        init_slots.reserve(slots.size());
+        for (const auto & slot : slots) {
+            orch::certified_slot_fact cf;
+            cf.slot_id = slot.id;
+            cf.committed = fsm_make_view(slot);
+            cf.last_used_us = slot.t_last_used > 0 ? static_cast<uint64_t>(slot.t_last_used) : 0;
+            cf.backed_up_rev = 0;
+            init_slots.push_back(cf);
+        }
+        fsm_inputs.certified_slot_blocks.push_back(std::move(init_slots));
+        const uint64_t block_id = fsm_inputs.certified_slot_blocks.size();
+        const uint32_t save_credits = std::max<uint32_t>(1u, std::min<uint32_t>(2u, static_cast<uint32_t>(slots.size())));
+        const uint64_t next_epoch = ++fsm_epoch;
+        const orch::Credits credits{ next_epoch, 1, 0, 1, save_credits };
+        (void) orch::reduce(fsm_state, orch::EpochReady{
+            next_epoch,
+            orch::slice{ block_id, 0, static_cast<uint32_t>(slots.size()) },
+            credits
+        });
+    }
+
+    void fsm_close_epoch() {
+        if (fsm_state.lane.state == orch::service::offline) {
+            return;
+        }
+        (void) orch::reduce(fsm_state, orch::Shutdown{});
+        (void) orch::reduce(fsm_state, orch::Pump{ static_cast<uint64_t>(ggml_time_us()) });
+        if (fsm_state.lane.state == orch::service::closing) {
+            (void) orch::reduce(fsm_state, orch::EpochClosed{ fsm_state.lane.epoch });
+        } else {
+            (void) orch::reduce(fsm_state, orch::EpochLost{ fsm_state.lane.epoch });
+        }
+        fsm_cancel_pending.clear();
+    }
+
+    void fsm_sync_idle_slot(const server_slot & slot, bool backed_up = false) {
+        const orch::view v = fsm_make_view(slot);
+        const uint64_t last_used = slot.t_last_used > 0 ? static_cast<uint64_t>(slot.t_last_used) : 0;
+        (void) orch::sync_idle_slot_view(fsm_state, slot.id, v, last_used, backed_up ? v.rev : 0);
+    }
+
+    bool fsm_has_progressable_idle_slot() const {
+        const bool can_save = orch::has_save_credit(fsm_state);
+        for (const auto & s : slots) {
+            if (fsm_slot_state(s.id) != orch::slot_state::idle || s.is_processing()) {
+                continue;
+            }
+            if (s.prompt.tokens.empty() || !prompt_cache || is_slot_already_saved(s) || can_save) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void fsm_on_slot_bound(const server_slot & slot, const server_slot * parent_slot = nullptr) {
+        if (!slot.task) {
+            return;
+        }
+        fsm_sync_idle_slot(slot);
+        const uint64_t req_id = static_cast<uint64_t>(slot.task->id) + 1ull;
+        const auto d = orch::make_bind_slot_delta(
+            fsm_state,
+            req_id,
+            0,
+            slot.id,
+            slot.copy_pending(),
+            parent_slot ? parent_slot->id : -1,
+            static_cast<uint64_t>(ggml_time_us()));
+        if (!d.slots.empty()) {
+            const bool ok = orch::apply_delta(fsm_state, d);
+            GGML_ASSERT(ok);
+        }
+    }
+
+    void fsm_on_restore_done(const server_slot & slot) {
+        const orch::Slot * sl = orch::lookup_slot_id(fsm_state, slot.id);
+        if (!sl) {
+            return;
+        }
+        const auto * rest = std::get_if<orch::Restoring>(&sl->phase);
+        if (!rest) {
+            return;
+        }
+        (void) orch::reduce(fsm_state, orch::RestoreComplete{ rest->load, fsm_make_view(slot) });
+    }
+
+    void fsm_on_parent_fork_ready(const server_slot & parent, const server_slot & child) {
+        const orch::Slot * csl = orch::lookup_slot_id(fsm_state, child.id);
+        if (!csl || orch::phase_state(csl->phase) != orch::slot_state::waiting_parent) {
+            return;
+        }
+        const auto d = orch::make_parent_fork_restore_delta(
+            fsm_state, child.id, orch::parent_fork{ ++fsm_fork_id }, parent.prompt.n_tokens());
+        if (!d.slots.empty()) {
+            const bool ok = orch::apply_delta(fsm_state, d);
+            GGML_ASSERT(ok);
+            fsm_on_restore_done(child);
+        }
+    }
+
+    void fsm_on_step_begin(const std::vector<std::pair<int32_t, uint32_t>> & members) {
+        std::vector<std::pair<int32_t, uint32_t>> ready_members;
+        ready_members.reserve(members.size());
+        for (const auto & item : members) {
+            if (const server_slot * s = get_slot_by_id(item.first)) {
+                if (!s->copy_pending()) {
+                    fsm_on_restore_done(*s);
+                }
+            }
+            if (fsm_slot_state(item.first) == orch::slot_state::ready) {
+                ready_members.push_back(item);
+            }
+        }
+        if (ready_members.empty()) {
+            return;
+        }
+        const auto d = orch::make_begin_step_delta(fsm_state, ready_members);
+        if (!d.slots.empty()) {
+            const bool ok = orch::apply_delta(fsm_state, d);
+            GGML_ASSERT(ok);
+        }
+    }
+
+    void fsm_on_slot_step_done(const server_slot & slot, uint32_t accepted_tokens, bool ok, bool is_replay) {
+        const orch::Slot * sl = orch::lookup_slot_id(fsm_state, slot.id);
+        if (!sl) {
+            return;
+        }
+        const auto * flt = std::get_if<orch::InFlightStep>(&sl->phase);
+        if (!flt) {
+            return;
+        }
+        const orch::tag member_tag{ sl->key, flt->step, flt->base_view_rev, flt->submitted_request_rev };
+        if (is_replay) {
+            (void) orch::reduce(fsm_state, orch::ReplayRequired{ member_tag, fsm_make_view(slot), { 0, 0, 0 } });
+        } else if (!ok) {
+            (void) orch::reduce(fsm_state, orch::StepFailed{
+                member_tag, orch::refusal::busy, orch::Unchanged{ sl->committed.rev }
+            });
+        } else {
+            const orch::work next_work = slot.state == SLOT_STATE_GENERATING ? orch::work::generate : orch::work::prefill;
+            (void) orch::reduce(fsm_state, orch::StepAccepted{
+                member_tag,
+                fsm_make_view(slot),
+                orch::slice{ 0, 0, accepted_tokens },
+                accepted_tokens,
+                next_work,
+                std::nullopt
+            });
+        }
+    }
+
+    void fsm_on_slot_released(int id_slot) {
+        const orch::Slot * sl = orch::lookup_slot_id(fsm_state, id_slot);
+        if (!sl) {
+            fsm_cancel_pending.erase(id_slot);
+            return;
+        }
+        const bool was_cancel = fsm_cancel_pending.erase(id_slot) > 0;
+        const orch::slot_state st = orch::phase_state(sl->phase);
+        if (orch::is_slot_bound_phase(st)) {
+            uint64_t req_id = 0;
+            if (const auto * wp = std::get_if<orch::WaitingParent>(&sl->phase)) {
+                req_id = wp->request;
+            } else if (const auto * rs = std::get_if<orch::Restoring>(&sl->phase)) {
+                req_id = rs->request;
+            } else if (const auto * rd = std::get_if<orch::Ready>(&sl->phase)) {
+                req_id = rd->request;
+            } else if (const auto * fl = std::get_if<orch::InFlightStep>(&sl->phase)) {
+                req_id = fl->request;
+            }
+            if (was_cancel) {
+                (void) orch::reduce(fsm_state, orch::Cancel{ req_id });
+            } else if (const auto * fl = std::get_if<orch::InFlightStep>(&sl->phase)) {
+                const server_slot * s = get_slot_by_id(id_slot);
+                const orch::tag member_tag{ sl->key, fl->step, fl->base_view_rev, fl->submitted_request_rev };
+                (void) orch::reduce(fsm_state, orch::StepAccepted{
+                    member_tag,
+                    s ? fsm_make_view(*s) : sl->committed,
+                    orch::slice{ 0, 0, 0 },
+                    0,
+                    orch::Terminal{ orch::end::finished },
+                    std::nullopt
+                });
+            } else {
+                (void) orch::reduce(fsm_state, orch::Stop{ req_id });
+            }
+        }
+
+        sl = orch::lookup_slot_id(fsm_state, id_slot);
+        if (sl) {
+            if (const auto * ret = std::get_if<orch::Retiring>(&sl->phase)) {
+                const server_slot * s = get_slot_by_id(id_slot);
+                const orch::released ack{
+                    ret->release,
+                    orch::lease{ sl->key.epoch, sl->key.slot_id, sl->key.gen + 1 },
+                    s ? fsm_make_view(*s) : orch::view{}
+                };
+                if (ret->why == orch::close_cause::cancel || ret->why == orch::close_cause::host_stop) {
+                    (void) orch::reduce(fsm_state, orch::SlotCancelled{ ack });
+                } else {
+                    (void) orch::reduce(fsm_state, orch::SlotReleased{ ack });
+                }
+                if (s) {
+                    fsm_sync_idle_slot(*s);
+                }
+            }
+        }
+    }
+
+    server_prompt_cache_result fsm_pin_and_save_slot(
+            server_slot & slot,
+            const server_prompt_cache_state * protect,
+            bool allow_evict,
+            bool async) {
+        if (!prompt_cache || slot.prompt.tokens.empty()) {
+            return slot.prompt_save(*prompt_cache, protect, allow_evict, async);
+        }
+        fsm_sync_idle_slot(slot);
+        const auto pin_delta = orch::make_pin_victim_delta(
+            fsm_state, slot.id, orch::purpose::preserve, orch::entry_key{ 0, 0 });
+        const bool pinned_in_fsm = !pin_delta.slots.empty() && orch::apply_delta(fsm_state, pin_delta);
+
+        const auto saved = slot.prompt_save(*prompt_cache, protect, allow_evict, async);
+        if (!pinned_in_fsm) {
+            return saved;
+        }
+
+        const orch::Slot * sl = orch::lookup_slot_id(fsm_state, slot.id);
+        const auto * pin = sl ? std::get_if<orch::Pinning>(&sl->phase) : nullptr;
+        if (!pin) {
+            return saved;
+        }
+
+        if (saved == server_prompt_cache_result::saving) {
+            const uint64_t gen = prompt_cache->saving_gen(slot.id);
+            const uint64_t save_gen = gen != 0 ? gen : prompt_cache->alloc_save_gen();
+            (void) orch::reduce(fsm_state, orch::SaveSnapshotPinned{
+                pin->pin,
+                sl->committed.rev,
+                orch::server_save_key{ sl->key.epoch, slot.id, save_gen }
+            });
+        } else if (saved == server_prompt_cache_result::saved || saved == server_prompt_cache_result::already_cached) {
+            const uint64_t save_gen = prompt_cache->alloc_save_gen();
+            const orch::server_save_key skey{ sl->key.epoch, slot.id, save_gen };
+            const orch::view img = sl->committed;
+            (void) orch::reduce(fsm_state, orch::SaveSnapshotPinned{ pin->pin, img.rev, skey });
+            (void) orch::reduce(fsm_state, orch::SaveComplete{
+                skey,
+                orch::entry{ orch::entry_key{ ++fsm_entry_id, 1 }, img, 0 }
+            });
+        } else {
+            (void) orch::reduce(fsm_state, orch::PinDenied{
+                pin->pin, fsm_map_cache_refusal(saved), fsm_make_view(slot)
+            });
+        }
+        return saved;
+    }
+
     // A sequence the memory dropped because it could not vouch for its state (llama_memory_seq_lost): an idle slot is
     // emptied, so its conversation comes back from the prompt cache or is read again. A slot at work is left to the
     // decode, which fails with its batch (llama_decode's -4)
     void drop_lost_slots() {
         for (server_slot & slot : slots) {
-            if (slot.is_processing() || !llama_memory_seq_lost(llama_get_memory(ctx_tgt), slot.id)) {
+            if (!is_slot_ready(slot.id) || !llama_memory_seq_lost(llama_get_memory(ctx_tgt), slot.id)) {
                 continue;
             }
             SLT_ERR(slot, "the memory dropped this slot's state (%d tokens): the slot starts empty\n", slot.prompt.n_tokens());
             slot.prompt_clear();
+            if (const orch::Slot * sl = orch::lookup_slot_id(fsm_state, slot.id)) {
+                (void) orch::reduce(fsm_state, orch::ResidentLost{
+                    sl->key, sl->committed.rev, fsm_make_view(slot)
+                });
+            }
         }
     }
 
     bool is_slot_saving(int32_t id_slot) const {
+        if (fsm_state.lane.state != orch::service::offline) {
+            if (orch::is_slot_saving_phase(fsm_slot_state(id_slot))) {
+                return true;
+            }
+        }
         return prompt_cache && prompt_cache->is_saving_slot(id_slot);
     }
 
     bool is_slot_ready(int id_slot) {
         const server_slot * s = get_slot_by_id(id_slot);
-        return s && !s->is_processing() && !is_slot_saving(id_slot);
+        if (!s || s->is_processing()) {
+            return false;
+        }
+        if (fsm_state.lane.state != orch::service::offline) {
+            return fsm_slot_state(s->id) == orch::slot_state::idle;
+        }
+        return !is_slot_saving(s->id);
     }
 
     bool is_slot_already_saved(const server_slot & slot) const {
@@ -2653,7 +2976,25 @@ private:
         }
         const auto completed = prompt_cache->take_saved_slots();
         for (const auto & entry : completed) {
-            wake_deferred_for_slot(entry.first);
+            const int32_t id_slot = entry.first;
+            const uint64_t save_gen = entry.second;
+            if (const orch::Slot * sl = orch::lookup_slot_id(fsm_state, id_slot)) {
+                if (const auto * sv = std::get_if<orch::Saving>(&sl->phase)) {
+                    const orch::server_save_key skey{ sl->key.epoch, id_slot, save_gen != 0 ? save_gen : sv->key.save_gen };
+                    const server_slot * s = get_slot_by_id(id_slot);
+                    const bool refused = s && prompt_cache->has_save_refusal(id_slot, s->prompt.tokens.size());
+                    if (refused) {
+                        (void) orch::reduce(fsm_state, orch::SaveFailed{
+                            skey, orch::refusal::no_space, s ? fsm_make_view(*s) : sl->committed
+                        });
+                    } else {
+                        (void) orch::reduce(fsm_state, orch::SaveComplete{
+                            skey, orch::entry{ orch::entry_key{ ++fsm_entry_id, 1 }, sl->committed, 0 }
+                        });
+                    }
+                }
+            }
+            wake_deferred_for_slot(id_slot);
         }
     }
 
@@ -2665,8 +3006,8 @@ private:
             advance_ready_wake();
             return;
         }
-        // If no save is active and deferred tasks remain, let the next ready slot start progress.
-        if (ready_wake_slot < 0 && prompt_cache && !prompt_cache->is_saving() &&
+        // Wake deferred tasks for any unrelated Idle slot without blocking on another slot's save.
+        if (ready_wake_slot < 0 && fsm_has_progressable_idle_slot() &&
                 queue_tasks.queue_tasks_deferred_size() > 0) {
             for (const auto & s : slots) {
                 if (is_slot_ready(s.id)) {
@@ -2824,7 +3165,7 @@ private:
                 }
                 const size_t margin = task.tokens.size() / 4;
                 const int64_t t_now = ggml_time_us();
-                const bool save_busy = prompt_cache && prompt_cache->is_saving();
+                const bool save_busy = !orch::has_save_credit(fsm_state);
                 bool best_cached = false;
                 for (const auto & cur : held) {
                     // A separate donor keeps the reusable prefix, so the cheapest victim need not hold it.
@@ -2914,13 +3255,13 @@ private:
                 donor = nullptr;
             }
             if (update_cache || incoming) {
-                if (!named && prompt_cache->is_saving() && !is_slot_already_saved(*ret)) {
+                if (!named && !orch::has_save_credit(fsm_state) && !is_slot_already_saved(*ret)) {
                     SLT_TRC(*ret, "cache_exchange task=%d save=deferred_busy incoming=%d\n", task.id, incoming != nullptr);
                     return nullptr;
                 }
                 SRV_TRC("%s", "updating prompt cache\n");
                 const int64_t t_start = ggml_time_us();
-                const auto saved = ret->prompt_save(*prompt_cache, incoming, true, /*async =*/ true);
+                const auto saved = fsm_pin_and_save_slot(*ret, incoming, true, /*async =*/ true);
                 if (saved == server_prompt_cache_result::saving) {
                     // LLAMA_STATE_SAVE_ASYNC=1: the slot's state is being copied to the cache beside the other slots' steps.
                     // The task is deferred, and taken up again when the copy is done (update_slots)
@@ -3121,14 +3462,17 @@ private:
         }
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && !is_slot_saving(slot.id) && !slot.prompt.tokens.empty() &&
+            if (is_slot_ready(slot.id) && !slot.prompt.tokens.empty() &&
                     (!victim || slot.t_last_used < victim->t_last_used)) {
                 victim = &slot;
             }
         }
-        if (!victim) {
+        if (!victim && prompt_cache && prompt_cache->is_saving()) {
+            // Reap one active save so the FSM transitions its slot back to Idle before purging.
+            prompt_cache->reap_one(protect);
+            wake_deferred_from_prompt_cache();
             for (auto & slot : slots) {
-                if (!slot.is_processing() && !slot.prompt.tokens.empty() &&
+                if (is_slot_ready(slot.id) && !slot.prompt.tokens.empty() &&
                         (!victim || slot.t_last_used < victim->t_last_used)) {
                     victim = &slot;
                 }
@@ -3137,11 +3481,12 @@ private:
         if (!victim) {
             return false;
         }
-        const auto saved = prompt_cache ? victim->prompt_save(*prompt_cache, protect, false) : server_prompt_cache_result::no_space;
+        const auto saved = prompt_cache ? fsm_pin_and_save_slot(*victim, protect, false, /*async =*/ false) : server_prompt_cache_result::no_space;
         SRV_WRN("purging slot %d with %zu tokens reason=kv_pressure cache=%s\n",
                 victim->id, victim->prompt.tokens.size(), server_prompt_cache_result_name(saved));
         // Pressure must make forward progress even when the snapshot cannot fit.
         victim->prompt_clear();
+        fsm_sync_idle_slot(*victim);
         return true;
     }
 
@@ -3410,6 +3755,10 @@ private:
 
         // reset server kill-switch counter
         n_empty_consecutive = 0;
+
+        if (!slot.task->is_child()) {
+            fsm_on_slot_bound(slot);
+        }
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
@@ -4292,7 +4641,7 @@ private:
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && !is_slot_saving(slot.id) && slot.id != exclude_id_slot) {
+            if (is_slot_ready(slot.id) && slot.id != exclude_id_slot) {
                 free_slots.push_back(&slot);
             }
         }
@@ -4363,6 +4712,10 @@ private:
             SRV_ERR("failed to launch slot with task, id_task = %d\n", id_parent);
             release_slots();
             return false;
+        }
+
+        for (auto * child : child_slots) {
+            fsm_on_slot_bound(*child, &parent_slot);
         }
 
         return true;
@@ -4840,7 +5193,7 @@ private:
 
                     if (params_base.cache_idle_slots) {
                         for (auto & slot : slots) {
-                            if (!slot.is_processing() && !is_slot_saving(slot.id)) {
+                            if (is_slot_ready(slot.id)) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                                 // wait as prompt_save does: the cache shares the checkpoints, and one can still be copying
@@ -4855,7 +5208,9 @@ private:
                                 if (params_base.kv_unified && recoverable) {
                                     // [TAG_IDLE_SLOT_CLEAR]
                                     slot.prompt_clear();
+                                    fsm_sync_idle_slot(slot);
                                 } else if (!slot.prompt.tokens.empty()) {
+                                    fsm_sync_idle_slot(slot, recoverable);
                                     SLT_TRC(slot, "cache_idle action=retain reason=%s\n", server_prompt_cache_result_name(saved));
                                 }
                             }
@@ -4871,6 +5226,7 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            fsm_cancel_pending.insert(slot.id);
                             slot.release();
                             break;
                         }
@@ -4999,7 +5355,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!is_slot_ready(slot->id)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         task.id_slot = slot->id;
@@ -5063,7 +5419,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!is_slot_ready(slot->id)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         task.id_slot = slot->id;
@@ -5114,6 +5470,7 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
+                    fsm_sync_idle_slot(*slot);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -5136,7 +5493,7 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!is_slot_ready(slot->id)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         task.id_slot = slot->id;
@@ -5148,6 +5505,7 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    fsm_sync_idle_slot(*slot);
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -5670,6 +6028,26 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = prepare_batch_view(off, n_batch);
+            std::vector<std::pair<int32_t, uint32_t>> step_members;
+            std::vector<std::pair<int32_t, size_t>> step_gen_before;
+            {
+                std::unordered_set<int32_t> seen_slots;
+                for (int32_t i = off; i < off + n_tokens; ++i) {
+                    const int32_t sid = batch.tokens[i].id_slot;
+                    if (!seen_slots.insert(sid).second) {
+                        continue;
+                    }
+                    if (const server_slot * s = get_slot_by_id(sid)) {
+                        const uint32_t prov = s->state == SLOT_STATE_GENERATING
+                            ? static_cast<uint32_t>(1 + s->spec_draft.size())
+                            : 0u;
+                        step_members.emplace_back(sid, prov);
+                        step_gen_before.emplace_back(sid, s->stats.n_gen);
+                    }
+                }
+            }
+            fsm_on_step_begin(step_members);
+
             try {
                 scoped_timer t(t_decode, n_decode);
                 common_decode_trace::range trace_dec([&] {
@@ -5691,6 +6069,11 @@ private:
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
                 } else {
+                    for (const auto & item : step_members) {
+                        if (const server_slot * s = get_slot_by_id(item.first)) {
+                            fsm_on_slot_step_done(*s, 0, /*ok=*/ false, /*is_replay=*/ false);
+                        }
+                    }
                     // try again with the updated n_batch
                     continue;
                 }
@@ -5707,6 +6090,14 @@ private:
                             " rows=" + std::to_string(n_tokens);
                 });
                 post_decode(n_tokens, off, trace_id);
+                for (const auto & item : step_gen_before) {
+                    if (const server_slot * s = get_slot_by_id(item.first)) {
+                        const uint32_t accepted = s->stats.n_gen >= item.second
+                            ? static_cast<uint32_t>(s->stats.n_gen - item.second)
+                            : 0u;
+                        fsm_on_slot_step_done(*s, accepted, /*ok=*/ true, /*is_replay=*/ s->spec_is_replay);
+                    }
+                }
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -6552,6 +6943,7 @@ private:
                                 SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
                                 slot.copy_prompt_to(other);
                                 other.state = SLOT_STATE_STARTED;
+                                fsm_on_parent_fork_ready(slot, other);
                             } else {
                                 wait_shared = true;
                             }
@@ -7148,6 +7540,7 @@ private:
 
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
+                    fsm_on_parent_fork_ready(slot, *child);
                 }
             }
         }

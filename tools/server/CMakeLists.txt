@@ -1,5 +1,25 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 
+# Pure-CPU orchestration FSM library (zero ggml, llama, common, or device dependencies)
+add_library(server-orch-fsm STATIC
+    server-fsm-contract.h
+    server-orchestration-fsm.h
+    server-orchestration-fsm.cpp
+)
+target_compile_features(server-orch-fsm PUBLIC cxx_std_17)
+target_include_directories(server-orch-fsm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if (BUILD_SHARED_LIBS)
+    set_target_properties(server-orch-fsm PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
+if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    target_compile_options(server-orch-fsm PRIVATE
+        -Werror=switch
+        -Werror=switch-enum
+        -Werror=implicit-fallthrough
+        -Werror=unused-result
+    )
+endif()
+
 # server-context containing the core server logic, used by llama-server and CLI
 
 set(TARGET server-context)
@@ -36,7 +56,7 @@ endif()
 
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
-target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(${TARGET} PUBLIC server-orch-fsm llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
 # llama-server-impl: server logic, reusable by app

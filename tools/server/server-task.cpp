@@ -1807,6 +1807,15 @@ bool server_prompt_cache::is_saving_slot(int32_t id_slot) const {
         [id_slot](const saving_state & cur) { return cur.id_slot == id_slot; });
 }
 
+uint64_t server_prompt_cache::saving_gen(int32_t id_slot) const {
+    for (const auto & cur : saving) {
+        if (cur.id_slot == id_slot) {
+            return cur.save_gen;
+        }
+    }
+    return 0;
+}
+
 bool server_prompt_cache::has_save_refusal(int32_t id_slot, size_t n_tokens) const {
     const auto it = saving_refused.find(id_slot);
     return it != saving_refused.end() && it->second.first == n_tokens;
