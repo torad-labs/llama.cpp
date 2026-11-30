@@ -684,6 +684,11 @@ struct server_slot_stats {
         GGML_ASSERT(t_start == 0);
         t_start = ggml_time_us();
     }
+    // a prompt held before it was processed starts over on a later pass, so its start is taken back
+    void undo_prompt_start() {
+        GGML_ASSERT(t_prompt_last == 0);
+        t_start = 0;
+    }
     void set_prompt_last(int64_t t_us) {
         GGML_ASSERT(t_start > 0);
         t_prompt_last = t_us;

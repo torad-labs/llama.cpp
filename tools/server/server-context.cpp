@@ -5794,10 +5794,14 @@ private:
         return std::max<int64_t>(1, std::min<int64_t>(rem, params_base.kv_unified_growth_reserve));
     }
 
-    // One error ends a whole HTTP response, so a prompt whose response may already have streamed tokens is held
-    // instead of rejected: every task after the first of a request (its later prompts, its n_cmpl children), and
-    // any task whose sibling is already generating. The earlier tasks free their cells as they finish.
-    bool request_must_not_fail(const server_slot & slot) const {
+    // An error ends a whole HTTP response. It may be sent only to a request that has streamed nothing and shares
+    // its response with no other task: every task after a request's first (its later prompts, its n_cmpl children)
+    // and any task with a generating sibling is held or ended by length instead.
+    bool can_fail(const server_slot & slot) const {
+        return !has_streamed(slot) && !request_shares_a_response(slot);
+    }
+
+    bool request_shares_a_response(const server_slot & slot) const {
         if (slot.task->id_request < 0) {
             return false;
         }
@@ -5823,11 +5827,11 @@ private:
             if (admitting ? slot.state == SLOT_STATE_GENERATING : !pool_stalled_tasks.count(slot.task->id)) {
                 continue;
             }
-            if (admitting && request_must_not_fail(slot)) {
+            if (admitting && !can_fail(slot)) {
                 continue; // its response may have streamed tokens already: the batch is split or held instead
             }
-            if (!newest || std::make_tuple(!has_streamed(slot), slot.stats.t_launched, slot.task->id) >
-                    std::make_tuple(!has_streamed(*newest), newest->stats.t_launched, newest->task->id)) {
+            if (!newest || std::make_tuple(!can_fail(slot), slot.stats.t_launched, slot.task->id) >
+                    std::make_tuple(!can_fail(*newest), newest->stats.t_launched, newest->task->id)) {
                 newest = &slot;
             }
         }
@@ -6417,7 +6421,7 @@ private:
                     prompt_cache->reap_one();
                     wake_deferred_from_prompt_cache();
                 } else if (auto * victim = newest_slot(false)) {
-                    if (has_streamed(*victim)) {
+                    if (!can_fail(*victim)) {
                         // every stalled request has streamed text: end the newest where the pool ran out, as at the
                         // end of its context, and let the idle purge take its cells on the retry
                         SLT_WRN(*victim, "shared KV pool made no progress after retry; ending newest stream at the pool's capacity, n_gen = %d\n",
@@ -7288,8 +7292,16 @@ private:
                             int64_t needed = int64_t(slot.task->n_tokens() - slot.prompt.n_tokens()) +
                                 (batch.size() - n_generated) + growth_reserve(slot);
                             for (const auto & other : slots) {
-                                if (&other != &slot && (other.state == SLOT_STATE_PROCESSING_PROMPT ||
-                                        other.state == SLOT_STATE_DONE_PROMPT || other.state == SLOT_STATE_GENERATING)) {
+                                if (&other == &slot || !other.is_processing()) {
+                                    continue;
+                                }
+                                // Count what every request ahead of this one still needs. A slot that holds a task
+                                // but has not begun its prompt counts only when its task is older, so that the
+                                // oldest of two prompts admitted in the same pass always gets in: counting both
+                                // ways would hold each for the other.
+                                const bool ahead = other.state != SLOT_STATE_STARTED ||
+                                    other.task->id < slot.task->id;
+                                if (ahead) {
                                     needed += std::max(0, other.task->n_tokens() - other.prompt.n_tokens()) + growth_reserve(other);
                                 }
                             }
@@ -7297,9 +7309,16 @@ private:
                             while (free >= 0 && free < needed && try_clear_idle_slots()) {
                                 free = llama_memory_seq_free_cells(mem, slot.id);
                             }
+                            SLT_DBG(slot, "pool admission: free = %" PRId64 ", needed = %" PRId64 "\n", free, needed);
                             if (free >= 0 && free < needed) {
-                                if (request_must_not_fail(slot)) {
-                                    return; // hold this prompt: the next pass retries it, with room freed by then
+                                if (!can_fail(slot)) {
+                                    // Hold this prompt: an error would end a response that may have streamed
+                                    // already. It starts over on a later pass, once the requests ahead of it
+                                    // free their cells, so the check runs again instead of being skipped.
+                                    SLT_DBG(slot, "holding prompt: free = %" PRId64 ", needed = %" PRId64 "\n", free, needed);
+                                    slot.stats.undo_prompt_start();
+                                    slot.state = SLOT_STATE_STARTED;
+                                    return;
                                 }
                                 reject_pool_pressure(slot);
                                 return;

@@ -611,11 +611,14 @@ def test_second_prompt_of_a_request_is_held_not_rejected():
         "ignore_eos": True, "cache_prompt": False, "return_tokens": True,
     }) as response:
         assert response.status_code == 200
+        # a stream sends "data: null" when it opens, one per prompt
         events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith(b"data: ")]
+        events = [ev for ev in events if ev is not None]
     assert all("error" not in ev for ev in events), events[-1]
     finals = [ev for ev in events if ev.get("stop")]
     assert len(finals) == 2
-    assert all(ev["tokens_predicted"] == 24 for ev in finals)
+    assert all(ev["tokens_predicted"] == 24 for ev in finals), finals
+    assert all(ev["truncated"] is False for ev in finals), finals
     metrics = server.make_request("GET", "/metrics").body
     assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
     assert "llamacpp:requests_truncated_pool_pressure_total 0\n" in metrics
