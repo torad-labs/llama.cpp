@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import time
 import pytest
 from websockets.exceptions import ConnectionClosed
@@ -185,6 +186,77 @@ def test_live_asr_depends_on_audio():
             results.append(get_transcripts(recv_all(ws))[0][1])
     assert results[0] != results[1]
     assert results[0] == results[2]
+
+
+def _n_tokens_max() -> int:
+    metrics = server.make_request("GET", "/metrics").body
+    return int(float(re.search(r"^llamacpp:n_tokens_max (\S+)$", metrics, re.M).group(1)))
+
+
+def _live_asr_two_items(on_first_item=None) -> list[str]:
+    """ transcribe one commit, wait for its text, then a second, final one """
+    with ws_connect("/v1/realtime?intent=transcription") as ws:
+        recv(ws)
+        send_audio(ws, make_pcm16())
+        send(ws, "input_audio_buffer.commit")
+        events = recv_until(ws, "conversation.item.input_audio_transcription.completed")
+        if on_first_item:
+            on_first_item()
+        send_audio(ws, make_pcm16(seconds=2.0, freq=880))
+        send(ws, "input_audio_buffer.commit", final=True)
+        events += recv_all(ws)
+    return [text for _, text in get_transcripts(events)]
+
+
+# The default path of a live transcription on a shared pool: the rows its audio stream gives a step, held back when the
+# pool is full, are decoded on the retry before the stream is stepped again, so none is dropped or read twice. A text
+# generation started after the session fills the pool together with the second item; once both are stalled the newer
+# text stream is ended where the pool ran out, and the transcript is the one the session gives alone.
+def test_live_asr_rows_held_by_pool_pressure():
+    server.n_slots = 2
+    server.kv_unified = True
+    server.server_metrics = True
+    server.no_cache_idle_slots = True
+    server.kv_unified_growth_reserve = 0  # the text names n_predict: let it in beside the session and stall there
+    server.start()
+
+    used: list[int] = []
+    alone = _live_asr_two_items(on_first_item=lambda: used.append(_n_tokens_max()))
+    n_first, n_total = used[0], _n_tokens_max()
+    assert len(alone) == 2 and all(alone)
+    # the text's prompt leaves fewer cells than the second item takes, and the text runs past them: the pool fills
+    # while the second item is being transcribed, whichever of the two would have filled it alone
+    room = 80
+    assert n_total - n_first > 2 * room
+    n_predict = 400
+    n_prompt = server.n_ctx - n_first - room
+    tokens = server.make_request("POST", "/tokenize", data={"content": "the quick brown fox jumps over the lazy dog " * 200}).body["tokens"]
+    assert len(tokens) >= n_prompt
+    text: dict = {}
+
+    def start_text():
+        response = requests.post(server.make_url("/completion"), stream=True, json={
+            "prompt": tokens[:n_prompt], "n_predict": n_predict, "ignore_eos": True, "stream": True, "return_tokens": True,
+        })
+        assert response.status_code == 200
+        lines = response.iter_lines()
+        for line in lines:
+            if line.startswith(b"data: ") and json.loads(line[6:]).get("tokens"):
+                break
+        text["rest"] = (response, lines)
+
+    pressured = _live_asr_two_items(on_first_item=start_text)
+    response, lines = text["rest"]
+    with response:
+        events = [json.loads(line[6:]) for line in lines if line.startswith(b"data: ")]
+    assert all("error" not in ev for ev in events), events[-1]
+    assert events[-1]["stop"] is True
+    assert events[-1]["truncated"] is True
+    assert events[-1]["tokens_predicted"] < n_predict
+
+    assert pressured == alone
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_truncated_pool_pressure_total 1\n" in metrics
 
 
 @pytest.mark.parametrize("preset", ["tinypockettts", "tinyllama2"])

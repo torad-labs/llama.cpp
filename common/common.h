@@ -723,6 +723,7 @@ struct common_params {
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+    int32_t kv_unified_growth_reserve = 16384; // most cells admission holds back for each request's generated tokens (0 = one row)
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
     int32_t checkpoint_every    = 0;     // also checkpoint every N prompt tokens and where a prompt forks from the cached one (0 = off)
     int32_t prefix_cache_pins  = 0;     // max persistent prefixes in the host prompt cache
