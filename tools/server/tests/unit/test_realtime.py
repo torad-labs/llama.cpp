@@ -217,7 +217,7 @@ def test_live_asr_rows_held_by_pool_pressure():
     server.kv_unified = True
     server.server_metrics = True
     server.no_cache_idle_slots = True
-    server.kv_unified_growth_reserve = 0  # admit the text next to the session, which has no n_predict
+    server.kv_unified_growth_reserve = 0  # the text names n_predict: let it in beside the session and stall there
     server.start()
 
     used: list[int] = []

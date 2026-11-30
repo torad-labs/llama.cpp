@@ -562,6 +562,65 @@ def test_pool_pressure_never_errors_a_streamed_generation(reserve):
     assert f"llamacpp:requests_truncated_pool_pressure_total {int(reserve == 0)}\n" in metrics
 
 
+# A request that named no n_predict reserves one row, not its whole context: two uncapped streams that physically
+# fit a small pool both run at the default reserve, instead of the second being refused while the first is active.
+def test_uncapped_generations_still_share_the_pool():
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_predict = None
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT}).body["tokens"]
+    streams = [
+        cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+            "prompt": tokens[i * 24:(i + 1) * 24], "id_slot": i, "stream": True,
+        }))
+        for i in range(2)
+    ]
+    try:
+        for stream in streams:
+            assert next(stream)["stop"] is False
+        for stream in streams:
+            events = list(stream)
+            assert all("error" not in ev for ev in events), events[-1]
+            assert events[-1]["stop"] is True
+    finally:
+        for stream in streams:
+            stream.close()
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+
+
+# One HTTP request can carry several prompts, and one error ends the whole response. So a later prompt that does not
+# fit yet is held until the earlier one frees its cells, never rejected after the response has streamed tokens.
+def test_second_prompt_of_a_request_is_held_not_rejected():
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    with requests.post(server.make_url("/completion"), stream=True, json={
+        "prompt": [tokens[:24], tokens[:480]], "n_predict": 24, "stream": True,
+        "ignore_eos": True, "cache_prompt": False, "return_tokens": True,
+    }) as response:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith(b"data: ")]
+    assert all("error" not in ev for ev in events), events[-1]
+    finals = [ev for ev in events if ev.get("stop")]
+    assert len(finals) == 2
+    assert all(ev["tokens_predicted"] == 24 for ev in finals)
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+    assert "llamacpp:requests_truncated_pool_pressure_total 0\n" in metrics
+
+
 # Sustained overload of a small pool: clients keep admitting long generations, more than the pool holds at once, and
 # retry each refusal. A request is refused only before its first token: none that has streamed text gets a
 # pool_pressure_error. With growth reserved at admission no generation is cut short either; with the legacy admission

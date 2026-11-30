@@ -184,6 +184,10 @@ struct server_task {
     int id_slot   = -1;
     bool deferred_need_children = false; // parent pinned to a free slot waiting for child slots
 
+    // every task of one HTTP request shares this (the first task's id): one error ends the whole response,
+    // so pool pressure is judged for the request, not for each of its prompts [kv-unified-growth-reserve]
+    int id_request = -1;
+
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
     // temporary store of child tasks for scheduling

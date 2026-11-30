@@ -5782,16 +5782,35 @@ private:
     }
 
     // Cells a request may still take for its generated tokens, held back from admissions on a unified pool
-    // [--kv-unified-growth-reserve]: the rest of n_predict, or of the slot's context, at most the reserve.
+    // [--kv-unified-growth-reserve]: the rest of n_predict, at most the reserve. A request that named no limit
+    // (n_predict -1, a live transcription) reserves one row: reserving its whole context would let one such
+    // request hold the pool against every other, and the breaker ends it by length rather than by an error.
     int64_t growth_reserve(const server_slot & slot) const {
         if (!slot.task->need_sampling()) {
             return 0;
         }
-        int64_t rem = slot.n_ctx - std::max<int64_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
-        if (slot.n_remaining() >= 0) {
-            rem = std::min<int64_t>(rem, slot.n_remaining());
-        }
+        const int64_t rem = std::min<int64_t>(slot.n_remaining(),
+                slot.n_ctx - std::max<int64_t>(slot.task->n_tokens(), slot.prompt.n_tokens()));
         return std::max<int64_t>(1, std::min<int64_t>(rem, params_base.kv_unified_growth_reserve));
+    }
+
+    // One error ends a whole HTTP response, so a prompt whose response may already have streamed tokens is held
+    // instead of rejected: every task after the first of a request (its later prompts, its n_cmpl children), and
+    // any task whose sibling is already generating. The earlier tasks free their cells as they finish.
+    bool request_must_not_fail(const server_slot & slot) const {
+        if (slot.task->id_request < 0) {
+            return false;
+        }
+        if (slot.task->id_request != slot.task->id) {
+            return true;
+        }
+        for (const auto & other : slots) {
+            if (&other != &slot && other.is_processing() && other.task->id_request == slot.task->id_request &&
+                    other.stats.n_gen > 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // the newest admitting slot, or the newest stalled generator: one that has streamed no text before one that has
@@ -5803,6 +5822,9 @@ private:
             }
             if (admitting ? slot.state == SLOT_STATE_GENERATING : !pool_stalled_tasks.count(slot.task->id)) {
                 continue;
+            }
+            if (admitting && request_must_not_fail(slot)) {
+                continue; // its response may have streamed tokens already: the batch is split or held instead
             }
             if (!newest || std::make_tuple(!has_streamed(slot), slot.stats.t_launched, slot.task->id) >
                     std::make_tuple(!has_streamed(*newest), newest->stats.t_launched, newest->task->id)) {
@@ -6407,6 +6429,8 @@ private:
                         victim->print_timings();
                         send_final_response(*victim);
                         victim->release();
+                        // the pool is full: its cells are needed now, so the conversation is not kept for reuse
+                        victim->prompt_clear();
                     } else {
                         SLT_ERR(*victim, "%s", "shared KV pool made no progress after retry; rejecting newest generator\n");
                         reject_pool_pressure(*victim);
@@ -7274,6 +7298,9 @@ private:
                                 free = llama_memory_seq_free_cells(mem, slot.id);
                             }
                             if (free >= 0 && free < needed) {
+                                if (request_must_not_fail(slot)) {
+                                    return; // hold this prompt: the next pass retries it, with room freed by then
+                                }
                                 reject_pool_pressure(slot);
                                 return;
                             }

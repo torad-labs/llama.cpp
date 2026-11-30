@@ -653,12 +653,15 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     id_tasks = server_task::get_list_id(tasks);
     states.reserve(tasks.size());
     size_t index = 0;
+    const int id_request = tasks.empty() ? -1 : tasks.front().id;
     for (auto & task : tasks) {
         task.index = index++;
+        task.id_request = id_request;
         states.push_back(task_result_state(session));
         // for child tasks
         for (auto & child_task : task.child_tasks) {
             child_task.index = index++;
+            child_task.id_request = id_request;
             states.push_back(task_result_state(session));
         }
     }
