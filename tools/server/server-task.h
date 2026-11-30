@@ -168,6 +168,16 @@ struct task_result_state {
         bool filter_tool_calls = false);
 };
 
+struct server_save_key {
+    uint64_t context_epoch;
+    int32_t slot_id;
+    uint64_t save_gen;
+
+    bool operator==(const server_save_key & other) const {
+        return context_epoch == other.context_epoch && slot_id == other.slot_id && save_gen == other.save_gen;
+    }
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -178,6 +188,8 @@ struct server_task {
     // used by SERVER_TASK_TYPE_CANCEL
     int id_target = -1;
     int id_slot   = -1;
+    std::optional<server_save_key> wait_save;
+    bool wait_save_credit = false;
     bool deferred_need_children = false; // parent pinned to a free slot waiting for child slots
 
     // used by parallel sampling (multiple completions from same prompt)
@@ -827,6 +839,7 @@ enum class server_prompt_cache_result {
     already_cached,
     // a thread of the context still copies the state to the snapshot: it joins the cache when the copy is done
     saving,
+    busy,
     empty,
     too_large,
     no_space,
@@ -848,7 +861,7 @@ struct server_prompt_cache_refusal {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, uint64_t context_epoch = 0) : context_epoch(context_epoch) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
@@ -874,16 +887,18 @@ private:
     struct saving_state {
         const llama_context * ctx_tgt;
         const llama_context * ctx_dft;
-        int32_t id_slot;
-        uint64_t save_gen;
+        server_save_key key;
         int64_t t_start;
         int64_t t_placed;
         size_t n_copies;
+        bool copy_ok;
         server_prompt_cache_state state;
     };
     std::list<saving_state> saving;
+    const uint64_t context_epoch;
     uint64_t next_save_gen = 1;
-    std::vector<std::pair<int32_t, uint64_t>> saved_completions;
+    std::vector<server_save_key> saved_completions;
+    std::vector<int32_t> restored_slots;
     // A slot whose copied snapshot the limits took out of the cache again, with its tokens: the task that comes back for the slot gets that result, not another copy.
     std::map<int32_t, std::pair<size_t, server_prompt_cache_result>> saving_refused;
 
@@ -933,14 +948,13 @@ public:
     // The copies that are done: a restored snapshot is freed, a saved one joins the cache, where protect stays. wait: every copy is waited for first, as before the contexts are freed.
     void reap(bool wait = false, const server_prompt_cache_state * protect = nullptr);
 
-    // Wait for at most one in-flight save to finish if none are ready yet, then reap completed copies.
-    void reap_one(const server_prompt_cache_state * protect = nullptr);
-
     // a save still copies
     bool is_saving() const { return !saving.empty(); }
 
     // this slot currently has an in-flight async save
-    bool is_saving_slot(int32_t id_slot) const;
+    const server_prompt_cache_state * pending_snapshot(int32_t id_slot, server_save_key * key = nullptr) const;
+    bool is_saving_slot(int32_t id_slot) const { return pending_snapshot(id_slot) != nullptr; }
+    std::optional<server_save_key> saving_key(int32_t id_slot) const;
 
     // exact state (tokens, lora, pos_min, checkpoints) is already stored in the cache
     bool is_cached(const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
@@ -949,7 +963,8 @@ public:
     bool has_save_refusal(int32_t id_slot, size_t n_tokens) const;
 
     // completed (id_slot, save_gen) entries since the last call
-    std::vector<std::pair<int32_t, uint64_t>> take_saved_slots();
+    std::vector<server_save_key> take_saved_slots();
+    std::vector<int32_t> take_restored_slots();
 
     // a save's copy was done since the last call: a task deferred for its slot can be taken up again
     bool take_saved() { return !take_saved_slots().empty(); }

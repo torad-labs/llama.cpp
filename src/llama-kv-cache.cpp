@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-state-async.h"
 
 #include "gguf.h"
 
@@ -12,6 +13,7 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <array>
 #include <algorithm>
 #include <cassert>
 #include <cinttypes>
@@ -1239,6 +1241,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         n_tokens = n_tokens / n_seqs;
     }
 
+    // A masked SWA cell is still owned while its state rows are being transferred.
+    std::array<int8_t, LLAMA_MAX_SEQ> transferring = {};
+    const auto can_reclaim = [&](llama_seq_id owner) {
+        if (!state_transfers) {
+            return true;
+        }
+        auto & status = transferring[owner];
+        if (status == 0) {
+            status = state_transfers->pending(owner) ? -1 : 1;
+        }
+        return status > 0;
+    };
     slot_info res = {
         /*.s0   =*/ LLAMA_MAX_SEQ,
         /*.s1   =*/ 0,
@@ -1306,7 +1320,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             continue;
                         }
                         --remaining;
-                        if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(owner) + 1)) {
+                        if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(owner) + 1) || !can_reclaim(owner)) {
                             can_use = false;
                             break;
                         }

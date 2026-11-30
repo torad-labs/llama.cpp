@@ -1001,6 +1001,8 @@ extern "C" {
            llama_state_seq_flags   flags);
 
     // a copy one of the two started still runs. seq_id == -1: any copy, a staged one included
+    // Notify from the copy worker after a sequence copy becomes ready. The callback must outlive the context and must not wait for its copies.
+    LLAMA_API void llama_state_seq_async_set_notify(struct llama_context * ctx, void (*notify)(void *), void * user_data);
     LLAMA_API bool llama_state_seq_async_pending(const struct llama_context * ctx, llama_seq_id seq_id);
     LLAMA_API void llama_state_seq_async_wait   (const struct llama_context * ctx, llama_seq_id seq_id);
 

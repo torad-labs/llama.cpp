@@ -1580,6 +1580,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    uint64_t prompt_cache_epoch = 0;
     // slots that recently finished saving or released and can wake deferred tasks
     std::deque<int> ready_wake_slots;
     int ready_wake_slot = -1;
@@ -2341,7 +2342,12 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, ++prompt_cache_epoch);
+            const auto notify = [](void * queue) { static_cast<server_queue *>(queue)->notify_state_copy(); };
+            llama_state_seq_async_set_notify(ctx_tgt, notify, &queue_tasks);
+            if (ctx_dft) {
+                llama_state_seq_async_set_notify(ctx_dft, notify, &queue_tasks);
+            }
 
             // LLAMA_PROMPT_CACHE_DIR: where a stop leaves this cache (store_prompt_cache), in a directory of these
             // models' own. Waking from sleep is not a start.
@@ -2416,6 +2422,9 @@ private:
         });
         queue_tasks.on_update_slots([this]() {
             update_slots();
+        });
+        queue_tasks.on_can_sleep([this] {
+            return !llama_state_seq_async_pending(ctx_tgt, -1) && !(ctx_dft && llama_state_seq_async_pending(ctx_dft, -1));
         });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
@@ -2566,7 +2575,7 @@ private:
     // decode, which fails with its batch (llama_decode's -4)
     void drop_lost_slots() {
         for (server_slot & slot : slots) {
-            if (slot.is_processing() || !llama_memory_seq_lost(llama_get_memory(ctx_tgt), slot.id)) {
+            if (slot.is_processing() || slot.copy_pending() || !llama_memory_seq_lost(llama_get_memory(ctx_tgt), slot.id)) {
                 continue;
             }
             SLT_ERR(slot, "the memory dropped this slot's state (%d tokens): the slot starts empty\n", slot.prompt.n_tokens());
@@ -2580,7 +2589,7 @@ private:
 
     bool is_slot_ready(int id_slot) {
         const server_slot * s = get_slot_by_id(id_slot);
-        return s && !s->is_processing() && !is_slot_saving(id_slot);
+        return s && !s->is_processing() && !is_slot_saving(id_slot) && !s->copy_pending();
     }
 
     bool is_slot_already_saved(const server_slot & slot) const {
@@ -2651,9 +2660,12 @@ private:
         if (!prompt_cache) {
             return;
         }
-        const auto completed = prompt_cache->take_saved_slots();
-        for (const auto & entry : completed) {
-            wake_deferred_for_slot(entry.first);
+        for (const auto & key : prompt_cache->take_saved_slots()) {
+            queue_tasks.wake_deferred_save(key);
+            wake_deferred_for_slot(key.slot_id);
+        }
+        for (const int32_t slot : prompt_cache->take_restored_slots()) {
+            wake_deferred_for_slot(slot);
         }
     }
 
@@ -2665,8 +2677,8 @@ private:
             advance_ready_wake();
             return;
         }
-        // If no save is active and deferred tasks remain, let the next ready slot start progress.
-        if (ready_wake_slot < 0 && prompt_cache && !prompt_cache->is_saving() &&
+        // Let the next ready slot start progress.
+        if (ready_wake_slot < 0 && prompt_cache &&
                 queue_tasks.queue_tasks_deferred_size() > 0) {
             for (const auto & s : slots) {
                 if (is_slot_ready(s.id)) {
@@ -2677,7 +2689,7 @@ private:
         }
     }
 
-    server_slot * get_available_slot(const server_task & task, bool & saved_prompt) {
+    server_slot * get_available_slot(server_task & task, bool & saved_prompt) {
         server_slot * ret = nullptr;
 
         // before a slot is matched by what it holds
@@ -2690,6 +2702,7 @@ private:
         bool update_cache = false;
         std::optional<size_t> resident_reuse;
         size_t best_saving_reuse = 0;
+        std::optional<server_save_key> best_saving_key;
         // the idle slot an empty slot starts as a copy of, and the tokens the request reuses of it [LLAMA_SLOT_PREFIX_COPY]
         const server_slot * donor = nullptr;
         size_t donor_reuse = 0;
@@ -2707,7 +2720,8 @@ private:
                 if (ret->is_processing()) {
                     return ret;
                 }
-                if (is_slot_saving(ret->id)) {
+                task.wait_save = prompt_cache ? prompt_cache->saving_key(ret->id) : std::nullopt;
+                if (task.wait_save || ret->copy_pending()) {
                     return nullptr;
                 }
 
@@ -2739,14 +2753,26 @@ private:
                     continue;
                 }
 
-                const auto & tokens = slot.prompt.tokens;
-                const bool saving_now = is_slot_saving(slot.id);
+                server_save_key key{};
+                const auto * saving = prompt_cache ? prompt_cache->pending_snapshot(slot.id, &key) : nullptr;
+                if (saving) {
+                    const auto & prompt = saving->prompt;
+                    const size_t reusable = lora_should_clear_cache(prompt.lora, task_lora) ? 0 :
+                        server_prompt_cache::reusable_prefix(prompt, task.tokens, saving->pos_min, n_swa_reuse);
+                    if (reusable > best_saving_reuse && 4 * reusable >= prompt.tokens.size()) {
+                        best_saving_reuse = reusable;
+                        best_saving_key = key;
+                    }
+                    continue;
+                }
+                if (slot.copy_pending()) {
+                    continue;
+                }
 
+                const auto & tokens = slot.prompt.tokens;
                 // skip the slot if it does not contains cached tokens
                 if (tokens.empty()) {
-                    if (!saving_now) {
-                        has_empty = true;
-                    }
+                    has_empty = true;
                     SLT_TRC(slot, "%s", " - skipping, slot is empty\n");
                     continue;
                 }
@@ -2761,12 +2787,6 @@ private:
                 }
                 const size_t reusable = lora_clash ? 0 : server_prompt_cache::reusable_prefix(slot.prompt, task.tokens,
                         llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), n_swa_reuse, lcp_len);
-                if (saving_now) {
-                    best_saving_reuse = std::max(best_saving_reuse, reusable);
-                    SLT_TRC(slot, " - skipping, async save in flight (reusable=%zu)\n", reusable);
-                    continue;
-                }
-
                 const float f_sim_cur = task.tokens.empty() ? 0.0f : float(reusable) / task.tokens.size();
 
                 SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu, lcp=%zu) > %.3f\n",
@@ -2907,24 +2927,31 @@ private:
                         float(best_saving_reuse) / task.tokens.size() > slot_prompt_similarity) {
                     SLT_TRC(*ret, "deferring task=%d for saving prefix (%zu vs ready %zu)\n",
                             task.id, best_saving_reuse, best_ready_reuse);
+                    task.wait_save = best_saving_key;
                     return nullptr;
                 }
             }
             if (incoming) {
                 donor = nullptr;
+                if (!named && !ret->prompt.tokens.empty()) {
+                    const auto ready = get_free_slots(1, ret->id);
+                    if (!ready.empty() && ready.front()->prompt.tokens.empty()) {
+                        ret = ready.front();
+                    }
+                }
             }
             if (update_cache || incoming) {
-                if (!named && prompt_cache->is_saving() && !is_slot_already_saved(*ret)) {
-                    SLT_TRC(*ret, "cache_exchange task=%d save=deferred_busy incoming=%d\n", task.id, incoming != nullptr);
-                    return nullptr;
-                }
                 SRV_TRC("%s", "updating prompt cache\n");
                 const int64_t t_start = ggml_time_us();
                 const auto saved = ret->prompt_save(*prompt_cache, incoming, true, /*async =*/ true);
-                if (saved == server_prompt_cache_result::saving) {
-                    // LLAMA_STATE_SAVE_ASYNC=1: the slot's state is being copied to the cache beside the other slots' steps.
-                    // The task is deferred, and taken up again when the copy is done (update_slots)
-                    SLT_TRC(*ret, "cache_exchange task=%d save=saving incoming=%d\n", task.id, incoming != nullptr);
+                if (saved == server_prompt_cache_result::saving || saved == server_prompt_cache_result::busy) {
+                    if (saved == server_prompt_cache_result::saving) {
+                        task.wait_save = prompt_cache->saving_key(ret->id);
+                        GGML_ASSERT(task.wait_save);
+                    } else {
+                        task.wait_save_credit = true;
+                    }
+                    SLT_TRC(*ret, "cache_exchange task=%d save=%s incoming=%d\n", task.id, server_prompt_cache_result_name(saved), incoming != nullptr);
                     return nullptr;
                 }
                 SLT_TRC(*ret, "cache_exchange task=%d save=%s incoming=%d\n", task.id,
@@ -4292,7 +4319,7 @@ private:
     std::vector<server_slot *> get_free_slots(size_t n_slots_needed, int exclude_id_slot) {
         std::vector<server_slot *> free_slots;
         for (auto & slot : slots) {
-            if (!slot.is_processing() && !is_slot_saving(slot.id) && slot.id != exclude_id_slot) {
+            if (slot.id != exclude_id_slot && !slot.is_processing() && !is_slot_saving(slot.id) && !slot.copy_pending()) {
                 free_slots.push_back(&slot);
             }
         }
@@ -4999,10 +5026,11 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!is_slot_ready(id_slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         task.id_slot = slot->id;
+                        task.wait_save = prompt_cache ? prompt_cache->saving_key(slot->id) : std::nullopt;
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -5063,10 +5091,11 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!is_slot_ready(id_slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         task.id_slot = slot->id;
+                        task.wait_save = prompt_cache ? prompt_cache->saving_key(slot->id) : std::nullopt;
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -5136,10 +5165,11 @@ private:
                         send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (slot->is_processing()) {
+                    if (!is_slot_ready(id_slot)) {
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         task.id_slot = slot->id;
+                        task.wait_save = prompt_cache ? prompt_cache->saving_key(slot->id) : std::nullopt;
                         queue_tasks.defer(std::move(task));
                         break;
                     }
@@ -5549,32 +5579,16 @@ private:
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
-            bool all_idle = true;
-
-            for (auto & slot : slots) {
-                if (slot.is_processing() && !slot.audio_wait) {
-                    all_idle = false;
-                    break;
-                }
-            }
+            const bool all_idle = std::none_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                return slot.is_processing() && !slot.audio_wait;
+            });
 
             if (prompt_cache) {
                 common_decode_trace::range trace_reap([&] {
                     return "stage=idle_reap iteration=" + std::to_string(trace_id);
                 });
-                // with no slot to step, reap saves until a deferred task becomes runnable or no saves remain
-                if (all_idle && prompt_cache->is_saving()) {
-                    while (prompt_cache->is_saving()) {
-                        prompt_cache->reap_one();
-                        wake_deferred_from_prompt_cache();
-                        if (queue_tasks.queue_tasks_pending_size() > 0 || queue_tasks.queue_tasks_deferred_size() == 0) {
-                            break;
-                        }
-                    }
-                } else {
-                    prompt_cache->reap(false);
-                    wake_deferred_from_prompt_cache();
-                }
+                prompt_cache->reap(false);
+                wake_deferred_from_prompt_cache();
             }
 
             if (all_idle) {
@@ -5585,13 +5599,8 @@ private:
 
                 return; // skip further processing
 
-            } else {
-                SRV_DBG("%s", "posting NEXT_RESPONSE\n");
-
-                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
-                task.id = queue_tasks.get_new_id();
-                queue_tasks.post(std::move(task));
             }
+
         }
 
         // before the decode that samples the next tokens: a token accepted or a reasoning-end control since the last one
@@ -5634,17 +5643,12 @@ private:
 
         GGML_ASSERT(batch.slot_batched || batch.size() == 0);
 
-        // nothing to decode while a slot waits for its copy: the copy is waited for here, not in steps that do nothing
-        if (batch.size() == 0) {
-            for (const auto & slot : slots) {
-                if (slot.is_processing() && slot.copy_pending()) {
-                    common_decode_trace::range trace_copy([&] {
-                        return "stage=copy_wait iteration=" + std::to_string(trace_id);
-                    });
-                    slot.copy_wait();
-                    break;
-                }
-            }
+        if (batch.size() > 0 || std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+                return slot.is_processing() && slot.state != SLOT_STATE_WAIT_OTHER && !slot.audio_wait && !slot.copy_pending();
+            })) {
+            server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+            task.id = queue_tasks.get_new_id();
+            queue_tasks.post(std::move(task));
         }
 
         if (batch.slot_batched) {

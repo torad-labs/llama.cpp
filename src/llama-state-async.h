@@ -39,6 +39,7 @@ public:
     // key of its own under -1, staged_key(), so a decode of the sequence does not wait for it.
     bool pending(llama_seq_id seq_id);
     void wait(llama_seq_id seq_id);
+    void set_notify(void (*notify)(void *), void * user_data);
 
     static llama_seq_id staged_key(int32_t row) { return -2 - row; }
 
@@ -60,6 +61,9 @@ private:
     std::condition_variable cv_done;
     std::deque<job> jobs;
     std::map<llama_seq_id, uint32_t> n_pending;
+    void (*notify)(void *) = nullptr;
+    void * user_data = nullptr;
+    bool notifying = false;
     bool stop = false;
     std::thread worker;
 };

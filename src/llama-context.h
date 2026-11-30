@@ -226,6 +226,7 @@ struct llama_context {
     uint32_t state_staged_rows() const;
 
     // a copy one of the two started still runs. seq_id == -1: any copy; a staged one has llama_state_async::staged_key
+    void state_async_set_notify(void (*notify)(void *), void * user_data);
     bool state_async_pending(llama_seq_id seq_id) const;
     void state_async_wait(llama_seq_id seq_id) const;
     void state_async_wait(const llama_batch & batch) const;

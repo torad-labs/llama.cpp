@@ -226,6 +226,7 @@ param = [
   { name = "LLAMA_SLOT_VICTIM_RETURN_S", available = true, set = "env", type = "float", default = 90.0, min = 0.001, max = 1000000000.0, kind = "knob", scope = "shared", layer = "server", about = "seconds of idleness that halve a conversation's chance of return when the server picks a slot to evict" },
   { name = "LLAMA_STATE_RESTORE_ASYNC", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", output = "same", about = "slot state is restored off the decode thread" },
   { name = "LLAMA_STATE_SAVE_ASYNC", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", output = "same", about = "slot state is saved off the decode thread" },
+  { name = "LLAMA_STATE_SAVE_CONCURRENCY", available = true, set = "env", type = "int", default = 2, min = 1, max = 64, kind = "knob", scope = "shared", layer = "server", output = "same", about = "maximum outstanding prompt-cache exchange saves" },
 
   # ---- Shared: llama-server flags (52)
   { name = "--threads", available = true, set = "cli", type = "int", default = -1, kind = "knob", scope = "shared", layer = "common", about = "CPU threads for generation (-1: chosen from the cores)" },
