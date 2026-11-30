@@ -3365,7 +3365,8 @@ private:
             static const bool skip_legacy = ggml_env_switch("LLAMA_INKLING2_COMPACT_SKIP_LEGACY");
             const int32_t n_adjust = !skip_legacy && compact_greedy && can_cut && !synthetic &&
                     llama_supports_seq_greedy_candidates(ctx_tgt) ? common_sampler_greedy_adjusted_max(slot.smpl.get()) : -1;
-            const int32_t n_skip = std::max(1, n_adjust + (slot.can_speculate() ? common_speculative_n_max(&params_base.speculative) : 0));
+            // token 0 is always listed: the sampler then reads its raw logit, NaN or not, and each part's best is a number
+            const int32_t n_skip = n_adjust + 1 + (slot.can_speculate() ? common_speculative_n_max(&params_base.speculative) : 0);
             slot.cand_skip = n_adjust >= 0 && n_skip <= cand_k_max && llama_set_seq_greedy_candidates(ctx_tgt, slot.id);
             if (slot.cand_skip && n_skip > skip_k) {
                 skip_k = n_skip;
@@ -7193,7 +7194,7 @@ private:
             if (!slot.cand_skip || !slot.is_processing() || !slot.smpl) {
                 continue;
             }
-            ids.clear();
+            ids.assign(1, 0);
             common_sampler_greedy_adjusted(slot.smpl.get(), ids);
             ids.insert(ids.end(), slot.spec_draft.begin(), slot.spec_draft.end());
             std::sort(ids.begin(), ids.end());

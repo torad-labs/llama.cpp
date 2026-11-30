@@ -310,14 +310,15 @@ static compact_row skip_row(const std::vector<float> & logits, const std::vector
     return row;
 }
 
-// The list the server gives a slot before a decode (set_greedy_skip_lists): the IDs its chain changes, and the draft.
+// The list the server gives a slot before a decode (set_greedy_skip_lists): token 0, the IDs its chain changes, and
+// the draft.
 static std::vector<llama_token> skip_list(const common_sampler * smpl, const llama_tokens & draft) {
-    std::vector<llama_token> ids;
+    std::vector<llama_token> ids(1, 0);
     common_sampler_greedy_adjusted(smpl, ids);
     ids.insert(ids.end(), draft.begin(), draft.end());
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    assert((int32_t) ids.size() <= common_sampler_greedy_adjusted_max(smpl) + (int32_t) draft.size());
+    assert((int32_t) ids.size() <= common_sampler_greedy_adjusted_max(smpl) + 1 + (int32_t) draft.size());
     return ids;
 }
 
@@ -342,8 +343,11 @@ static void test_compact_skip_verify() {
     for (size_t c = 0; c < chains.size(); ++c) {
         auto params = greedy_params();
         chains[c](params);
-        const bool filtered = params.top_k > 0;
         common_sampler_ptr base(common_sampler_init(g_model, params));
+        // a whole row of a chain cut to its largest logits first never selects a NaN, token 0's included; a row of
+        // every token's through a top-k has no fixed answer for one
+        const bool cut_first = common_sampler_n_candidates(base.get()) > 0;
+        const bool nan_ok    = cut_first || params.top_k <= 0;
         assert(common_sampler_greedy_adjusted_max(base.get()) >= 0);
         // a history the window holds, each token several times, so the penalties change the winners below
         llama_tokens history;
@@ -368,8 +372,17 @@ static void test_compact_skip_verify() {
                 row[any_token(rng)] = 9.0f/1.1f;
                 row[501] = row[502] = row[503] = 4.0f;
                 row[any_token(rng)] = row[any_token(rng)] = 8.5f;
-                if (!filtered && trial % 4 == 1) {
+                if (nan_ok && trial % 4 == 1) {
                     row[any_token(rng)] = NAN;
+                }
+                if (cut_first && trial % 8 == 5) {
+                    row[0] = NAN;
+                }
+                // fewer numbers than the cut keeps: NaN everywhere but the strongest tokens
+                if (cut_first && trial % 12 == 7) {
+                    for (auto & v : row) {
+                        v = v > 5.0f ? v : NAN;
+                    }
                 }
                 if (trial % 8 == 3) {
                     row[0] = row[h];

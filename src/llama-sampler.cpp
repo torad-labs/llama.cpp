@@ -4600,7 +4600,7 @@ void llama_sampler_chain_greedy_adjusted(const struct llama_sampler * chain, std
     }
 }
 
-llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_sampler * chain, const llama_sampling_row & row) {
+llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_sampler * chain, const llama_sampling_row & row, bool skip_nan) {
     llama_sampler_greedy_plan plan;
     const bool ok = llama_sampler_chain_greedy_plan(chain, plan);
     GGML_ASSERT(ok && "compact greedy rows need a certified chain");
@@ -4621,8 +4621,9 @@ llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_samp
         }
     };
 
-    // The shortlist can omit token 0, but it still wins if every adjusted logit is -inf.
-    llama_token best_id = 0;
+    // The shortlist can omit token 0, but it still wins if every adjusted logit is -inf. A shortlist read with skip_nan
+    // holds the lowest ID that is a number (skip records), which a cut row keeps first: the lowest ID present wins.
+    llama_token best_id = skip_nan ? LLAMA_TOKEN_NULL : 0;
     float best = -INFINITY;
     for (uint32_t i = 0; i < row.n_candidates; ++i) {
         const llama_token id = row.candidates[i];
@@ -4636,15 +4637,18 @@ llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_samp
         if (pen && !plan.pen_before_bias) {
             apply_pen(id, logit);
         }
-        if (id == 0 && std::isnan(logit)) {
-            return id;
+        if (std::isnan(logit)) {
+            if (!skip_nan && id == 0) {
+                return id;
+            }
+            continue;
         }
-        if (logit > best || (logit == best && id < best_id)) {
+        if (best_id == LLAMA_TOKEN_NULL || logit > best || (logit == best && id < best_id)) {
             best = logit;
             best_id = id;
         }
     }
-    return best_id;
+    return best_id == LLAMA_TOKEN_NULL ? 0 : best_id;
 }
 
 float llama_sampler_chain_pure_temp(const struct llama_sampler * chain) {
