@@ -352,9 +352,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         const int32_t n_tokens = batch_in.size();
         for (int32_t k = 0; k < n_tokens; ++k) {
             const auto & t = batch_in.tokens[k];
-            const bool output = k == n_tokens - 1;
+            if (t.seq_id < 0) {
+                continue;
+            }
             if (t.id != LLAMA_TOKEN_NULL) {
-                const int32_t idx = batch.add(t.id, t.pos[0], t.seq_id, output);
+                const int32_t idx = batch.add(t.id, t.pos[0], t.seq_id, false);
                 if (t.embd.data) {
                     batch.set_embd(idx, t.embd);
                 }
@@ -371,13 +373,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     zeros_warned = true;
                 }
                 const llama_embd embd = same_width ? t.embd : llama_embd{ zeros.data(), 1, zeros.size() };
-                batch.add_embd(embd, t.pos.data(), t.seq_id, output);
+                batch.add_embd(embd, t.pos.data(), t.seq_id, false);
             }
         }
 
         if (batch.size() == 0) {
             return true;
         }
+        batch.set_output(batch.size() - 1, true);
 
         const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
 
@@ -753,8 +756,12 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
             }
             for (int32_t i = 0; i < n_tokens; ++i) {
                 float * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                const float * src = layer + (size_t) i * n_embd_tgt;
-                std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                if (batch_in.tokens[i].seq_id < 0) {
+                    std::fill_n(dst, n_embd_tgt, 0.0f);
+                } else {
+                    const float * src = layer + (size_t) i * n_embd_tgt;
+                    std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                }
             }
         }
 
@@ -1255,6 +1262,12 @@ protected:
     // in the batch, which the host copy of a micro-batch split by sequences does not keep.
     virtual bool feed_together() const { return true; }
 
+    void reset_feed(llama_seq_id seq_id) {
+        // The next feed must not append across a gap or use an invalid draft anchor.
+        llama_memory_seq_rm(llama_get_memory(params.ctx_dft), seq_id, -1, -1);
+        set_state(seq_id, {});
+    }
+
 public:
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
@@ -1333,33 +1346,35 @@ public:
         // The last decode's context rows are read when the draft is next used (settle), so the host does not wait for the
         // feed and samples the verified rows while the draft's device runs it. LLAMA_SPEC_FEED_WAIT_LEGACY=1: read them here
         static const bool feed_wait = ggml_env_switch("LLAMA_SPEC_FEED_WAIT_LEGACY");
-        std::vector<bool> fed(n_seq, false);
+        std::vector<bool> handled(n_seq, false);
         if (use_dev_features && !feed_per_seq && feed_together()) {
             std::vector<feed_span> spans;
             const auto flush = [&](bool last) {
                 if (spans.empty()) {
-                    return true;
+                    return;
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc == 1) {
                     // Leave these sequences for the per-sequence feed below.
                     spans.clear();
-                    return true;
-                }
-                if (rc != 0) {
-                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, sequences=%zu)\n",
-                            __func__, rc, (int) batch_inject.size(), spans.size());
-                    return false;
+                    return;
                 }
                 for (const auto & span : spans) {
-                    fed[span.seq_id] = true;
+                    handled[span.seq_id] = true;
+                    if (rc != 0) {
+                        reset_feed(span.seq_id);
+                    }
+                }
+                if (rc != 0) {
+                    LOG_WRN("%s: draft feed failed rc=%d; skipping %zu sequences\n", __func__, rc, spans.size());
+                    spans.clear();
+                    return;
                 }
                 feed_pending = std::move(spans);
                 spans.clear();
                 if (!last || feed_wait) {
                     settle();
                 }
-                return true;
             };
             batch_inject.clear();
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -1372,9 +1387,7 @@ public:
                     continue; // a prompt longer than a ubatch, or a pinned image: the loop below
                 }
                 if ((int32_t) batch_inject.size() + n_rows > n_ubatch) {
-                    if (!flush(false)) {
-                        return false;
-                    }
+                    flush(false);
                     batch_inject.clear();
                 }
                 spans.push_back({seq_id, (int32_t) batch_inject.size(), n_rows});
@@ -1385,13 +1398,11 @@ public:
                     batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                 }
             }
-            if (!flush(true)) {
-                return false;
-            }
+            flush(true);
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0 || fed[seq_id]) {
+            if (i_batch_beg[seq_id] < 0 || handled[seq_id]) {
                 continue;
             }
             settle(); // the loop below takes batch_inject
@@ -1439,17 +1450,10 @@ public:
                     }
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                if (rc == 1) {
-                    LOG_WRN("%s: draft KV pool full for seq_id=%d, skipping feed\n", __func__, seq_id);
-                    // The next feed must not append across a gap in this draft sequence.
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                    set_state(seq_id, {});
-                    break;
-                }
                 if (rc != 0) {
-                    LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                            __func__, rc, (int) n_chunk, (int) offset);
-                    return false;
+                    LOG_WRN("%s: draft feed failed rc=%d, skipping seq_id=%d\n", __func__, rc, seq_id);
+                    reset_feed(seq_id);
+                    break;
                 }
                 store_context_features(seq_id, 0, n_chunk);
             }
@@ -2884,9 +2888,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         batch.embd = embd;
         if (rc != 0) {
-            SPC_ERR("deferred llama_decode(ctx_dft) failed rc=%d (rows=%d)\n", (int) rc, (int) batch.n_tokens);
-            service.invalidate();
-            return false;
+            SPC_WRN("deferred draft feed failed rc=%d (rows=%d); continuing with target outputs\n", rc, batch.n_tokens);
+            llama_seq_id previous = -1;
+            for (int32_t i = 0; i < batch.n_tokens; ++i) {
+                const auto id = batch.seq_id[i][0];
+                if (id != previous) {
+                    llama_memory_seq_rm(mem_dft, id, -1, -1);
+                    set_state(id, {});
+                    previous = id;
+                }
+            }
         }
         return true;
     }
@@ -2931,13 +2942,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t n_tokens = batch_in.size();
 
         // remember the first and last batch index for each sequence
+        bool skipped_rows = false;
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
 
         for (int k = 0; k < n_tokens; ++k) {
             GGML_ASSERT(batch_in.tokens[k].seq_ids_extra.empty());
             const llama_seq_id seq_id = batch_in.tokens[k].seq_id;
-            if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            if (seq_id < 0) {
+                skipped_rows = true;
+                continue;
+            }
+            if (seq_id >= (llama_seq_id) n_seq) {
                 continue;
             }
             i_batch_end[seq_id] = k;
@@ -2951,10 +2967,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
-        // the device path: the target left this batch's rows in the store, and every row is of a tracked sequence
+        // Use the target's device rows for the tracked sequences.
         bool device = device_h && !is_mem_shared && !decode_only && llama_get_nextn_store_rows(ctx_tgt) == n_tokens;
         for (int k = 0; device && k < n_tokens; ++k) {
-            device = batch_in.tokens[k].seq_id >= 0 && batch_in.tokens[k].seq_id < (llama_seq_id) n_seq;
+            device = batch_in.tokens[k].seq_id < (llama_seq_id) n_seq;
         }
 
         // Defer ctx_dft catch-up for pure verification batches whose pos0 was already written by draft step 0.
@@ -2991,16 +3007,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!is_mem_shared && !defer_catchup) {
             common_batch_clear(batch);
 
-            if (decode_only) {
-                // only the rows of generating sequences enter the head, grouped per sequence (rows of a
-                // sequence are consecutive in batch_in); every row's embedding is the target's h of the
-                // row before it, the first row's the pending h from the previous call
+            if (decode_only || (skipped_rows && !device)) {
+                // Pack only the sequences being fed, keeping their original target feature indices.
                 const float * h_tgt = llama_get_embeddings_nextn(ctx_tgt);
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] < 0 || !generating[seq_id]) {
+                    if (i_batch_beg[seq_id] < 0 || (decode_only && !generating[seq_id])) {
                         continue;
                     }
-                    evict_to_window(seq_id, i_batch_end[seq_id] - i_batch_beg[seq_id] + 1);
+                    if (decode_only) {
+                        evict_to_window(seq_id, i_batch_end[seq_id] - i_batch_beg[seq_id] + 1);
+                    }
                     for (int k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
                         common_batch_add(batch, token_at(k), batch_in.tokens[k].pos[0], { seq_id }, 0);
                         const float * h = k == i_batch_beg[seq_id] ? h_before(seq_id, batch_in.tokens[k].pos[0]) : h_tgt + (size_t) (k - 1) * n_embd;
@@ -3008,10 +3024,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     }
                 }
             } else if (device) {
-            for (int k = 0; k < n_tokens; ++k) {
-                common_batch_add(batch, token_at(k), batch_in.tokens[k].pos[0], { batch_in.tokens[k].seq_id }, 0);
-            }
-
             // the target's rows stay where it wrote them: row k reads the target's row k - 1, a sequence's first row the
             // row before it (the kept row, or zeros), sent as a carry row
             llama_synchronize(ctx_tgt);
@@ -3036,7 +3048,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     device_carry.insert(device_carry.end(), h, h + n_embd);
                 }
             }
-            llama_set_nextn_h_rows(ctx_dft, device_src.data(), n_tokens, device_carry.data(), n_carry);
+            for (int k = 0; k < n_tokens; ++k) {
+                if (batch_in.tokens[k].seq_id >= 0) {
+                    device_src[batch.n_tokens] = device_src[k];
+                    common_batch_add(batch, token_at(k), batch_in.tokens[k].pos[0], { batch_in.tokens[k].seq_id }, 0);
+                }
+            }
+            llama_set_nextn_h_rows(ctx_dft, device_src.data(), batch.n_tokens, device_carry.data(), n_carry);
             } else {
             for (int k = 0; k < n_tokens; ++k) {
                 common_batch_add(batch, token_at(k), batch_in.tokens[k].pos[0], { batch_in.tokens[k].seq_id }, 0);

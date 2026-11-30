@@ -6668,7 +6668,7 @@ private:
                         if (slot.task->params.stream) {
                             if (slot.task->params.return_progress) {
                                 send_partial_response(slot, {}, true);
-                            } else if (!params_base.kv_unified) {
+                            } else {
                                 send_partial_response(slot, {}, false, true);
                             }
                         }
@@ -7163,6 +7163,7 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        bool decode_completed = false;
         queue_tasks.yield_to_queue([&]() {
             common_decode_trace::range trace_eval([&] {
                 return "stage=target_eval iteration=" + std::to_string(trace_id) +
@@ -7201,13 +7202,26 @@ private:
                     }
                 }
             }
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            ret = llama_process_with_status(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get(), &decode_completed);
+            if ((ret == 0 || (ret == -4 && decode_completed)) && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
 
-        if (ret != 0) {
+        bool has_survivors = true;
+        if (ret == -4 && decode_completed) {
+            // Healthy outputs and KV have committed. Keep their row indices for sampling and draft feeds.
+            fail_batch(off, batch.view.size(), ret);
+            prune_batch(off + batch.view.size());
+            has_survivors = false;
+            for (auto & row : batch.view.tokens) {
+                if (!slots[row.seq_id].is_processing()) {
+                    row.seq_id = -1;
+                } else {
+                    has_survivors = true;
+                }
+            }
+        } else if (ret != 0) {
             return ret;
         }
         metrics_post_decode(off, batch.view.size(), has_output);
@@ -7215,7 +7229,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && has_survivors) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 common_decode_trace::range trace_spec([&] {
@@ -7226,10 +7240,20 @@ private:
             });
 
             if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
-
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                SRV_WRN("%s", "draft feed failed; continuing with target outputs\n");
+                std::set<llama_seq_id> owners;
+                for (const auto & row : batch.view.tokens) {
+                    if (row.seq_id >= 0) {
+                        owners.insert(row.seq_id);
+                    }
+                }
+                const auto mem_dft = ctx_dft ? llama_get_memory(ctx_dft) : nullptr;
+                for (auto id : owners) {
+                    if (mem_dft && mem_dft != llama_get_memory(ctx_tgt)) {
+                        llama_memory_seq_rm(mem_dft, id, -1, -1);
+                    }
+                    common_speculative_set_state(spec.get(), id, {});
+                }
             }
         }
 

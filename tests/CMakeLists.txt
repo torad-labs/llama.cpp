@@ -560,7 +560,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-recurrent-state-async-glm5next-moe-gathered PROPERTIES
         FIXTURES_REQUIRED generate-models
-        ENVIRONMENT "LLAMA_GRAPH_ANY_SEQS=1"
+        ENVIRONMENT "LLAMA_GRAPH_ANY_SEQS=1;LLAMA_RS_FIXED_ROWS=0"
     )
     # a recurrent state copied through a spare row on the devices (LLAMA_RS_STAGE_ROWS); gathered: a decode takes the
     # first rows for its sequences, so the copied sequence's row moves
