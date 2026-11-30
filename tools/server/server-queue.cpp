@@ -653,15 +653,26 @@ void server_response_reader::post_tasks(std::vector<server_task> && tasks, const
     id_tasks = server_task::get_list_id(tasks);
     states.reserve(tasks.size());
     size_t index = 0;
-    const int id_request = tasks.empty() ? -1 : tasks.front().id;
+    size_t n_sampling = 0;
+    for (const auto & task : tasks) {
+        n_sampling += 1 + task.child_tasks.size();
+    }
+    // Only a streaming response made of several tasks needs them judged together under pool pressure: it has one
+    // body, so an error after any of them has written to it cannot be taken back.
+    const bool shared = n_sampling > 1 && !tasks.empty() &&
+        tasks.front().params.stream && tasks.front().need_sampling();
+    const int id_request = shared ? tasks.front().id : -1;
+    auto sent_tokens = shared ? std::make_shared<std::atomic<bool>>(false) : nullptr;
     for (auto & task : tasks) {
         task.index = index++;
         task.id_request = id_request;
+        task.response_sent_tokens = sent_tokens;
         states.push_back(task_result_state(session));
         // for child tasks
         for (auto & child_task : task.child_tasks) {
             child_task.index = index++;
             child_task.id_request = id_request;
+            child_task.response_sent_tokens = sent_tokens;
             states.push_back(task_result_state(session));
         }
     }

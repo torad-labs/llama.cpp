@@ -4350,6 +4350,9 @@ private:
     }
 
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress, bool is_begin = false) {
+        if (!is_progress && !is_begin && slot.task->response_sent_tokens) {
+            slot.task->response_sent_tokens->store(true); // this response's body now holds generated text
+        }
         auto res = std::make_unique<server_task_result_cmpl_partial>();
 
         res->id    = slot.task->id;
@@ -5776,11 +5779,6 @@ private:
         }
     }
 
-    // the client has read generated text: an error now would cut a stream it cannot simply retry
-    static bool has_streamed(const server_slot & slot) {
-        return slot.task->params.stream && slot.stats.n_gen > 0;
-    }
-
     // Cells a request may still take for its generated tokens, held back from admissions on a unified pool
     // [--kv-unified-growth-reserve]: the rest of n_predict, at most the reserve. A request that named no limit
     // (n_predict -1, a live transcription) reserves one row: reserving its whole context would let one such
@@ -5797,31 +5795,30 @@ private:
     // An error ends a whole HTTP response. It may be sent only to a request that has streamed nothing and shares
     // its response with no other task: every task after a request's first (its later prompts, its n_cmpl children)
     // and any task with a generating sibling is held or ended by length instead.
+    // An error may be sent to a request only when it cannot cut text already delivered. A response that is one
+    // object (anything not streaming, and every embedding, rerank or decision) takes an error in place of itself,
+    // so it always may. A streaming completion may not once it has sent a token, nor once any task of the same
+    // response has (the flag outlives the slot that sent it), and a response made of several tasks may not at
+    // all: a sibling can send its first token at any moment. Those are held, or ended by length.
+    bool can_fail(const server_slot & slot) const {
+        const auto & task = *slot.task;
+        if (!task.params.stream || !task.need_sampling()) {
+            return true;
+        }
+        if (slot.stats.n_gen > 0) {
+            return false;
+        }
+        if (task.response_sent_tokens && task.response_sent_tokens->load()) {
+            return false;
+        }
+        return task.id_request < 0;
+    }
+
     // the waiter cannot start until the slot it waits for has run: a child of its parent's task, or a request
     // taking a copy of another slot's prefix
     static bool waits_for(const server_slot & waiter, const server_slot & slot) {
         return waiter.task->id_parent == slot.task->id ||
             (waiter.prefix_source.slot == slot.id && waiter.prefix_source.task == slot.task->id);
-    }
-
-    bool can_fail(const server_slot & slot) const {
-        return !has_streamed(slot) && !request_shares_a_response(slot);
-    }
-
-    bool request_shares_a_response(const server_slot & slot) const {
-        if (slot.task->id_request < 0) {
-            return false;
-        }
-        if (slot.task->id_request != slot.task->id) {
-            return true;
-        }
-        for (const auto & other : slots) {
-            if (&other != &slot && other.is_processing() && other.task->id_request == slot.task->id_request &&
-                    other.stats.n_gen > 0) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // the newest admitting slot, or the newest stalled generator: one that has streamed no text before one that has
@@ -5834,8 +5831,10 @@ private:
             if (admitting ? slot.state == SLOT_STATE_GENERATING : !pool_stalled_tasks.count(slot.task->id)) {
                 continue;
             }
-            if (admitting && !can_fail(slot)) {
-                continue; // its response may have streamed tokens already: the batch is split or held instead
+            if (!can_fail(slot) && (admitting || slot.state != SLOT_STATE_GENERATING)) {
+                // its response cannot take an error, and only a generation can be ended by length instead:
+                // a prompt still being read is held, and the batch is split or retried around it
+                continue;
             }
             if (!newest || std::make_tuple(!can_fail(slot), slot.stats.t_launched, slot.task->id) >
                     std::make_tuple(!can_fail(*newest), newest->stats.t_launched, newest->task->id)) {
@@ -5898,6 +5897,12 @@ private:
         // Preparation failed before evaluation, so only the prompt's queued rows need to be undone.
         slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_removed);
         slot.spec_i_batch.clear();
+        if (slot.state == SLOT_STATE_DONE_PROMPT) {
+            // Its last prompt rows were taken back, so the prompt is unfinished again. A slot left in
+            // DONE_PROMPT only moves on when it has a row in the batch, and it has none now: the next pass has
+            // to queue these tokens again.
+            slot.state = SLOT_STATE_PROCESSING_PROMPT;
+        }
         prune_batch(off, slot.id);
     }
 
@@ -6429,8 +6434,8 @@ private:
                     wake_deferred_from_prompt_cache();
                 } else if (auto * victim = newest_slot(false)) {
                     if (!can_fail(*victim)) {
-                        // every stalled request has streamed text: end the newest where the pool ran out, as at the
-                        // end of its context, and let the idle purge take its cells on the retry
+                        // the newest stalled generation whose response cannot take an error: end it where the pool
+                        // ran out, as at the end of its context, and let the idle purge take its cells on the retry
                         SLT_WRN(*victim, "shared KV pool made no progress after retry; ending newest stream at the pool's capacity, n_gen = %d\n",
                                 (int) victim->stats.n_gen);
                         ++metrics.requests_truncated_pool_pressure_total;

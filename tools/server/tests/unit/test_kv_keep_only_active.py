@@ -699,6 +699,76 @@ def test_prefix_copy_recipient_is_not_charged_for_the_donor_prefix(monkeypatch):
     assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
 
 
+# A response's first prompt can finish and release its slot while a later prompt of the same response is still
+# being read. The response has delivered that text, so the later prompt must not be sent an error: the flag the
+# tasks of one response share outlives the slot that sent the tokens.
+def test_later_prompt_is_protected_after_its_sibling_released_the_slot():
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_slots = 3
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.prompt_step = 1  # read the long prompt a token at a time, so its sibling finishes first
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    hog = cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+        "prompt": tokens[:120], "id_slot": 2, "stream": True, "ignore_eos": True, "n_predict": 300,
+    }))
+    try:
+        assert next(hog)["stop"] is False
+        with requests.post(server.make_url("/completion"), stream=True, timeout=120, json={
+            "prompt": [tokens[:8], tokens[:400]], "n_predict": 8, "stream": True,
+            "ignore_eos": True, "cache_prompt": False,
+        }) as response:
+            assert response.status_code == 200
+            events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith(b"data: ")]
+            events = [ev for ev in events if ev is not None]
+        assert all("error" not in ev for ev in events), events[-1]
+        assert len([ev for ev in events if ev.get("stop")]) == 2
+    finally:
+        hog.close()
+
+
+# A response that is one object takes an error in place of itself, so pool pressure may refuse it as before. It
+# must never be held or ended like a stream: holding a prompt that has finished reading would leave its slot with
+# no row in the batch, and a final completion result sent for a task of another kind would abort the server.
+# (The same holds for embedding, rerank and decision responses, which never stream; no fixture serves both those
+# and generation, so the pressure here is driven against a non-streaming multi-prompt completion.)
+def test_one_object_response_survives_pool_pressure():
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_slots = 3
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    hog = cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+        "prompt": tokens[:400], "id_slot": 2, "stream": True, "ignore_eos": True, "n_predict": 100,
+    }))
+    try:
+        assert next(hog)["stop"] is False
+        res = server.make_request("POST", "/completion", data={
+            "prompt": [tokens[:200], tokens[:240]], "n_predict": 8, "ignore_eos": True, "cache_prompt": False,
+        })
+        # refused or served, never a hang and never a dead server
+        assert res.status_code in (200, 503), res.body
+        if res.status_code == 503:
+            assert res.body["error"]["type"] == "pool_pressure_error"
+        else:
+            assert len(res.body) == 2
+        final = list(hog)[-1]
+        assert final["stop"] is True
+    finally:
+        hog.close()
+    assert server.make_request("GET", "/health").status_code == 200
+
+
 # Sustained overload of a small pool: clients keep admitting long generations, more than the pool holds at once, and
 # retry each refusal. A request is refused only before its first token: none that has streamed text gets a
 # pool_pressure_error. With growth reserved at admission no generation is cut short either; with the legacy admission
