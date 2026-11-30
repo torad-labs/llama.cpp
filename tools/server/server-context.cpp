@@ -4816,10 +4816,10 @@ private:
         const int64_t t_start = ggml_time_us();
         int32_t staged = -1;
         if (llama_state_staged_rows(ctx_tgt) > 0) {
-            const size_t size = llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            const llama_state_seq_plan_ptr plan(llama_state_seq_plan_init(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+            const size_t size = llama_state_seq_plan_size(plan.get());
             cur.data_tgt.resize(size);
-            const size_t n = llama_state_seq_get_data_staged(ctx_tgt, cur.data_tgt.data(), size, slot.id,
-                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, &staged);
+            const size_t n = plan ? llama_state_seq_get_data_plan_staged(ctx_tgt, plan.get(), cur.data_tgt.data(), size, &staged) : 0;
             if (n != size) {
                 GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", size, n);
             }
@@ -5059,8 +5059,11 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            const llama_state_seq_plan_ptr plan(llama_state_seq_plan_init(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+            data_dft.resize(llama_state_seq_plan_size(plan.get()));
+            if (plan) {
+                llama_state_seq_get_data_plan(ctx_dft, plan.get(), data_dft.data(), data_dft.size(), false);
+            }
         }
         common_speculative_get_state(spec.get(), slot.id, data_spec);
         return append_slot_draft(filepath, slot, data_dft, data_spec, n_written);

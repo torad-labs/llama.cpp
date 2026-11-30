@@ -2743,11 +2743,12 @@ void common_prompt_checkpoint::update_tgt(
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+    const llama_state_seq_plan_ptr plan(llama_state_seq_plan_init(ctx, seq_id, flags));
+    const size_t ckpt_size = llama_state_seq_plan_size(plan.get());
 
     data_tgt.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+    const size_t n = plan ? llama_state_seq_get_data_plan(ctx, plan.get(), data_tgt.data(), ckpt_size, false) : 0;
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
@@ -2761,11 +2762,12 @@ void common_prompt_checkpoint::update_dft(
         return;
     }
 
-    const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+    const llama_state_seq_plan_ptr plan(llama_state_seq_plan_init(ctx, seq_id, flags));
+    const size_t ckpt_size = llama_state_seq_plan_size(plan.get());
 
     data_dft.resize(ckpt_size);
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_dft.data(), ckpt_size, seq_id, flags);
+    const size_t n = plan ? llama_state_seq_get_data_plan(ctx, plan.get(), data_dft.data(), ckpt_size, false) : 0;
     if (n != ckpt_size) {
         GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
     }
