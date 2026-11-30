@@ -89,6 +89,7 @@ GGML_API void                  ggml_gallocr_shared_set_size(ggml_gallocr_shared_
 GGML_API size_t                ggml_gallocr_shared_get_size(ggml_gallocr_shared_t shared, ggml_backend_buffer_type_t buft);
 // before the allocator's first reserve; shared may be NULL (the allocator's own buffers, the default)
 GGML_API void                  ggml_gallocr_set_shared(ggml_gallocr_t galloc, ggml_gallocr_shared_t shared);
+GGML_API void                  ggml_gallocr_set_shared_only(ggml_gallocr_t galloc, bool shared_only);
 // true when the allocator's buffer is the shared one
 GGML_API bool                  ggml_gallocr_buffer_is_shared(ggml_gallocr_t galloc, int buffer_id);
 

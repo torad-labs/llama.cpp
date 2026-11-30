@@ -201,6 +201,47 @@ bool common_speculative_are_compatible(
 
 using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
 
+// what made a draft settle the context rows its last feed left pending
+enum spec_settle_trigger { SPEC_SETTLE_NEXT_FEED, SPEC_SETTLE_FLUSH, SPEC_SETTLE_LEGACY_WAIT, SPEC_SETTLE_FALLBACK, SPEC_SETTLE_DRAFT,
+                           SPEC_SETTLE_STATE_GET, SPEC_SETTLE_STATE_SET, SPEC_SETTLE_COUNT };
+
+// why a sequence was fed alone and not in the grouped feed
+enum spec_feed_fallback { SPEC_FEED_FORCED, SPEC_FEED_NO_DEV_FEATURES, SPEC_FEED_NO_ROW_ORDER, SPEC_FEED_PHYSICAL_LIMIT,
+                          SPEC_FEED_LOGICAL_LIMIT, SPEC_FEED_FALLBACK_COUNT };
+
+// ledger slots of the draft feed routing, made once (all -1 when the ledger is off)
+struct spec_feed_ledger {
+    int group_calls, group_rows, group_spans, pinned_skips, call_device, call_host;
+    int fallback[SPEC_FEED_FALLBACK_COUNT];
+    int settled[SPEC_SETTLE_COUNT];
+
+    static const spec_feed_ledger & get() {
+        static const spec_feed_ledger l = [] {
+            spec_feed_ledger r;
+            r.group_calls  = ggml_ledger_slot("spec.feed.group_calls");
+            r.group_rows   = ggml_ledger_slot("spec.feed.group_rows");
+            r.group_spans  = ggml_ledger_slot("spec.feed.group_spans");
+            r.pinned_skips = ggml_ledger_slot("spec.feed.pinned_skips");
+            r.call_device  = ggml_ledger_slot("spec.feed.fallback_calls.device");
+            r.call_host    = ggml_ledger_slot("spec.feed.fallback_calls.host");
+            r.fallback[SPEC_FEED_FORCED]          = ggml_ledger_slot("spec.feed.fallback_sequences.forced");
+            r.fallback[SPEC_FEED_NO_DEV_FEATURES] = ggml_ledger_slot("spec.feed.fallback_sequences.no_dev_features");
+            r.fallback[SPEC_FEED_NO_ROW_ORDER]    = ggml_ledger_slot("spec.feed.fallback_sequences.no_row_order");
+            r.fallback[SPEC_FEED_PHYSICAL_LIMIT]  = ggml_ledger_slot("spec.feed.fallback_sequences.physical_limit");
+            r.fallback[SPEC_FEED_LOGICAL_LIMIT]   = ggml_ledger_slot("spec.feed.fallback_sequences.logical_limit");
+            r.settled[SPEC_SETTLE_NEXT_FEED]   = ggml_ledger_slot("spec.feed.settled_spans.next_feed");
+            r.settled[SPEC_SETTLE_FLUSH]       = ggml_ledger_slot("spec.feed.settled_spans.flush");
+            r.settled[SPEC_SETTLE_LEGACY_WAIT] = ggml_ledger_slot("spec.feed.settled_spans.legacy_wait");
+            r.settled[SPEC_SETTLE_FALLBACK]    = ggml_ledger_slot("spec.feed.settled_spans.fallback");
+            r.settled[SPEC_SETTLE_DRAFT]       = ggml_ledger_slot("spec.feed.settled_spans.draft");
+            r.settled[SPEC_SETTLE_STATE_GET]   = ggml_ledger_slot("spec.feed.settled_spans.state_get");
+            r.settled[SPEC_SETTLE_STATE_SET]   = ggml_ledger_slot("spec.feed.settled_spans.state_set");
+            return r;
+        }();
+        return l;
+    }
+};
+
 // state of an implementation of speculative decoding
 //
 // each implementation has a unique type and a state that is implementation-specific
@@ -249,7 +290,7 @@ struct common_speculative_impl {
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
 
     // finish what process() left running, before the state it writes is read or changed
-    virtual void settle() {}
+    virtual void settle(spec_settle_trigger /*why*/) {}
 
     // flush deferred post-acceptance catch-up work; default: nothing deferred
     virtual bool flush() { return true; }
@@ -1252,7 +1293,10 @@ protected:
     std::vector<feed_span> feed_pending;
 
 public:
-    void settle() override {
+    void settle(spec_settle_trigger why) override {
+        if (!feed_pending.empty()) {
+            ggml_ledger_add(spec_feed_ledger::get().settled[why], (int64_t) feed_pending.size());
+        }
         for (const auto & sp : feed_pending) {
             store_context_features(sp.seq_id, sp.first, sp.n_rows);
         }
@@ -1305,7 +1349,7 @@ public:
     }
 
     bool process(const common_batch & batch_in) override {
-        settle();
+        settle(SPEC_SETTLE_NEXT_FEED);
 
         if (batch_in.size() <= 0) {
             return true;
@@ -1342,15 +1386,21 @@ public:
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
-        // A decode step's rows from the device buffer: every sequence whose rows fit one draft ubatch is fed in one
+        // A decode step's rows from the device buffer: every sequence whose rows fit the draft feed limit is fed in one
         // decode with the others, then each one's context rows are read from it. A decode a sequence made 23 decodes and
         // 23 waits a step at 23 sessions. LLAMA_SPEC_FEED_PER_SEQ_LEGACY=1: one decode a sequence
         static const bool feed_per_seq = ggml_env_switch("LLAMA_SPEC_FEED_PER_SEQ_LEGACY");
         // The last decode's context rows are read when the draft is next used (settle), so the host does not wait for the
         // feed and samples the verified rows while the draft's device runs it. LLAMA_SPEC_FEED_WAIT_LEGACY=1: read them here
         static const bool feed_wait = ggml_env_switch("LLAMA_SPEC_FEED_WAIT_LEGACY");
+        const spec_feed_ledger & ledger = spec_feed_ledger::get();
         std::vector<bool> handled(n_seq, false);
+        spec_feed_fallback why_alone = feed_per_seq ? SPEC_FEED_FORCED : !use_dev_features ? SPEC_FEED_NO_DEV_FEATURES :
+                                       !feed_together() ? SPEC_FEED_NO_ROW_ORDER : SPEC_FEED_PHYSICAL_LIMIT;
         if (use_dev_features && !feed_per_seq && feed_together()) {
+            const bool chunked = llama_supports_chunked_draft_feed(ctx_dft);
+            const int32_t n_feed_max = chunked ? std::max(n_ubatch, (int32_t) llama_n_batch(ctx_dft)) : n_ubatch;
+            why_alone = chunked ? SPEC_FEED_LOGICAL_LIMIT : SPEC_FEED_PHYSICAL_LIMIT;
             std::vector<feed_span> spans;
             const auto flush = [&](bool last) {
                 if (spans.empty()) {
@@ -1373,10 +1423,13 @@ public:
                     spans.clear();
                     return;
                 }
+                ggml_ledger_add(ledger.group_calls, 1);
+                ggml_ledger_add(ledger.group_rows, (int64_t) batch_inject.size());
+                ggml_ledger_add(ledger.group_spans, (int64_t) spans.size());
                 feed_pending = std::move(spans);
                 spans.clear();
                 if (!last || feed_wait) {
-                    settle();
+                    settle(last ? SPEC_SETTLE_LEGACY_WAIT : SPEC_SETTLE_FLUSH);
                 }
             };
             batch_inject.clear();
@@ -1386,10 +1439,10 @@ public:
                 }
                 const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
                 const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
-                if (n_rows > n_ubatch || (has_embeddings && n_rows > 1 && pos_pinned)) {
-                    continue; // a prompt longer than a ubatch, or a pinned image: the loop below
+                if (n_rows > n_feed_max || (has_embeddings && n_rows > 1 && pos_pinned)) {
+                    continue; // a prompt longer than the draft batch, or a pinned image: the loop below
                 }
-                if ((int32_t) batch_inject.size() + n_rows > n_ubatch) {
+                if ((int32_t) batch_inject.size() + n_rows > n_feed_max) {
                     flush(false);
                     batch_inject.clear();
                 }
@@ -1408,15 +1461,17 @@ public:
             if (i_batch_beg[seq_id] < 0 || handled[seq_id]) {
                 continue;
             }
-            settle(); // the loop below takes batch_inject
+            settle(SPEC_SETTLE_FALLBACK); // the loop below takes batch_inject
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
             // cache cannot free cells for it - skip it, the draft can jump over the gap
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
+                ggml_ledger_add(ledger.pinned_skips, n_rows);
                 continue;
             }
+            ggml_ledger_add(ledger.fallback[why_alone], n_rows);
 
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
@@ -1458,6 +1513,7 @@ public:
                     reset_feed(seq_id);
                     break;
                 }
+                ggml_ledger_add(use_dev_features ? ledger.call_device : ledger.call_host, n_chunk);
                 store_context_features(seq_id, 0, n_chunk);
             }
         }
@@ -3505,7 +3561,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
-    void settle() override {
+    void settle(spec_settle_trigger /*why*/) override {
         GGML_ASSERT(flush());
     }
 
@@ -5306,8 +5362,8 @@ void common_speculative_sample_and_accept_batch(
         for (size_t i = next.fetch_add(1); i < seqs.size(); i = next.fetch_add(1)) {
             auto & seq = seqs[i];
             try {
-                GGML_ASSERT(seq.rows.size() == seq.draft->size() + 1 && "a sequence has one row more than its draft");
                 const size_t n_check = common_speculative_n_check(seq.draft->size(), seq.n_remaining);
+                GGML_ASSERT(seq.rows.size() >= n_check + 1 && "a sequence needs one row more than it checks");
                 if (seq.draft_q && n_check == seq.draft->size()) {
                     seq.accepted = common_sampler_sample_and_accept_n_rejection(seq.smpl, vocab, seq.rows.data(), *seq.draft, *seq.draft_q);
                 } else if (seq.draft_q) {
@@ -5669,7 +5725,7 @@ void common_speculative_draft(common_speculative * spec) {
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
-            impl->settle();
+            impl->settle(SPEC_SETTLE_DRAFT);
             impl->draft(dparams);
             impl->n_call_draft++;
         }
@@ -5777,7 +5833,7 @@ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id
     }
 
     for (auto & impl : spec->impls) {
-        impl->settle();
+        impl->settle(SPEC_SETTLE_STATE_GET);
         if (impl->get_state(seq_id, data)) {
             return true;
         }
@@ -5792,7 +5848,7 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
     }
 
     for (auto & impl : spec->impls) {
-        impl->settle();
+        impl->settle(SPEC_SETTLE_STATE_SET);
         impl->set_state(seq_id, data);
     }
 }

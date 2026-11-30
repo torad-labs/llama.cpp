@@ -97,6 +97,28 @@ void server_queue::defer(server_task && task) {
     condition_tasks.notify_one();
 }
 
+void server_queue::wake_deferred_save(const server_save_key & key) {
+    std::unique_lock<std::mutex> lock(mutex_tasks);
+    for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end();) {
+        if (!(it->wait_save && *it->wait_save == key) && !it->wait_save_credit) {
+            ++it;
+            continue;
+        }
+        it->wait_save.reset();
+        it->wait_save_credit = false;
+        queue_tasks.push_back(std::move(*it));
+        it = queue_tasks_deferred.erase(it);
+    }
+}
+
+void server_queue::notify_state_copy() {
+    {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        state_copy_ready = true;
+    }
+    condition_tasks.notify_all();
+}
+
 int server_queue::get_new_id() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     int new_id = id++;
@@ -129,7 +151,7 @@ bool server_queue::pop_deferred_task(
         auto chosen = queue_tasks_deferred.end();
         auto first_any = queue_tasks_deferred.end();
         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
-            if (skip_ids != nullptr && skip_ids->count(it->id) > 0) {
+            if (it->wait_save || it->wait_save_credit || (skip_ids && skip_ids->count(it->id) > 0)) {
                 continue;
             }
             if (it->is_parent() && n_ready_slots < 1 + it->child_tasks.size()) {
@@ -370,7 +392,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             return false;
         }
         int64_t now = ggml_time_ms();
-        return (now - time_last_task) >= idle_sleep_ms;
+        return now - time_last_task >= idle_sleep_ms && (!callback_can_sleep || callback_can_sleep());
     };
 
     while (true) {
@@ -396,7 +418,8 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
         QUE_DBG("%s", "waiting for new tasks\n");
         while (true) {
             std::unique_lock<std::mutex> lock(mutex_tasks);
-            if (!running || !queue_tasks.empty()) {
+            if (!running || !queue_tasks.empty() || state_copy_ready) {
+                state_copy_ready = false;
                 break; // go back to process new tasks or terminate
             }
 
@@ -436,9 +459,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                     wait_time = std::min(wait_time, std::chrono::microseconds(until_update));
                 }
                 bool res = condition_tasks.wait_for(lock, wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return !queue_tasks.empty() || state_copy_ready || !running;
                 });
                 if (res || (update_deadline_us != 0 && ggml_time_us() >= update_deadline_us)) {
+                    state_copy_ready = false;
                     break;
                 }
             }

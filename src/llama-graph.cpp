@@ -75,34 +75,38 @@ static ggml_tensor * build_attn_inp_kq_mask(
     return res;
 }
 
-static bool can_reuse_kq_mask(
+static std::optional<graph_miss_reason> kq_mask_error(
         ggml_tensor * kq_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams, bool swa) {
     const auto n_kv     = mctx->get_n_kv();
     const auto n_tokens = ubatch.n_tokens;
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
-    bool res = true;
+    if ((kq_mask->type == GGML_TYPE_I16 ? 16*kq_mask->ne[0] : kq_mask->ne[0]) != n_kv) {
+        return swa ? graph_miss_reason::kv_extent_swa : graph_miss_reason::kv_extent_base;
+    }
+    if (kq_mask->ne[1] != n_tokens/n_stream || kq_mask->ne[2] != 1 || kq_mask->ne[3] != n_stream) {
+        return graph_miss_reason::mask_layout;
+    }
+    return {};
+}
 
-    res &= ((kq_mask->type == GGML_TYPE_I16 ? 16*kq_mask->ne[0] : kq_mask->ne[0]) == n_kv);
-    res &= (kq_mask->ne[1] == n_tokens/n_stream);
-    res &= (kq_mask->ne[2] == 1);
-    res &= (kq_mask->ne[3] == n_stream);
-
-    return res;
+static bool can_reuse_kq_mask(ggml_tensor * kq_mask, const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    return !kq_mask_error(kq_mask, mctx, ubatch, cparams, false);
 }
 
 // For a mask built by build_attn_inp_attn_mask only: it holds a mask to the layout the step would be built with, rows
 // or none. An input whose mask is always built without rows (build_attn_inp_kq_mask: the K-only, MSA, indexer and
 // iSWA inputs and the hybrids over them) checks its raw mask with can_reuse_kq_mask. Upstream v1.0.0 checks those
 // here too, and with rows enabled on a unified cache none of their graphs is ever reused
-static bool can_reuse_attn_mask(
+static std::optional<graph_miss_reason> attn_mask_error(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
-        const llama_cparams & cparams) {
+        const llama_cparams & cparams, bool swa) {
     const uint32_t n_kv_rows = cparams.fused_kv_rows ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
@@ -112,22 +116,26 @@ static bool can_reuse_attn_mask(
 
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
-        return false;
+        return graph_miss_reason::mask_layout;
     }
 
     if (!use_rows) {
-        return can_reuse_kq_mask(attn_mask.raw, mctx, ubatch, cparams);
+        return kq_mask_error(attn_mask.raw, mctx, ubatch, cparams, swa);
     }
 
-    bool res = true;
-    res &= attn_mask.n_kv == mctx->get_n_kv();
-    res &= attn_mask.rows->ne[0] == n_kv_rows;
-    res &= attn_mask.rows->ne[1] == n_slices;
-    res &= attn_mask.raw->ne[0] == n_kv_rows;
-    res &= attn_mask.raw->ne[1] == n_tokens/n_slices;
-    res &= attn_mask.raw->ne[3] == n_slices;
+    if (attn_mask.n_kv != mctx->get_n_kv()) {
+        return swa ? graph_miss_reason::kv_extent_swa : graph_miss_reason::kv_extent_base;
+    }
+    if (attn_mask.rows->ne[0] != n_kv_rows || attn_mask.rows->ne[1] != n_slices ||
+            attn_mask.raw->ne[0] != n_kv_rows || attn_mask.raw->ne[1] != n_tokens/n_slices || attn_mask.raw->ne[3] != n_slices) {
+        return graph_miss_reason::mask_layout;
+    }
+    return {};
+}
 
-    return res;
+static bool can_reuse_attn_mask(const llm_attn_mask & mask, const llama_kv_cache_context * mctx,
+        const llama_ubatch & ubatch, const llama_cparams & cparams) {
+    return !attn_mask_error(mask, mctx, ubatch, cparams, false);
 }
 
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
@@ -728,7 +736,7 @@ void llm_graph_input_rs::set_input_rs(const llama_memory_recurrent_context * mct
     }
 }
 
-bool llm_graph_input_rs::can_reuse_rs(const llama_memory_recurrent_context * mctx_cur, const llm_graph_params & params) {
+std::optional<graph_miss_reason> llm_graph_input_rs::reuse_error_rs(const llama_memory_recurrent_context * mctx_cur, const llm_graph_params & params) {
     const int64_t n_write = s_write_rows ?
         std::min<int64_t>(params.ubatch.n_seq_tokens, s_write_K) * params.ubatch.n_seqs : 0;
 
@@ -750,19 +758,22 @@ bool llm_graph_input_rs::can_reuse_rs(const llama_memory_recurrent_context * mct
                 mctx_cur->get_n_rs(), params.ubatch.n_seq_tokens, params.ubatch.n_seqs);
     }
 
-    return res;
+    if (!ok_copy || !ok_main || !ok_write) { return graph_miss_reason::recurrent_extent; }
+    if (!ok_head) { return graph_miss_reason::recurrent_head; }
+    if (!ok_rs_z) { return graph_miss_reason::recurrent_zero; }
+    return {};
 }
 
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     set_input_rs(mctx, ubatch);
 }
 
-bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+std::optional<graph_miss_reason> llm_graph_input_rs::reuse_error(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
     this->mctx = mctx;
 
-    return can_reuse_rs(mctx, params);
+    return reuse_error_rs(mctx, params);
 }
 
 void llm_graph_input_cross_embd::set_input(const llama_ubatch * ubatch) {
@@ -1116,88 +1127,66 @@ bool llm_graph_input_kpool::shapes_match(const llm_graph_input_kpool_dims & dims
     return res;
 }
 
-bool llm_graph_input_kpool::can_reuse(const llm_graph_params & params) {
+std::optional<graph_miss_reason> llm_graph_input_kpool::reuse_error(const llm_graph_params & params) {
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_context *>(params.mctx);
 
     mctx_attn = mctx_hyb->get_attn();
     mctx_idx  = mctx_hyb->get_idx();
 
     if (mctx_attn == nullptr || mctx_idx == nullptr) {
-        return false;
+        return graph_miss_reason::input_binding;
     }
 
     draft = params.cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? mctx_hyb->get_mtp_index() : nullptr;
 
-    // GGML_GRAPH_TRACE=1 names the condition that turned the kept graph down, under the reject line of its result
-    static const bool trace = ggml_env_switch("GGML_GRAPH_TRACE");
-    const auto no = [&](const char * why) {
-        // rare next to a step, so the name is looked up each time: the rows of the ubatch the kept graph refused
-        ggml_ledger_add(ggml_ledger_slot_of("graph.kept.reject.kpool", why), params.ubatch.n_tokens);
-        if (trace) {
-            LLAMA_LOG_INFO("graph_trace layer=llama event=kpool_reject why=%s rows=%u seqs=%u draft=%d\n",
-                    why, params.ubatch.n_tokens, params.ubatch.n_seqs_unq, draft != nullptr);
-        }
-        return false;
-    };
-
     // a unified pool's ubatch that can take a stream a sequence takes it, and one that no longer can leaves it
     std::vector<llama_seq_id> seqs;
     const bool shared_now = pool_cells != nullptr && shared_streams(mctx_attn, params.ubatch, params.cparams, params.model->hparams, kpool, seqs);
-    if (shared_now != shared) return no(shared ? "streams_lost" : "streams_gained");
+    if (shared_now != shared) return graph_miss_reason::kpool_streams;
     if (shared && seqs != resident_seqs) {
         // the bank holds every sequence's table and the streams' rows are this ubatch's (set_input): with as many
         // streams, the graph is another set's too
-        if (!params.any_seqs || seqs.size() != resident_seqs.size()) return no("stream_seqs");
+        if (!params.any_seqs || seqs.size() != resident_seqs.size()) return graph_miss_reason::kpool_streams;
         resident_seqs = seqs;
     }
 
     const auto dims = current_dims(mctx_attn, params.ubatch, params.cparams, params.model->hparams, kpool, shared);
     const bool reuse_selection = dims.scoring && !dims.rebuild && draft && draft->can_reuse(params.ubatch, dims.n_kv, kpool*dims.n_dump, kpool);
-    if ((draft_top_k != nullptr) != reuse_selection) return no(reuse_selection ? "selection_gained" : "selection_lost");
+    if ((draft_top_k != nullptr) != reuse_selection) return graph_miss_reason::kpool_selection;
     if (!draft_rows.empty()) {
-        if (draft_rows.size() != params.ubatch.n_tokens) return no("selection_rows");
+        if (draft_rows.size() != params.ubatch.n_tokens) return graph_miss_reason::kpool_selection;
         // one bank's rows are read by their slots, which set_input takes from the ubatch (draft_ids): the graph is then
         // another set's too, while every sequence's selection is in that bank
         const bool any_seqs = params.any_seqs && draft_ids != nullptr;
         for (uint32_t i = 0; i < params.ubatch.n_tokens; ++i) {
             const llama_seq_id seq = params.ubatch.seq_id[i][0];
-            if (draft_rows[i] != draft->backend_row(seq)) return no("selection_store");
+            if (draft_rows[i] != draft->backend_row(seq)) return graph_miss_reason::kpool_selection;
             if (draft_seqs[i] != seq) {
-                if (!any_seqs) return no("selection_seqs");
+                if (!any_seqs) return graph_miss_reason::kpool_selection;
                 draft_seqs[i] = seq;
             }
         }
     }
     if (resident_table) {
         if (resident_seqs.empty()) {
-            if (params.ubatch.n_seqs_unq != 1 || params.ubatch.seq_id_unq[0] != resident_seq) return no("resident_seq");
+            if (params.ubatch.n_seqs_unq != 1 || params.ubatch.seq_id_unq[0] != resident_seq) return graph_miss_reason::kpool_resident;
         } else if (!shared && (params.ubatch.n_seqs_unq != resident_seqs.size() ||
                 !std::equal(resident_seqs.begin(), resident_seqs.end(), params.ubatch.seq_id_unq))) {
-            return no("resident_seqs");
+            return graph_miss_reason::kpool_resident;
         }
         auto & views = mctx_attn->get_kv()->get_kpool_views();
         views.begin();
         for (uint32_t s = 0; s < params.ubatch.n_seqs_unq; ++s) {
             const auto seq = params.ubatch.seq_id_unq[s];
-            if (!views.serve(mctx_attn->get_kv()->get_cells(seq), seq, kpool, dims.n_kv, dims.n_pools)) return no("view");
+            if (!views.serve(mctx_attn->get_kv()->get_cells(seq), seq, kpool, dims.n_kv, dims.n_pools)) return graph_miss_reason::kpool_view;
         }
     }
     sched = params.sched;
 
-    if (shapes_match(dims, *this)) {
-        return true;
+    if (!shapes_match(dims, *this)) {
+        return graph_miss_reason::kpool_layout;
     }
-    if (trace) {
-        LLAMA_LOG_INFO("graph_trace layer=llama event=kpool_reject why=dims rows=%u seqs=%u draft=%d "
-                "now=kv:%lld,pools:%lld,dump:%lld,new:%lld,tail:%lld,rebuild:%d,scoring:%d,streams:%lld "
-                "kept=cells:%lld,sel:%lld,new:%lld,tail:%lld,rebuild:%d\n",
-                params.ubatch.n_tokens, params.ubatch.n_seqs_unq, draft != nullptr,
-                (long long) dims.n_kv, (long long) dims.n_pools, (long long) dims.n_dump, (long long) dims.n_new_max,
-                (long long) dims.n_tail, dims.rebuild, dims.scoring, (long long) dims.n_stream,
-                (long long) (pool_cells ? pool_cells->ne[0] : 0), (long long) (sel_mask ? sel_mask->ne[0] : 0),
-                (long long) n_new_max, (long long) n_tail, rebuild);
-    }
-    return false;
+    return {};
 }
 
 llm_graph_input_attn_kv_msa::llm_graph_input_attn_kv_msa(
@@ -1330,42 +1319,43 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn, sched);
 }
 
-bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
+std::optional<graph_miss_reason> llm_graph_input_attn_kv_iswa::reuse_error(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
     this->sched = params.sched;
 
-    bool res = true;
+    std::optional<graph_miss_reason> first;
+    const auto check = [&](std::optional<graph_miss_reason> error) {
+        if (!first) { first = error; }
+    };
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
-        res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
-      //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        if (!(self_k_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
-    res &= (self_hot_k_idxs != nullptr) == mctx->get_base()->has_kv_mixed();
+    if (!((self_hot_k_idxs != nullptr) == mctx->get_base()->has_kv_mixed())) { check(graph_miss_reason::kv_indices); }
     if (self_hot_k_idxs && self_hot_k_idxs->buffer) {
-        res &= self_hot_k_idxs->ne[0] == params.ubatch.n_tokens;
+        if (!(self_hot_k_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
     if (self_hot_v_idxs && self_hot_v_idxs->buffer) {
-        res &= self_hot_v_idxs->ne[0] == params.ubatch.n_tokens;
+        if (!(self_hot_v_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
 
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
-        res &= can_reuse_attn_mask(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams);
+        check(attn_mask_error(self_attn_mask, mctx->get_base(), params.ubatch, params.cparams, false));
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
-        res &= self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
-      //res &= self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        if (!(self_k_idxs_swa->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
 
     if (self_attn_mask_swa.raw && self_attn_mask_swa.raw->buffer) {
-        res &= can_reuse_attn_mask(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams);
+        check(attn_mask_error(self_attn_mask_swa, mctx->get_swa(), params.ubatch, params.cparams, true));
     }
 
-    return res;
+    return first;
 }
 
 void llm_graph_input_attn_kv_iswa::input_lost() {
@@ -1873,42 +1863,43 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     inp_rs->set_input_rs(mctx->get_recr(), ubatch);
 }
 
-bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
+std::optional<graph_miss_reason> llm_graph_input_mem_hybrid_iswa::reuse_error(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_memory_hybrid_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
     this->sched = params.sched;
 
-    bool res = true;
+    std::optional<graph_miss_reason> first;
+    const auto check = [&](std::optional<graph_miss_reason> error) {
+        if (!first) { first = error; }
+    };
 
     const auto * attn_ctx = mctx->get_attn();
 
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
-        res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
-      //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        if (!(inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
-    res &= (inp_attn->self_hot_k_idxs != nullptr) == attn_ctx->get_base()->has_kv_mixed();
+    if (!((inp_attn->self_hot_k_idxs != nullptr) == attn_ctx->get_base()->has_kv_mixed())) { check(graph_miss_reason::kv_indices); }
     if (inp_attn->self_hot_k_idxs && inp_attn->self_hot_k_idxs->buffer) {
-        res &= inp_attn->self_hot_k_idxs->ne[0] == params.ubatch.n_tokens;
+        if (!(inp_attn->self_hot_k_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
     if (inp_attn->self_hot_v_idxs && inp_attn->self_hot_v_idxs->buffer) {
-        res &= inp_attn->self_hot_v_idxs->ne[0] == params.ubatch.n_tokens;
+        if (!(inp_attn->self_hot_v_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
 
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams);
+    check(kq_mask_error(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams, false));
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
-        res &= inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens;
-      //res &= inp_attn->self_v_idxs_swa->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+        if (!(inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
 
-    res &= can_reuse_kq_mask(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams);
+    check(kq_mask_error(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams, true));
 
-    res &= inp_rs->can_reuse_rs(mctx->get_recr(), params);
+    check(inp_rs->reuse_error_rs(mctx->get_recr(), params));
 
-    return res;
+    return first;
 }
 
 void llm_graph_input_mem_hybrid_iswa::input_lost() {
@@ -2002,6 +1993,7 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    inkling_mask[0] = inkling_mask[1] = -1;
     t_mtp_index   = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
@@ -2127,51 +2119,76 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
 }
 
-bool llm_graph_result::can_reuse(const llm_graph_params & params) {
-    static const bool trace = ggml_env_switch("GGML_GRAPH_TRACE");
-    static const bool ledger = ggml_ledger_on();
-    const char * reason = nullptr;
-    if (!this->params.allow_reuse(params, trace || ledger ? &reason : nullptr)) {
-        ggml_ledger_add(ggml_ledger_slot_of("graph.kept.reject", reason), params.ubatch.n_tokens);
-        if (trace) {
-            LLAMA_LOG_INFO("graph_trace layer=llama event=reject result=%p uid=%llu reason=%s rows=%u next_rows=%u\n",
-                (void *) this, (unsigned long long) gf->uid, reason, this->params.ubatch.n_tokens, params.ubatch.n_tokens);
-        }
-        if (debug > 1) {
-            LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
-        }
+const char * graph_miss_reason_name(graph_miss_reason reason) {
+    static constexpr const char * names[] = {
+        "no_shape",
+        "ineligible",
+        "reuse_disabled",
+        "ubatch_shape",
+        "input_kind",
+        "sequence_lifetime",
+        "sequence_ids",
+        "output_count",
+        "device_count",
+        "device_row_ownership",
+        "sampler_identity",
+        "sampler_batch_lifetime",
+        "sampler_output_ownership",
+        "nextn_layer",
+        "nextn_store",
+        "loop_passes",
+        "context_parameters",
+        "feature_dst",
+        "feature_src",
+        "nextn_dst",
+        "nextn_src",
+        "model_bindings",
+        "input_binding",
+        "kv_indices",
+        "kv_extent_base",
+        "kv_extent_swa",
+        "mask_layout",
+        "recurrent_extent",
+        "recurrent_head",
+        "recurrent_zero",
+        "position_layout",
+        "position_planes",
+        "inkling_mask_kind",
+        "kv_runs",
+        "prune_layout",
+        "tau_mode",
+        "draft_output_layout",
+        "kpool_streams",
+        "kpool_selection",
+        "kpool_resident",
+        "kpool_view",
+        "kpool_layout",
+    };
+    static_assert(sizeof(names)/sizeof(names[0]) == size_t(graph_miss_reason::count));
+    return names[size_t(reason)];
+}
 
-        return false;
+std::optional<graph_miss_reason> llm_graph_result::reuse_error(const llm_graph_params & params) {
+    if (const auto error = this->params.reuse_error(params)) {
+        return error;
     }
 
-    if (debug > 1) {
-        LLAMA_LOG_DEBUG("%s: checking compatibility of %d inputs:\n", __func__, (int) inputs.size());
-    }
-
-    bool res = true;
-
+    std::optional<graph_miss_reason> first;
     int input_idx = 0;
     for (auto & input : inputs) {
-        const bool cur = input->can_reuse(params);
-        if (trace && !cur) {
-            LLAMA_LOG_INFO("graph_trace layer=llama event=reject result=%p uid=%llu reason=input input=%d rows=%u\n",
-                (void *) this, (unsigned long long) gf->uid, input_idx, params.ubatch.n_tokens);
+        const auto error = input->reuse_error(params);
+        if (!first) {
+            first = error;
         }
-
         if (debug > 1) {
-            LLAMA_LOG_DEBUG("%s: input %d can_reuse = %d\n", __func__, input_idx, cur);
+            LLAMA_LOG_DEBUG("%s: input %d can_reuse = %d\n", __func__, input_idx, !error);
         }
-
-        res = res && cur;
-
         input_idx++;
     }
-
     if (debug > 0) {
-        LLAMA_LOG_DEBUG("%s: can reuse graph = %d\n", __func__, res);
+        LLAMA_LOG_DEBUG("%s: can reuse graph = %d\n", __func__, !first);
     }
-
-    return res;
+    return first;
 }
 
 bool llm_graph_params::is_chunked_inkling_draft_feed(
@@ -2275,6 +2292,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     candidates_first_nan (params.candidates_first_nan),
     candidates_sample    (params.candidates_sample),
     cand_draw            (params.cand_draw),
+    cand_skip            (params.cand_skip),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
         res->set_params(params);
@@ -6200,6 +6218,50 @@ ggml_tensor * llm_graph_context::build_inp_cand_draw() const {
     return static_cast<llm_graph_input_cand_draw *>(res->add_input(std::move(inp)))->draw;
 }
 
+void llm_graph_input_cand_skip::set_input(const llama_ubatch * ubatch) {
+    if (!ids || !ids->buffer) {
+        return;
+    }
+    const int64_t width = ids->ne[0];
+    const int64_t n_out = ids->ne[1];
+    std::vector<int32_t> data((size_t) (width*n_out), -1);
+    int64_t row = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens && row < n_out; ++i) {
+        if (ubatch->output && !ubatch->output[i]) {
+            continue;
+        }
+        if (cand_skip && ubatch->seq_id && ubatch->n_seq_id && ubatch->n_seq_id[i] == 1) {
+            const auto it = cand_skip->find(ubatch->seq_id[i][0]);
+            if (it != cand_skip->end() && (int64_t) it->second.size() <= width) {
+                std::copy(it->second.begin(), it->second.end(), data.begin() + row*width);
+            }
+        }
+        ++row;
+    }
+    set_input_tensor(ids, data.data(), 0, data.size() * sizeof(int32_t));
+}
+
+bool llm_graph_input_cand_skip::can_reuse(const llm_graph_params & params) {
+    cand_skip = params.cand_skip;
+    return ids && ids->ne[0] == params.cparams.n_out_skip && ids->ne[1] == params.n_outputs;
+}
+
+ggml_tensor * llm_graph_context::build_inp_cand_skip() const {
+    auto inp = std::make_unique<llm_graph_input_cand_skip>(cand_skip);
+    inp->ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, cparams.n_out_skip, n_outputs);
+    ggml_set_input(inp->ids);
+    ggml_set_name(inp->ids, "inp_cand_skip");
+    return static_cast<llm_graph_input_cand_skip *>(res->add_input(std::move(inp)))->ids;
+}
+
+ggml_tensor * llm_graph_context::build_cand_records(ggml_tensor * logits, int k, int n_vocab, bool first_nan) const {
+    if (cand_skip && cparams.n_out_skip > 0) {
+        return ggml_top_k_candidates_sample(ctx0, logits, nullptr, build_inp_cand_skip(), 1, cparams.n_logits_parts, n_vocab, true);
+    }
+    ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
+    return ggml_top_k_candidates_sample(ctx0, logits, draw, nullptr, k, cparams.n_logits_parts, n_vocab, first_nan);
+}
+
 // llama_set_output_candidates: one node takes the k largest logits of every output row, and the host reads those in place
 // of the rows. -sm tensor: each device takes them from its share of the vocab, a part a device, so no row is gathered
 void llm_graph_context::build_candidates() const {
@@ -6214,8 +6276,7 @@ void llm_graph_context::build_candidates() const {
     const int k = res->t_logits_draft ? cparams.n_out_candidates :
         (int) std::min<int64_t>(cparams.n_out_candidates, logits->ne[0]);
 
-    ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
-    res->t_cand = ggml_top_k_candidates_sample(ctx0, logits, draw, k, cparams.n_logits_parts, 0, candidates_first_nan);
+    res->t_cand = build_cand_records(logits, k, 0, candidates_first_nan);
     cb(res->t_cand, "result_candidates", -1);
 
     ggml_build_forward_expand(gf, res->t_cand);

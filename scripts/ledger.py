@@ -94,17 +94,32 @@ def render(diff, out=sys.stdout):
     def group(prefix):
         return [name for name in slots if name.startswith(prefix)]
 
+    def totals(title, prefix):
+        names = sorted(group(prefix))
+        if names:
+            print(f"\n{title}", file=out)
+            print(f"  {'lane.shape.detail':48} {'count':>10} {'rows':>10}", file=out)
+            for name in names:
+                slot = slots[name]
+                print(f"  {name.removeprefix(prefix):48} {slot['n']:10} {slot['sum']:10}", file=out)
+
     table("Server stages, microseconds", [n for n in group("stage.") if not n.endswith(".rows")])
     table("Rows a stage carried", [n for n in group("stage.") if n.endswith(".rows")])
     table("Decode phases on the host, microseconds", [n for n in group("decode.") if "rows" not in n and "seqs" not in n])
     table("Step shapes: rows and sequences", [n for n in group("decode.") if "rows" in n or "seqs" in n])
-    table("Kept graphs turned down, by reason (rows of the step refused)", group("graph.kept.reject"))
     table("Graphs built where none kept was reused, by cause (rows of the step)", group("graph.kept.miss"))
+    totals("Graph lookup misses by lane, shape and reason", "graph.kept.reason.")
+    totals("Graph builds by lane, shape and route", "graph.build.route.")
     table("Between devices, microseconds on the host", [n for n in group("meta.") if n.endswith("_us")])
     table("Between devices, events", [n for n in group("meta.") if not n.endswith("_us")])
     table("Graph evaluations a device, microseconds on the host", [n for n in group("cuda.eval.") if n.split("[")[0].endswith("_us")])
     table("Graph evaluations run kernel by kernel, by reason", group("cuda.eval.direct."))
-    table("Device graph events (nodes)", [n for n in group("cuda.graph.") if "held" not in n] + group("cuda.outer."))
+    outer = group("cuda.outer.")
+    table("Device graph events (nodes)", [n for n in group("cuda.graph.") if "held" not in n] + [n for n in outer if ".launch[" in n])
+    table("Outer graph construction, microseconds", [n for n in outer if n.split("[")[0].endswith("_us")])
+    table("Outer graph donor and instantiate outcomes (see times column)", [n for n in outer if not n.split("[")[0].endswith("_us") and ".launch[" not in n])
+    table("KV delta work", group("kv.delta."))
+    table("Draft feed routing (times: calls, sequences or settles; a step: rows or spans)", group("spec.feed."))
 
     spans = [name for name in group("cuda.span_us")]
     if spans and diff["timed_steps"]:
@@ -122,7 +137,7 @@ def render(diff, out=sys.stdout):
         for name, slot in sorted(gauges):
             print(f"  {name:60} {slot['g']:10} {slot['max']:10}", file=out)
 
-    shown = ("stage.", "decode.", "graph.kept.reject", "graph.kept.miss", "meta.", "cuda.eval.", "cuda.graph.", "cuda.outer.", "cuda.span_us")
+    shown = ("stage.", "decode.", "graph.kept.miss", "graph.kept.reason.", "graph.build.route.", "kv.delta.", "meta.", "cuda.eval.", "cuda.graph.", "cuda.outer.", "cuda.span_us", "spec.feed.")
     table("Everything else", [name for name in slots if not name.startswith(shown)])
 
 

@@ -63,11 +63,14 @@
 // each session the logits it has alone (test_inkling_window).
 // --inkling-stack <devs> is another: the products of a layer's Q input as one launch (test_inkling_stack).
 
+#include "ggml-ledger.h"
 #include "test-llama-archs.h"
 
 #include "common.h"
 #include "llama-archs-gguf.h"
 #include "../ggml/src/ggml-attn-mask.h"
+#include "../src/llama-context.h"
+#include "../src/llama-ext.h"
 #include "../src/llama-kv-runs.h"
 #include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-model.h"
@@ -87,6 +90,12 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+
+struct llama_context_graph_fixture {
+    static void reserve_no_slots(llama_context & ctx) {
+        ctx.graph_slots_max = 0;
+    }
+};
 
 namespace {
 
@@ -600,6 +609,126 @@ std::map<std::string, std::pair<shape, path_case>> cases(size_t seed) {
     return ret;
 }
 
+struct graph_ledger_snapshot {
+    std::string json = std::string(ggml_ledger_json(nullptr, 0), '\0');
+
+    graph_ledger_snapshot() {
+        ggml_ledger_json(json.data(), json.size());
+    }
+
+    std::pair<int64_t, int64_t> totals(const std::string & name) const {
+        const std::string key = "\"" + name + "\":{\"n\":";
+        const auto pos = json.find(key);
+        if (pos == std::string::npos) {
+            return {};
+        }
+        long long n = 0, rows = 0;
+        GGML_ASSERT(sscanf(json.c_str() + pos + key.size(), "%lld,\"sum\":%lld", &n, &rows) == 2);
+        return {n, rows};
+    }
+};
+
+int test_graph_ledger(size_t seed) {
+    GGML_ASSERT(ggml_ledger_on());
+    setenv("LLAMA_GRAPH_SLOTS", "4", 1);
+    setenv("LLAMA_PROMPT_SHAPES", "0", 1);
+    setenv("LLAMA_GRAPH_PROMPT_KEPT", "0", 1);
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f, {});
+    auto params = llama_context_default_params();
+    params.n_ctx = 1024;
+    params.n_batch = params.n_ubatch = 512;
+    params.n_threads = params.n_threads_batch = 4;
+    params.kv_unified = true;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.attn_mask_bits = false;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    GGML_ASSERT(ctx);
+    const graph_ledger_snapshot before;
+    std::vector<float> logits;
+    decode(ctx.get(), {{1, 0, 0}}, logits);
+    decode(ctx.get(), {{2, 1, 0}}, logits);
+    decode(ctx.get(), span(get_tokens(256, 128, seed), 2, 0), logits, std::vector<size_t>{});
+    decode(ctx.get(), {{3, 258, 0}}, logits);
+    decode(ctx.get(), {{4, 259, 0}}, logits);
+    ctx.reset();
+
+    ctx.reset(llama_init_from_model(model.get(), params));
+    GGML_ASSERT(ctx);
+    llama_context_graph_fixture::reserve_no_slots(*ctx);
+    decode(ctx.get(), {{5, 0, 0}}, logits);
+    decode(ctx.get(), {{6, 1, 0}}, logits);
+    const graph_ledger_snapshot after;
+    const auto check = [&](const std::string & name, int64_t count, int64_t rows) {
+        const auto [n0, r0] = before.totals(name);
+        const auto [n1, r1] = after.totals(name);
+        printf("%s: count=%lld rows=%lld\n", name.c_str(), (long long) (n1 - n0), (long long) (r1 - r0));
+        return n1 - n0 == count && r1 - r0 == rows;
+    };
+    bool ok = true;
+    ok &= check("graph.kept.reason.inkling_target.verify_1.no_shape", 2, 2);
+    ok &= check("graph.kept.reason.inkling_target.verify_1.kv_extent_base", 1, 1);
+    ok &= check("graph.kept.reason.inkling_target.prompt_single.ineligible", 1, 256);
+    ok &= check("graph.build.route.inkling_target.verify_1.kept_slot", 2, 2);
+    ok &= check("graph.build.route.inkling_target.verify_1.main_no_slot", 1, 1);
+    ok &= check("graph.build.route.inkling_target.prompt_single.main_ineligible", 1, 256);
+    return ok ? 0 : 1;
+}
+
+int test_graph_variants(size_t seed) {
+    GGML_ASSERT(ggml_ledger_on());
+    setenv("LLAMA_GRAPH_SLOTS", "4", 1);
+    setenv("LLAMA_GRAPH_ANY_SEQS", "1", 1);
+    setenv("LLAMA_RS_FIXED_ROWS", "1", 1);
+    setenv("LLAMA_PROMPT_SHAPES", "0", 1);
+    setenv("LLAMA_GRAPH_PROMPT_KEPT", "0", 1);
+    constexpr int n_verify = 20;
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f, {});
+    auto params = llama_context_default_params();
+    params.n_ctx = 2048;
+    params.n_batch = params.n_ubatch = 512;
+    params.n_seq_max = n_verify + 1;
+    params.n_rs_seq = 7;
+    params.n_threads = params.n_threads_batch = 4;
+    params.kv_unified = true;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.attn_mask_bits = false;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    GGML_ASSERT(ctx && llama_set_mtp_graph_reuse(ctx.get(), 7));
+
+    std::vector<std::array<int32_t, 3>> verify;
+    for (int seq = 0; seq < n_verify; ++seq) {
+        const auto rows = span(get_tokens(8, 128, seed + seq), 0, seq);
+        verify.insert(verify.end(), rows.begin(), rows.end());
+    }
+    const auto prefix = span(get_tokens(400, 128, seed + n_verify), 0, n_verify);
+    const graph_ledger_snapshot before;
+    std::vector<float> first[2];
+    bool ok = true;
+    for (int pass = 0; pass < 6; ++pass) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        const int variant = pass % 2;
+        std::vector<float> logits;
+        if (variant) {
+            decode(ctx.get(), prefix, logits, std::vector<size_t>{});
+        }
+        decode(ctx.get(), verify, logits);
+        if (pass < 2) {
+            first[variant] = std::move(logits);
+        } else {
+            ok &= !logits.empty() && logits == first[variant];
+        }
+    }
+    const graph_ledger_snapshot after;
+    const std::string route = "graph.build.route.inkling_target.verify_8.kept_slot";
+    const auto [n0, rows0] = before.totals(route);
+    const auto [n1, rows1] = after.totals(route);
+    printf("20x8 verify variants: kept builds=%lld rows=%lld correct=%d\n",
+        (long long) (n1 - n0), (long long) (rows1 - rows0), ok);
+    return ok && n1 - n0 == 2 && rows1 - rows0 == 320 ? 0 : 1;
+}
+
 std::vector<uint8_t> hot_snapshot(llama_context * ctx, llama_seq_id seq) {
     std::vector<uint8_t> data(llama_state_seq_get_size(ctx, seq));
     GGML_ASSERT(!data.empty() && llama_state_seq_get_data(ctx, data.data(), data.size(), seq) == data.size());
@@ -788,6 +917,12 @@ int test_hot_roundtrip(size_t seed, ggml_backend_dev_t dev, const feature & f) {
 } // namespace
 
 int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t dev) {
+    if (path == "graph-ledger") {
+        return test_graph_ledger(seed);
+    }
+    if (path == "graph-variants") {
+        return test_graph_variants(seed);
+    }
     const size_t slash = path.find('/');
     const std::string fname = path.substr(0, slash);
     const std::string name = slash == std::string::npos ? "" : path.substr(slash + 1);

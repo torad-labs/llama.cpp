@@ -20,9 +20,7 @@ wall time all read as 0.0: a trial with no evidence still ranks by its rate.
 # replays it, so captures per step sits near zero and a window that spends half its steps capturing is not that.
 CAPTURES_PER_STEP_UNSTABLE = 0.5
 
-# More than one kept graph turned down a step means the shape it was kept for almost never came back (drafts of
-# varying length, mixed ubatches). Up to one a step is the ordinary cost of decode shapes that vary; above it the
-# window was not a steady repeat of one step, and its rate is not the rate a repeated workload sees.
+# More than one same-shape refusal per step signals unstable graph reuse, not just a cold shape.
 REJECTS_PER_STEP_UNSTABLE = 1.0
 
 # A decode's p99 above three times its p50 is a window with stalls in it (a first capture, an allocation, a device
@@ -74,9 +72,8 @@ def features(trial):
     every decode second, one per card when they all ran. The span slots are timed one decode in the ledger's period
     and a summary keeps no period, but `mean` is already per timed decode, and a decode is one graph evaluation a
     card, so the means are what a decode's wall time compares to. The rest are per decode step: captures
-    (cuda.eval.capture_us additions), evictions (cuda.graph.evict.*), kept graphs turned down (graph.kept.reject.*;
-    each addition carries in sum_per_step the rows it refused), host time between cards (meta.reduce_us and
-    meta.gather_us), the decode's own graph_compute, and the rows it carried.
+    (cuda.eval.capture_us additions), evictions (cuda.graph.evict.*), same-shape refusals (graph.kept.reason.* counts),
+    host time between cards (meta.reduce_us and meta.gather_us), the decode's own graph_compute, and its rows.
     """
     summary = _summary(trial)
     slots = _slots(summary)
@@ -86,11 +83,14 @@ def features(trial):
     cards_us = sum(_number(slot, "mean") for slot in _named(slots, "cuda.span_us"))
     meta_us = sum(_number(slot, "sum_per_step") for name in ("meta.reduce_us", "meta.gather_us")
                   for slot in _named(slots, name))
+    refusals = sum(_number(slot, "n_per_step") for name, slot in slots.items()
+                   if name.startswith("graph.kept.reason.") and name.rsplit(".", 1)[-1] not in
+                   ("no_shape", "ineligible", "reuse_disabled"))
     return {
         "device_busy_share": _round(cards_us / wall_us) if wall_us > 0 else 0.0,
         "captures_per_step": _round(sum(_number(slot, "n_per_step") for slot in _named(slots, "cuda.eval.capture_us"))),
         "evictions_per_step": _round(sum(_number(slot, "n_per_step") for slot in _family(slots, "cuda.graph.evict."))),
-        "rejects_per_step": _round(sum(_number(slot, "n_per_step") for slot in _family(slots, "graph.kept.reject."))),
+        "rejects_per_step": _round(refusals),
         "meta_reduce_gather_us_per_step": _round(meta_us),
         "decode_graph_compute_us_per_step": _round(_number(_slot(slots, "decode.graph_compute"), "sum_per_step")),
         "rows_per_step": _round(_number(_slot(slots, "decode.rows"), "sum_per_step")),

@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include <array>
 #include <memory>
+#include <optional>
 #include <set>
 #include <functional>
 #include <map>
@@ -109,6 +111,54 @@ struct llama_cross {
 
 struct llm_graph_params;
 
+enum class graph_miss_reason {
+    no_shape,
+    ineligible,
+    reuse_disabled,
+    ubatch_shape,
+    input_kind,
+    sequence_lifetime,
+    sequence_ids,
+    output_count,
+    device_count,
+    device_row_ownership,
+    sampler_identity,
+    sampler_batch_lifetime,
+    sampler_output_ownership,
+    nextn_layer,
+    nextn_store,
+    loop_passes,
+    context_parameters,
+    feature_dst,
+    feature_src,
+    nextn_dst,
+    nextn_src,
+    model_bindings,
+    input_binding,
+    kv_indices,
+    kv_extent_base,
+    kv_extent_swa,
+    mask_layout,
+    recurrent_extent,
+    recurrent_head,
+    recurrent_zero,
+    position_layout,
+    position_planes,
+    inkling_mask_kind,
+    kv_runs,
+    prune_layout,
+    tau_mode,
+    draft_output_layout,
+    kpool_streams,
+    kpool_selection,
+    kpool_resident,
+    kpool_view,
+    kpool_layout,
+    count,
+};
+
+const char * graph_miss_reason_name(graph_miss_reason reason);
+
 //
 // llm_graph_input
 //
@@ -134,6 +184,9 @@ public:
         //   for the input type has not been implemented yet
         GGML_UNUSED(params);
         return false;
+    }
+    virtual std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) {
+        return can_reuse(params) ? std::nullopt : std::optional{graph_miss_reason::input_binding};
     }
 protected:
     // env: LLAMA_GRAPH_INPUT_DEBUG
@@ -277,6 +330,22 @@ public:
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
 };
 
+// the token IDs each greedy row returns as raw logits, -1 padded (llama_set_seq_greedy_skip)
+class llm_graph_input_cand_skip : public llm_graph_input_i {
+public:
+    llm_graph_input_cand_skip(const std::map<llama_seq_id, std::vector<llama_token>> * cand_skip)
+        : cand_skip(cand_skip) {}
+    virtual ~llm_graph_input_cand_skip() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * ids = nullptr; // I32 [n_out_skip, n_outputs]
+
+    const std::map<llama_seq_id, std::vector<llama_token>> * cand_skip = nullptr;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
@@ -407,13 +476,16 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    bool can_reuse(const llm_graph_params & params) override;
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) override;
 
     // fill the input tensors from the given recurrent context. The hybrid
     // input wrappers own an inner llm_graph_input_rs but track the current
     // memory context themselves, so they pass it in explicitly.
     void set_input_rs(const llama_memory_recurrent_context * mctx_cur, const llama_ubatch * ubatch);
-    bool can_reuse_rs(const llama_memory_recurrent_context * mctx_cur, const llm_graph_params & params);
+    std::optional<graph_miss_reason> reuse_error_rs(const llama_memory_recurrent_context * mctx_cur, const llm_graph_params & params);
+    bool can_reuse_rs(const llama_memory_recurrent_context * mctx_cur, const llm_graph_params & params) {
+        return !reuse_error_rs(mctx_cur, params);
+    }
 
     ggml_tensor * s_copy;  // I32 [n_rs]
 
@@ -666,7 +738,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    bool can_reuse(const llm_graph_params & params) override;
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) override;
     void input_lost() override;
 
     ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
@@ -896,7 +968,7 @@ public:
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    bool can_reuse(const llm_graph_params & params) override;
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) override;
     void input_lost() override;
 
     std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
@@ -1001,6 +1073,10 @@ struct llm_graph_params {
     bool candidates_first_nan = false;
     bool candidates_sample = false;
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
+    // set with cparams.n_out_skip > 0: greedy rows give skip records (ggml_top_k_candidates_sample with skip_ids)
+    const std::map<llama_seq_id, std::vector<llama_token>> * cand_skip = nullptr;
+
+    std::array<uint64_t, 4> binding_generation = {};
 
     static bool is_chunked_inkling_draft_feed(
             const llama_model & model, const llama_cparams & cparams, uint32_t n_outputs, bool has_features);
@@ -1008,107 +1084,86 @@ struct llm_graph_params {
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
-    bool allow_reuse(const llm_graph_params & other, const char ** reason = nullptr) const {
-        const auto reject = [reason](const char * why) { if (reason) { *reason = why; } return false; };
-        // first check the ubatch
-        bool can_reuse_ubatch =
-            ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
-            ubatch.n_tokens     == other.ubatch.n_tokens &&
-            ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
-            ubatch.n_seqs       == other.ubatch.n_seqs &&
-            (ubatch.n_seqs_unq == other.ubatch.n_seqs_unq || (is_chunked_inkling_draft_feed() && other.is_chunked_inkling_draft_feed())) &&
-            ubatch.is_mixed()   == other.ubatch.is_mixed() &&
-            (
-                (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)  ||
-                (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
-            ) &&
-            (!ubatch.embd_state == !other.ubatch.embd_state) &&
-            (!ubatch.embd_row   == !other.ubatch.embd_row);
-
-        // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
-        //   the reason is because the set of attention streams would be different for different sequences
-        if (can_reuse_ubatch && ubatch.equal_seqs() && !(any_seqs && other.any_seqs)) {
-            if (!ubatch.data) {
-                // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
-                //   therefore we cannot perform the sequence id check. normally should never happen
-                can_reuse_ubatch = false;
-            } else {
-                for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                    can_reuse_ubatch &= ubatch.seq_id_unq[s] == other.ubatch.seq_id_unq[s];
-                }
-            }
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & other) const {
+        using reason = graph_miss_reason;
+        if (ubatch.equal_seqs() != other.ubatch.equal_seqs() ||
+                ubatch.n_tokens != other.ubatch.n_tokens || ubatch.n_seq_tokens != other.ubatch.n_seq_tokens ||
+                ubatch.n_seqs != other.ubatch.n_seqs ||
+                (ubatch.n_seqs_unq != other.ubatch.n_seqs_unq && !(is_chunked_inkling_draft_feed() && other.is_chunked_inkling_draft_feed()))) {
+            return reason::ubatch_shape;
+        }
+        if (ubatch.is_mixed() != other.ubatch.is_mixed() ||
+                !((!ubatch.token && !other.ubatch.token) || (!ubatch.embd && !other.ubatch.embd) ||
+                  (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)) ||
+                bool(ubatch.embd_state) != bool(other.ubatch.embd_state) ||
+                bool(ubatch.embd_row) != bool(other.ubatch.embd_row)) {
+            return reason::input_kind;
         }
 
-        if (!can_reuse_ubatch) {
-            return reject("ubatch_shape_or_sequences");
+        if (ubatch.equal_seqs() && !(any_seqs && other.any_seqs)) {
+            if (!ubatch.data) {
+                return reason::sequence_lifetime;
+            }
+            for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+                if (ubatch.seq_id_unq[s] != other.ubatch.seq_id_unq[s]) {
+                    return reason::sequence_ids;
+                }
+            }
         }
 
         if (n_outputs != other.n_outputs) {
-            return reject("output_count");
+            return reason::output_count;
         }
-
         if (cparams.n_seq_devices != other.cparams.n_seq_devices) {
-            return reject("device_count");
+            return reason::device_count;
         }
-        if (cparams.n_seq_devices > 1) {
-            if (!ubatch.data || !other.ubatch.data ||
-                    ubatch.device_rows(cparams.n_seq_devices) != other.ubatch.device_rows(cparams.n_seq_devices) ||
-                    ubatch.device_rows(cparams.n_seq_devices, true) != other.ubatch.device_rows(cparams.n_seq_devices, true)) {
-                return reject("device_row_ownership");
-            }
+        if (cparams.n_seq_devices > 1 &&
+                (!ubatch.data || !other.ubatch.data ||
+                 ubatch.device_rows(cparams.n_seq_devices) != other.ubatch.device_rows(cparams.n_seq_devices) ||
+                 ubatch.device_rows(cparams.n_seq_devices, true) != other.ubatch.device_rows(cparams.n_seq_devices, true))) {
+            return reason::device_row_ownership;
         }
-
         if (!samplers_equal(samplers, other.samplers)) {
-            return reject("sampler_identity");
+            return reason::sampler_identity;
         }
-
-        if (samplers.size() > 0) {
+        if (!samplers.empty()) {
             if (!ubatch.data || !other.ubatch.data) {
-                return reject("sampler_batch_lifetime");
+                return reason::sampler_batch_lifetime;
             }
-
-            // check that the outputs are the same for all samplers
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
-                    return reject("sampler_output_ownership");
+                if (ubatch.output[i] != other.ubatch.output[i] || ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+                    return reason::sampler_output_ownership;
                 }
             }
         }
-
-        // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
-            return reject("nextn_layer");
+            return reason::nextn_layer;
         }
-
         if (nextn.mode != other.nextn.mode || nextn.store != other.nextn.store) {
-            return reject("nextn_store");
+            return reason::nextn_store;
         }
-
         if (loop_passes != other.loop_passes) {
-            return reject("loop_passes");
+            return reason::loop_passes;
         }
-
-        const bool compatible =
-            cparams.embeddings              == other.cparams.embeddings              &&
-            cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
-            cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
-            cparams.causal_attn             == other.cparams.causal_attn             &&
-            cparams.n_out_candidates        == other.cparams.n_out_candidates        &&
-            candidates_only                 == other.candidates_only                 &&
-            candidates_first_nan            == other.candidates_first_nan            &&
-            candidates_sample               == other.candidates_sample               &&
-            layer_inp_dev == other.layer_inp_dev &&
-            layer_inp_src == other.layer_inp_src &&
-            h_nextn_dev   == other.h_nextn_dev   &&
-            h_nextn_src   == other.h_nextn_src   &&
-            model == other.model &&
-            gtype == other.gtype &&
-            cvec  == other.cvec  &&
-            loras == other.loras &&
-            cross == other.cross;
-        return compatible || reject("model_or_context_parameters");
+        if (cparams.embeddings != other.cparams.embeddings ||
+                cparams.embeddings_nextn != other.cparams.embeddings_nextn ||
+                cparams.embeddings_nextn_masked != other.cparams.embeddings_nextn_masked ||
+                cparams.causal_attn != other.cparams.causal_attn ||
+                cparams.n_out_candidates != other.cparams.n_out_candidates ||
+                cparams.n_out_skip != other.cparams.n_out_skip ||
+                candidates_only != other.candidates_only ||
+                candidates_first_nan != other.candidates_first_nan ||
+                candidates_sample != other.candidates_sample) {
+            return reason::context_parameters;
+        }
+        if (layer_inp_dev != other.layer_inp_dev || binding_generation[0] != other.binding_generation[0]) { return reason::feature_dst; }
+        if (layer_inp_src != other.layer_inp_src || binding_generation[1] != other.binding_generation[1]) { return reason::feature_src; }
+        if (h_nextn_dev != other.h_nextn_dev || binding_generation[2] != other.binding_generation[2]) { return reason::nextn_dst; }
+        if (h_nextn_src != other.h_nextn_src || binding_generation[3] != other.binding_generation[3]) { return reason::nextn_src; }
+        if (model != other.model || gtype != other.gtype || cvec != other.cvec || loras != other.loras || cross != other.cross) {
+            return reason::model_bindings;
+        }
+        return {};
     }
 };
 
@@ -1166,7 +1221,7 @@ public:
     //   would be identical to the existing graph. in that case, we simply have to update the memory
     //   contexts of the input tensors of the graph and we can reuse it for another computation
     // return true if the graph was updated and can be reused
-    bool can_reuse(const llm_graph_params & params);
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params);
 
     // the ubatch shape and output count this graph was built for: a kept graph of another shape cannot be reused, and
     // is not asked (can_reuse would turn it down at its first check)
@@ -1194,6 +1249,7 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    int           inkling_mask[2] = {-1, -1};
     ggml_tensor * t_mtp_index   = nullptr; // freshly scored pooled selection, before sparse attention's mask scatter
 
     std::vector<ggml_tensor *> t_layer_inp;
@@ -1329,8 +1385,12 @@ struct llm_graph_context {
     const bool candidates_first_nan;
     const bool candidates_sample;
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw;
+    const std::map<llama_seq_id, std::vector<llama_token>> * cand_skip;
 
     ggml_tensor * build_inp_cand_draw() const;
+    ggml_tensor * build_inp_cand_skip() const;
+    // the candidates node of the head (llama_set_output_candidates), with skip records when the params ask for them
+    ggml_tensor * build_cand_records(ggml_tensor * logits, int k, int n_vocab, bool first_nan) const;
 
     ggml_context * ctx0 = nullptr;
     ggml_cgraph  * gf   = nullptr;

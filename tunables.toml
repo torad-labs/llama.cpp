@@ -226,6 +226,7 @@ param = [
   { name = "LLAMA_SLOT_VICTIM_RETURN_S", available = true, set = "env", type = "float", default = 90.0, min = 0.001, max = 1000000000.0, kind = "knob", scope = "shared", layer = "server", about = "seconds of idleness that halve a conversation's chance of return when the server picks a slot to evict" },
   { name = "LLAMA_STATE_RESTORE_ASYNC", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", output = "same", about = "slot state is restored off the decode thread" },
   { name = "LLAMA_STATE_SAVE_ASYNC", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "shared", layer = "server", output = "same", about = "slot state is saved off the decode thread" },
+  { name = "LLAMA_STATE_SAVE_CONCURRENCY", available = true, set = "env", type = "int", default = 2, min = 1, max = 64, kind = "knob", scope = "shared", layer = "server", output = "same", about = "maximum outstanding prompt-cache exchange saves" },
 
   # ---- Shared: llama-server flags (55)
   { name = "--threads", available = true, set = "cli", type = "int", default = -1, kind = "knob", scope = "shared", layer = "common", about = "CPU threads for generation (-1: chosen from the cores)" },
@@ -454,6 +455,7 @@ param = [
   { name = "LLAMA_SPEC_PAD_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "server" },
   { name = "LLAMA_SPEC_PROMPT_COPY_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "server" },
   { name = "LLAMA_INKLING2_COMPACT_GREEDY", available = true, set = "env", type = "bool", default = true, kind = "knob", scope = "inkling2", layer = "server", output = "same", launcher = "--compact-greedy", about = "selects a compact shortlist from the tensor-split Inkling vocabulary for batches of exact greedy rows" },
+  { name = "LLAMA_INKLING2_COMPACT_SKIP_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "inkling2", layer = "server", output = "same", about = "use the compact shortlist instead of skip-list records for exact greedy verification" },
   { name = "LLAMA_OUTPUT_CANDIDATES_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "common" },
   { name = "LLAMA_SAMPLING_BACKEND_PASSIVE_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "common" },
   { name = "LLAMA_SAMPLING_TOP_K_FIRST_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "common" },

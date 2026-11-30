@@ -4,6 +4,7 @@
 #include "llama-impl.h"
 #include "llama-io.h"
 #include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-hybrid.h"
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
@@ -12,8 +13,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 
@@ -120,14 +123,20 @@ void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & co
     cv.notify_one();
 }
 
+void llama_state_async::set_notify(void (*callback)(void *), void * data) {
+    std::lock_guard<std::mutex> lock(mutex);
+    notify = callback;
+    user_data = data;
+}
+
 bool llama_state_async::pending(llama_seq_id seq_id) {
     std::lock_guard<std::mutex> lock(mutex);
-    return seq_id == -1 ? !n_pending.empty() : n_pending.count(seq_id) > 0;
+    return seq_id == -1 ? !n_pending.empty() || notifying : n_pending.count(seq_id) > 0;
 }
 
 void llama_state_async::wait(llama_seq_id seq_id) {
     std::unique_lock<std::mutex> lock(mutex);
-    cv_done.wait(lock, [&]() { return seq_id == -1 ? n_pending.empty() : n_pending.count(seq_id) == 0; });
+    cv_done.wait(lock, [&]() { return seq_id == -1 ? n_pending.empty() && !notifying : n_pending.count(seq_id) == 0; });
 }
 
 struct llama_state_transfer_group {
@@ -931,6 +940,16 @@ void llama_state_async::run() {
             ggml_backend_event_synchronize(ev.get());
         }
         cur.after.clear();
+
+        // Tests acknowledge the first live save and release it through a FIFO.
+        if (const char * fifo = std::getenv("LLAMA_TEST_STATE_SAVE_HOLD"); fifo && cur.seq_id >= 0 && !cur.to_device) {
+            static std::atomic_flag held = ATOMIC_FLAG_INIT;
+            if (!held.test_and_set()) {
+                std::ofstream(std::string(fifo) + ".held") << cur.seq_id << '\n';
+                std::ifstream(fifo).get();
+            }
+        }
+
         if (cur.now) {
             finish(*cur.now);
             cur.now.reset();
@@ -989,10 +1008,21 @@ void llama_state_async::run() {
 
         lock.lock();
         const auto it = n_pending.find(cur.seq_id);
-        if (--it->second == 0) {
+        const bool done = --it->second == 0;
+        if (done) {
             n_pending.erase(it);
         }
         cv_done.notify_all();
+        if (done && cur.seq_id >= 0 && notify) {
+            notifying = true;
+            const auto callback = notify;
+            auto * data = user_data;
+            lock.unlock();
+            callback(data);
+            lock.lock();
+            notifying = false;
+            cv_done.notify_all();
+        }
     }
 }
 
@@ -1481,6 +1511,22 @@ uint32_t llama_context::state_staged_rows() const {
     return mem != nullptr ? mem->n_stage : 0;
 }
 
+void llama_context::state_async_set_notify(void (*notify)(void *), void * user_data) {
+    if (!state_async) {
+        state_async = std::make_unique<llama_state_async>();
+    }
+    state_async->set_notify(notify, user_data);
+    if (auto * kv = dynamic_cast<llama_kv_cache *>(memory.get())) {
+        kv->set_state_transfers(state_async.get());
+    } else if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+        iswa->get_swa()->set_state_transfers(state_async.get());
+    } else if (auto * hybrid_swa = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+        hybrid_swa->get_mem_attn()->get_swa()->set_state_transfers(state_async.get());
+    } else if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+        hybrid->get_mem_attn()->set_state_transfers(state_async.get());
+    }
+}
+
 bool llama_context::state_async_pending(llama_seq_id seq_id) const {
     return state_async && state_async->pending(seq_id);
 }
@@ -1589,6 +1635,10 @@ void llama_state_staged_wait(const llama_context * ctx, int32_t row) {
     if (row >= 0) {
         ctx->state_async_wait(llama_state_async::staged_key(row));
     }
+}
+
+void llama_state_seq_async_set_notify(llama_context * ctx, void (*notify)(void *), void * user_data) {
+    ctx->state_async_set_notify(notify, user_data);
 }
 
 bool llama_state_seq_async_pending(const llama_context * ctx, llama_seq_id seq_id) {

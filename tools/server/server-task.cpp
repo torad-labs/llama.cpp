@@ -2031,6 +2031,7 @@ const char * server_prompt_cache_result_name(server_prompt_cache_result result) 
         case server_prompt_cache_result::saved:          return "saved";
         case server_prompt_cache_result::already_cached: return "already_cached";
         case server_prompt_cache_result::saving:         return "saving";
+        case server_prompt_cache_result::busy:           return "deferred_credit";
         case server_prompt_cache_result::empty:          return "empty";
         case server_prompt_cache_result::too_large:      return "too_large";
         case server_prompt_cache_result::no_space:       return "no_space";
@@ -2060,9 +2061,21 @@ static size_t state_copies(const llama_context * ctx_tgt, const llama_context * 
 }
 
 // LLAMA_STATE_SAVE_ASYNC=1: a slot's state saved for a task that can come back for the slot returns once its layout is written, and a thread of the context copies its rows to the snapshot while the other slots decode (llama_state_seq_get_data_async)
-bool server_prompt_cache::is_saving_slot(int32_t id_slot) const {
-    return std::any_of(saving.begin(), saving.end(),
-        [id_slot](const saving_state & cur) { return cur.id_slot == id_slot; });
+const server_prompt_cache_state * server_prompt_cache::pending_snapshot(int32_t id_slot, server_save_key * key) const {
+    for (const auto & cur : saving) {
+        if (cur.key.slot_id == id_slot) {
+            if (key) {
+                *key = cur.key;
+            }
+            return &cur.state;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<server_save_key> server_prompt_cache::saving_key(int32_t id_slot) const {
+    server_save_key key;
+    return pending_snapshot(id_slot, &key) ? std::optional{key} : std::nullopt;
 }
 
 bool server_prompt_cache::has_save_refusal(int32_t id_slot, size_t n_tokens) const {
@@ -2071,9 +2084,11 @@ bool server_prompt_cache::has_save_refusal(int32_t id_slot, size_t n_tokens) con
 }
 
 std::vector<server_prompt_cache_save> server_prompt_cache::take_saved_slots() {
-    std::vector<server_prompt_cache_save> out;
-    out.swap(saved_completions);
-    return out;
+    return std::exchange(saved_completions, {});
+}
+
+std::vector<int32_t> server_prompt_cache::take_restored_slots() {
+    return std::exchange(restored_slots, {});
 }
 
 bool server_prompt_cache::is_cached(const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const {
@@ -2106,6 +2121,11 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_c
         }
     }
     return states.end();
+}
+
+bool server_prompt_cache::has_save_credit() const {
+    static const size_t save_limit = ggml_env_int("LLAMA_STATE_SAVE_CONCURRENCY");
+    return saving.size() < save_limit;
 }
 
 static bool state_save_async() {
@@ -2149,7 +2169,7 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
         }
     }
     for (const auto & cur : saving) {
-        if (cur.id_slot == id_slot && cur.ctx_tgt == ctx_tgt) {
+        if (cur.key.slot_id == id_slot && cur.ctx_tgt == ctx_tgt) {
             if (!pin && !cur.state.pin_id && async && cur.state.prompt.tokens.size() == prompt.tokens.size()) {
                 return server_prompt_cache_result::saving;
             }
@@ -2183,6 +2203,11 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
         }
         return result;
     }
+
+    if (async && !has_save_credit()) {
+        return server_prompt_cache_result::busy;
+    }
+    const server_save_key key = { context_epoch, id_slot, async ? next_save_gen++ : 0 };
 
     try {
         // Token-only rejection does not need either model's serialized state size.
@@ -2253,9 +2278,6 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
 
         if (limit_size > 0 && !reserved_bytes.fits(limit_size, payload, prompt)) {
             checkpoint_budget kept;
-            for (const auto & cur : saving) {
-                kept.add(cur.state.data->size(), cur.state.prompt);
-            }
             for (auto it = states.begin(); it != states.end(); ++it) {
                 if (&*it == protect || (it->pin_id && it != victim)) {
                     kept.add(it->data->size(), it->prompt);
@@ -2265,6 +2287,12 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
                 SRV_TRC("cache_save reason=no_space slot=%d payload=%zu retained=%zu limit=%zu\n",
                         id_slot, payload, kept.bytes, limit_size);
                 return server_prompt_cache_result::no_space;
+            }
+            for (const auto & cur : saving) {
+                kept.add(cur.state.data->size(), cur.state.prompt);
+            }
+            if (!kept.fits(limit_size, payload, prompt)) {
+                return async && !pin ? server_prompt_cache_result::busy : server_prompt_cache_result::no_space;
             }
             if (victim != states.end()) {
                 drop_pin(victim, "limit");
@@ -2285,21 +2313,33 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
         pending.data->drft.resize(size_dft);
         size_new = pending.size();
         if (async) {
-            const bool ok = llama_state_seq_get_data_plan(ctx_tgt, plan_tgt.get(), pending.data->main.data(), size_tgt, true) == size_tgt &&
-                    (!ctx_dft || llama_state_seq_get_data_plan(ctx_dft, plan_dft.get(), pending.data->drft.data(), size_dft, true) == size_dft);
+            // Reserve the bytes and the job node before handing out the blob addresses.
+            std::list<saving_state> submitted;
+            const int64_t t_submit = ggml_time_us();
+            submitted.push_back({ ctx_tgt, ctx_dft, key, t_start, 0, 0, false, std::move(pending) });
+            auto & job = submitted.front();
+            reserved_bytes.add(payload, job.state.prompt);
+            bool ok = false;
+            try {
+                // A stale plan returns zero before submission. If only one copy started, keep its blob until reap.
+                ok = llama_state_seq_get_data_plan(ctx_tgt, plan_tgt.get(), job.state.data->main.data(), size_tgt, true) == size_tgt &&
+                        (!ctx_dft || llama_state_seq_get_data_plan(ctx_dft, plan_dft.get(), job.state.data->drft.data(), size_dft, true) == size_dft);
+            } catch (const std::exception & e) {
+                SRV_ERR("cache_save reason=exception slot=%d error=%s\n", id_slot, e.what());
+            }
             if (!ok) {
-                // a copy that did start writes to the snapshot freed here
-                llama_state_seq_async_wait(ctx_tgt, id_slot);
-                if (ctx_dft) {
-                    llama_state_seq_async_wait(ctx_dft, id_slot);
-                }
                 SRV_WRN("cache_save reason=serialization_failed slot=%d bytes=%zu\n", id_slot, size_new);
-                return server_prompt_cache_result::failed;
+                if (!llama_state_seq_async_pending(ctx_tgt, id_slot) && !(ctx_dft && llama_state_seq_async_pending(ctx_dft, id_slot))) {
+                    reserved_bytes.remove(payload, job.state.prompt);
+                    return server_prompt_cache_result::failed;
+                }
             }
             SRV_TRC("cache_save reason=saving slot=%d tokens=%d bytes=%zu setup_us=%lld\n", id_slot, prompt.n_tokens(), size_new,
                     (long long) (ggml_time_us() - t_start));
-            saving.push_back({ ctx_tgt, ctx_dft, id_slot, t_start, state_copies(ctx_tgt, ctx_dft), std::move(pending) });
-            reserved_bytes.add(payload, saving.back().state.prompt);
+            job.copy_ok = ok;
+            job.t_placed = ggml_time_us() - t_submit;
+            job.n_copies = state_copies(ctx_tgt, ctx_dft);
+            saving.splice(saving.end(), submitted);
             return server_prompt_cache_result::saving;
         }
         if (llama_state_seq_get_data_plan(ctx_tgt, plan_tgt.get(), pending.data->main.data(), size_tgt, false) != size_tgt ||
@@ -2554,42 +2594,34 @@ void server_prompt_cache::reap(bool wait, const server_prompt_cache_state * prot
     for (auto it = restoring.begin(); it != restoring.end();) {
         if (done(it->ctx_tgt, it->ctx_dft, it->id_slot)) {
             restore_done(*it, true);
+            restored_slots.push_back(it->id_slot);
             it = restoring.erase(it);
         } else {
             ++it;
         }
     }
     for (auto it = saving.begin(); it != saving.end();) {
-        if (!done(it->ctx_tgt, it->ctx_dft, it->id_slot)) {
+        if (!done(it->ctx_tgt, it->ctx_dft, it->key.slot_id)) {
             ++it;
             continue;
         }
-        const int32_t id_slot = it->id_slot;
+        const int32_t id_slot = it->key.slot_id;
         const auto reason = it->state.reason;
         const int n_tokens = it->state.prompt.n_tokens();
         const size_t n_bytes = it->state.size();
         const std::weak_ptr<const server_prompt_data> snapshot = it->state.data;
         reserved_bytes.remove(it->state.data->size(), it->state.prompt);
-        const auto result = publish(std::move(it->state), protect, id_slot, it->n_copies, it->t_start);
+        const auto result = it->copy_ok ? publish(std::move(it->state), protect, id_slot, it->n_copies, it->t_start)
+                                        : server_prompt_cache_result::failed;
         if (result != server_prompt_cache_result::saved && reason == server_prompt_cache_reason::exchange) {
             saving_refused[id_slot] = { n_tokens, result };
         }
-        saved_completions.push_back({ id_slot, reason, result, n_tokens, n_bytes, ggml_time_us() - it->t_start, snapshot });
+        const int64_t elapsed_us = ggml_time_us() - it->t_start;
+        SRV_INF("slot %d prompt cache save completed in %.2f ms, %.2f ms submitting, result=%s\n",
+                id_slot, elapsed_us / 1000.0, it->t_placed / 1000.0, server_prompt_cache_result_name(result));
+        saved_completions.push_back({ id_slot, reason, result, n_tokens, n_bytes, elapsed_us, snapshot, it->key });
         it = saving.erase(it);
     }
-}
-
-void server_prompt_cache::reap_one(const server_prompt_cache_state * protect) {
-    reap(false, protect);
-    if (!saved_completions.empty() || saving.empty()) {
-        return;
-    }
-    const auto & oldest = saving.front();
-    llama_state_seq_async_wait(oldest.ctx_tgt, oldest.id_slot);
-    if (oldest.ctx_dft) {
-        llama_state_seq_async_wait(oldest.ctx_dft, oldest.id_slot);
-    }
-    reap(false, protect);
 }
 
 void server_prompt_cache::update(const server_prompt_cache_state * protect) {

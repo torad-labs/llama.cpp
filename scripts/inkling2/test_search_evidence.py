@@ -51,9 +51,12 @@ class FeaturesTest(unittest.TestCase):
             "cuda.eval.capture_us[1]": slot(n_per_step=0.2),
             "cuda.graph.evict.idle[0]": slot(n_per_step=0.05, sum_per_step=40.0),
             "cuda.graph.evict.count_cap[0]": slot(n_per_step=0.01, sum_per_step=8.0),
-            # each refusal adds in rows it turned down; the count is the additions
-            "graph.kept.reject.ubatch": slot(n_per_step=0.3, sum_per_step=900.0),
-            "graph.kept.reject.kpool.pool": slot(n_per_step=0.2, sum_per_step=64.0),
+            "graph.kept.reason.inkling_target.verify_8.kv_extent_swa": slot(n_per_step=0.3, sum_per_step=900.0),
+            "graph.kept.reason.dspark_feed.feed_tail.input_binding": slot(n_per_step=0.2, sum_per_step=64.0),
+            "graph.kept.reason.inkling_target.verify_8.no_shape": slot(n_per_step=2.0),
+            "graph.kept.reason.other.prompt_single.ineligible": slot(n_per_step=2.0),
+            "graph.kept.reason.other.prompt_single.reuse_disabled": slot(n_per_step=2.0),
+            "graph.kept.miss.refused": slot(n_per_step=0.5),
             "decode.graph_compute": slot(n_per_step=1.0, sum_per_step=3200.0),
             "decode.rows": slot(n_per_step=1.0, sum_per_step=128.0),
         }, seconds=4.0, steps=400))
@@ -88,7 +91,7 @@ class UnstableTest(unittest.TestCase):
         found = se.unstable_flags(trial(100.0, {
             "decode.total": slot(n_per_step=1.0, sum_per_step=2000.0, mean=2000.0, p50=2048, p99=4096),
             "cuda.eval.capture_us[0]": slot(n_per_step=0.5),       # exactly the constant is still a steady window
-            "graph.kept.reject.ubatch": slot(n_per_step=1.0),      # one a step is the ordinary varying-shape cost
+            "graph.kept.reason.inkling_target.verify_8.kv_extent_swa": slot(n_per_step=1.0),
         }))
         self.assertEqual(found, [])
 
@@ -96,8 +99,8 @@ class UnstableTest(unittest.TestCase):
         found = se.unstable_flags(trial(100.0, {
             "decode.total": slot(n_per_step=1.0, sum_per_step=2000.0, mean=2000.0, p50=1000, p99=8000),
             "cuda.eval.capture_us[0]": slot(n_per_step=0.51),
-            "graph.kept.reject.ubatch": slot(n_per_step=0.6),
-            "graph.kept.reject.kpool.pool": slot(n_per_step=0.5),
+            "graph.kept.reason.inkling_target.verify_8.kv_extent_swa": slot(n_per_step=0.6),
+            "graph.kept.reason.dspark_feed.feed_tail.input_binding": slot(n_per_step=0.5),
         }))
         self.assertEqual(found, ["decode_total_p99_over_3x_p50", "captures_per_step_high", "rejects_per_step_high"])
 

@@ -507,9 +507,12 @@ void ggml_gallocr_shared_set_size(ggml_gallocr_shared_t shared, ggml_backend_buf
 // tensors initialized in it (their simple tensors, their split states) and clears the states of the whole buffer when
 // a graph in it is built again, so with one record for all the allocators every graph that was built cleared the
 // states of all the others' graphs, each computed again at that graph's next use.
-static struct vbuffer * ggml_gallocr_shared_get(ggml_gallocr_shared_t shared, ggml_backend_buffer_type_t buft, size_t size) {
+static struct vbuffer * ggml_gallocr_shared_get(ggml_gallocr_shared_t shared, ggml_backend_buffer_type_t buft, size_t size, bool existing_only) {
     const int i = ggml_gallocr_shared_find(shared, buft);
     if (i < 0) {
+        return NULL;
+    }
+    if (existing_only && (shared->buffers[i] == NULL || ggml_vbuffer_chunk_size(shared->buffers[i], 0) < size)) {
         return NULL;
     }
     if (shared->buffers[i] != NULL && shared->n_users[i] == 0 && ggml_vbuffer_chunk_size(shared->buffers[i], 0) < size) {
@@ -617,6 +620,7 @@ struct ggml_gallocr {
     int n_buffers;
 
     ggml_gallocr_shared_t shared; // ggml_gallocr_set_shared, or NULL
+    bool shared_only;
     bool * buffer_shared;         // [n_buffers]: the buffer is the shared one's memory, which the allocator does not free
 
     struct ggml_hash_set hash_set;
@@ -759,6 +763,14 @@ void ggml_gallocr_set_shared(ggml_gallocr_t galloc, ggml_gallocr_shared_t shared
     if (shared != NULL) {
         shared->n_refs++;
     }
+}
+
+void ggml_gallocr_set_shared_only(ggml_gallocr_t galloc, bool shared_only) {
+    galloc->shared_only = shared_only;
+}
+
+static bool ggml_gallocr_holds_private_buffer(ggml_gallocr_t galloc, int i) {
+    return !galloc->buffer_shared[i] && galloc->buffers[i] && ggml_vbuffer_size(galloc->buffers[i]) != 0;
 }
 
 bool ggml_gallocr_buffer_is_shared(ggml_gallocr_t galloc, int buffer_id) {
@@ -1170,7 +1182,7 @@ static bool ggml_gallocr_reserve_n_inner(
         }
 
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
-        bool realloc = galloc->buffers[i] == NULL;
+        bool realloc = galloc->buffers[i] == NULL || (galloc->shared_only && ggml_gallocr_holds_private_buffer(galloc, i));
         size_t new_size = 0;
         for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
             size_t cur_chunk_size = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
@@ -1209,10 +1221,13 @@ static bool ggml_gallocr_reserve_n_inner(
             if (!no_alloc) {
                 // the shared buffer when the plan is one chunk that fits it, a buffer of the allocator's own otherwise
                 if (galloc->shared != NULL && galloc->buf_tallocs[i]->n_chunks == 1) {
-                    galloc->buffers[i] = ggml_gallocr_shared_get(galloc->shared, galloc->bufts[i], new_size);
+                    galloc->buffers[i] = ggml_gallocr_shared_get(galloc->shared, galloc->bufts[i], new_size, galloc->shared_only);
                     galloc->buffer_shared[i] = galloc->buffers[i] != NULL;
                 }
                 if (galloc->buffers[i] == NULL) {
+                    if (galloc->shared_only && new_size > 0) {
+                        return false;
+                    }
                     galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 }
                 if (galloc->buffers[i] == NULL) {
@@ -1405,7 +1420,13 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (ggml_gallocr_needs_realloc(galloc, graph)) {
+    bool need_shared = false;
+    if (galloc->shared_only) {
+        for (int i = 0; i < galloc->n_buffers; ++i) {
+            need_shared |= ggml_gallocr_holds_private_buffer(galloc, i);
+        }
+    }
+    if (need_shared || ggml_gallocr_needs_realloc(galloc, graph)) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);

@@ -589,21 +589,35 @@ def test_inkling_dspark_sampled_drafts_of_different_lengths(inkling_pair):
         s.stop()
 
 
-@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
-def test_inkling_dspark_tp4_rollback_and_restore(tmp_path, monkeypatch):
-    target = fx.write_model(str(tmp_path))
+@pytest.fixture
+def inkling_tp4(request, tmp_path, monkeypatch):
+    kind = getattr(request, "param", None)
+    target = fx.write_model(str(tmp_path), seed=1234 if kind else None)
+    if kind == "ties":
+        kv, tensors = fx.read_gguf(target)
+        head = tensors["output.weight"].copy()
+        head.fill(0)
+        tensors["output.weight"] = head
+        fx.write_gguf(target, {}, tensors, list(kv.values()))
     draft = str(tmp_path / "draft.gguf")
     fx.write_dspark_draft(draft, target, tp4=True)
+    devices = os.environ.get("INKLING_DSPARK_TP4_DEVICES", "CUDA0,CUDA1,CUDA2,CUDA3")
     for name, value in {
-        "LLAMA_ARG_DEVICE": "CUDA0,CUDA1,CUDA2,CUDA3",
+        "LLAMA_ARG_DEVICE": devices,
+        "LLAMA_ARG_SPEC_DRAFT_DEVICE": devices,
         "LLAMA_ARG_SPLIT_MODE": "tensor",
         "LLAMA_TOK_EMBD_GPU": "1",
         "LLAMA_ARG_FIT": "off",
     }.items():
         monkeypatch.setenv(name, value)
+    return target, draft
+
+
+@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
+def test_inkling_dspark_tp4_rollback_and_restore(tmp_path, monkeypatch, inkling_tp4):
 
     def config():
-        s = create_inkling_server((target, draft), "greedy")
+        s = create_inkling_server(inkling_tp4, "greedy")
         s.n_slots = 23
         s.n_ctx = 23 * 256
         s.n_batch = s.n_ubatch = 256
@@ -661,3 +675,203 @@ def test_inkling_dspark_tp4_rollback_and_restore(tmp_path, monkeypatch):
     finally:
         s.stop()
 
+
+
+
+@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
+@pytest.mark.parametrize("inkling_tp4, require_accepts", [("varied", False), ("ties", True)], indirect=["inkling_tp4"], ids=["varied", "ties"])
+def test_inkling_dspark_tp4_compact_verify_keeps_whole_row_outputs(inkling_tp4, monkeypatch, require_accepts):
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SPLIT_MODE", "tensor")
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    n_predict = (1, 2, 18, 21, 19, 20, 22, 24)
+    options = (
+        {}, {"n_probs": 2}, {}, {"logit_bias": [[7, False], [8, False]]}, {},
+        {"repeat_penalty": 1.1, "repeat_last_n": 256}, {"logit_bias": [[7, False], [8, 0.125]]},
+        {"repeat_penalty": 0.9, "repeat_last_n": 64, "frequency_penalty": -0.5},
+    )
+    n_slots = len(n_predict)
+    n_rounds = 3
+
+    def run(compact):
+        monkeypatch.setenv("LLAMA_INKLING2_COMPACT_GREEDY", str(compact))
+        s = create_inkling_server(inkling_tp4, "greedy")
+        s.n_slots = n_slots
+        s.n_ctx = n_slots * 256
+        s.n_batch = s.n_ubatch = 256
+        s.fa = "on"
+        s.kv_unified = True
+        s.server_continuous_batching = True
+        s.start()
+        try:
+            outputs = []
+            for round_id in range(n_rounds):
+                ready = Barrier(n_slots)
+
+                def send(i):
+                    ready.wait()
+                    res = s.make_request("POST", "/completion", data={
+                        "prompt": INKLING_PROMPT * 4 + [31 + i + round_id],
+                        "id_slot": i,
+                        "temperature": 0.0,
+                        "logit_bias": [[7, False]],
+                        "top_k": 40,
+                        "top_p": 0.95,
+                        "min_p": 0.05,
+                        "seed": 42 + i,
+                        "n_predict": n_predict[i],
+                        "ignore_eos": True,
+                        "return_tokens": True,
+                        **options[i],
+                    })
+                    assert res.status_code == 200
+                    assert len(res.body["tokens"]) == n_predict[i]
+                    return res.body["tokens"]
+
+                with ThreadPoolExecutor(max_workers=n_slots) as pool:
+                    outputs.extend(pool.map(send, range(n_slots)))
+            ledger = s.make_request("GET", "/ledger")
+            assert ledger.status_code == 200
+            drafted, accepted, _ = spec_counts(s)
+            assert drafted > 0
+            return outputs, ledger.body["slots"], int(drafted), int(accepted)
+        finally:
+            s.stop()
+
+    whole, whole_ledger, whole_drafted, whole_accepted = run(0)
+    compact, compact_ledger, compact_drafted, compact_accepted = run(1)
+    assert compact == whole
+    assert "spec.compact.rows" not in whole_ledger
+    rows = compact_ledger["spec.compact.rows"]["sum"]
+    nbytes = compact_ledger["spec.compact.record_bytes"]["sum"]
+    mixed = compact_ledger["spec.compact.mixed_ubatches"]["sum"]
+    # every slot but the one that reads probabilities, penalized and biased ones included (skip lists)
+    assert rows > sum(n_predict[i] for i in (0, 2, 3, 4, 5, 6, 7)) * n_rounds
+    assert mixed > 0
+    if require_accepts:
+        assert compact_accepted > 0 and whole_accepted > 0
+    whole_bytes = rows * fx.read_u32(inkling_tp4[0], "inkling2.vocab_size_unpadded") * 4
+    print(f"INKLING_DSPARK_COMPACT {sum(map(len, compact))} identical tokens, "
+          f"whole accepted {whole_accepted}/{whole_drafted}, compact accepted {compact_accepted}/{compact_drafted}, "
+          f"{rows} compact rows ({whole_bytes} -> {nbytes} bytes), {mixed} mixed ubatches")
+
+
+def _spec_verify_routes(pair, temperatures, monkeypatch, compact=True):
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    monkeypatch.setenv("LLAMA_INKLING2_COMPACT_GREEDY", str(int(compact)))
+    monkeypatch.setenv("LLAMA_INKLING2_COMPACT_SKIP_LEGACY", "0")
+    s = create_inkling_server(pair, "greedy")
+    s.n_slots = len(temperatures)
+    s.n_ctx = s.n_slots * 256
+    s.n_batch = s.n_ubatch = 256
+    s.kv_unified = True
+    s.server_continuous_batching = True
+    s.start()
+    try:
+        outputs = []
+        for wave in range(3):
+            ready = Barrier(s.n_slots)
+
+            def send(i):
+                temp = temperatures[i]
+                ready.wait()
+                res = s.make_request("POST", "/completion", data={
+                    "prompt": INKLING_PROMPT * 4 + [31 + wave + i],
+                    "id_slot": i, "temperature": temp, "top_k": 40, "top_p": 1.0, "min_p": 0.0,
+                    "repeat_penalty": 1.1 if temp == 0.0 else 1.0, "repeat_last_n": 16,
+                    "seed": 45 + i, "n_predict": 24, "ignore_eos": True, "return_tokens": True,
+                })
+                assert res.status_code == 200
+                return res.body["tokens"]
+
+            with ThreadPoolExecutor(max_workers=s.n_slots) as pool:
+                outputs.extend(pool.map(send, range(s.n_slots)))
+        res = s.make_request("GET", "/ledger")
+        assert res.status_code == 200
+        counts = {name.removeprefix("spec.verify_rows."): entry["sum"]
+                  for name, entry in res.body["slots"].items() if name.startswith("spec.verify_rows.")}
+        counts["mixed_topk"] = res.body["slots"].get("spec.compact.topk_mixed_ubatches", {}).get("sum", 0)
+        return outputs, counts
+    finally:
+        s.stop()
+
+
+def test_inkling_dspark_stochastic_verify_reads_top_k(inkling_pair, monkeypatch):
+    _, counts = _spec_verify_routes(inkling_pair, (0.8,), monkeypatch)
+    print(f"INKLING_VERIFY_CPU {counts}")
+    assert counts.get("temp.topk", 0) > 0, counts
+    assert counts.get("temp.whole", 0) == 0, counts
+
+
+@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
+@pytest.mark.parametrize("inkling_tp4", ["ties"], indirect=True)
+def test_inkling_dspark_tp4_verify_keeps_top_k_beside_skip(inkling_tp4, monkeypatch):
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SPLIT_MODE", "tensor")
+    for temps in ((0.8,), (0.8, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)):
+        old_tokens, old = _spec_verify_routes(inkling_tp4, temps, monkeypatch, compact=False)
+        tokens, counts = _spec_verify_routes(inkling_tp4, temps, monkeypatch)
+        print(f"INKLING_VERIFY_TP4 {temps}: top-k control {old}; compact on {counts}")
+        assert tokens == old_tokens
+        if temps[0] > 0:
+            assert counts.get("temp.topk", 0) > 0, counts
+            assert counts.get("temp.whole", 0) == 0, counts
+        if len(temps) > 1 and temps[0] > 0:
+            assert counts["mixed_topk"] > 0, counts
+            assert counts.get("greedy.topk", 0) > 0, counts
+            assert counts.get("greedy.whole", 0) == 0, counts
+        if not any(temps):
+            assert counts.get("greedy.skip", 0) > 0, counts
+            assert counts.get("greedy.whole", 0) == 0, counts
+            assert counts.get("greedy.topk", 0) == 0, counts
+
+
+@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
+def test_inkling_tp4_seeded_draw_ignores_skip_neighbors(inkling_tp4, monkeypatch):
+    # a seeded temperature slot draws on the device; greedy slots with a penalty read skip records. The seed's tokens
+    # must not depend on whether greedy slots share its ubatches
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    monkeypatch.setenv("LLAMA_INKLING2_COMPACT_GREEDY", "1")
+    s = ServerProcess()
+    s.model_hf_repo = None
+    s.model_hf_file = None
+    s.model_file = inkling_tp4[0]
+    s.n_gpu_layer = int(os.environ.get("N_GPU_LAYERS", 99))
+    s.n_slots = 4
+    s.n_ctx = 4 * 256
+    s.n_batch = s.n_ubatch = 256
+    s.fa = "on"
+    s.kv_unified = True
+    s.server_continuous_batching = True
+    s.start()
+
+    def draw():
+        res = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT, "id_slot": 0, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+            "seed": 45, "n_predict": 12, "ignore_eos": True, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    def greedy(i):
+        res = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT * 2 + [31 + i], "id_slot": i, "temperature": 0.0, "top_k": 40, "top_p": 0.95,
+            "min_p": 0.05, "repeat_penalty": 1.1, "repeat_last_n": 256, "n_predict": 32, "ignore_eos": True,
+            "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    try:
+        alone = draw()
+        ready = Barrier(4)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(lambda: (ready.wait(), draw())[1])]
+            futures += [pool.submit(lambda i=i: (ready.wait(), greedy(i))[1]) for i in (1, 2, 3)]
+            beside = futures[0].result()
+            for f in futures[1:]:
+                f.result()
+        ledger = s.make_request("GET", "/ledger")
+        assert ledger.status_code == 200
+        assert ledger.body["slots"]["spec.compact.rows"]["sum"] > 0
+        assert beside == alone
+    finally:
+        s.stop()

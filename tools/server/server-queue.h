@@ -21,6 +21,7 @@ private:
     bool running  = false;
     bool sleeping = false;
     bool req_stop_sleeping = false;
+    bool state_copy_ready = false;
     int64_t time_last_task = 0;
     int64_t update_deadline_us = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
@@ -49,6 +50,7 @@ private:
     // callback functions
     std::function<bool(server_task &&, bool)> callback_new_task;
     std::function<void(void)>                 callback_update_slots;
+    std::function<bool(void)>                 callback_can_sleep;
     std::vector<std::function<void(bool)>>    callback_sleeping_state;
 
 public:
@@ -62,6 +64,8 @@ public:
 
     // Add a new task, but defer until one slot is available
     void defer(server_task && task);
+    void wake_deferred_save(const server_save_key & key);
+    void notify_state_copy();
 
     // Get the next id for creating a new task
     int get_new_id();
@@ -165,6 +169,11 @@ public:
     // Register the function to be called when all slots data is ready to be processed
     void on_update_slots(std::function<void(void)> callback) {
         callback_update_slots = std::move(callback);
+    }
+
+    // A live transfer can notify the queue, so let it finish before tearing down the context.
+    void on_can_sleep(std::function<bool(void)> callback) {
+        callback_can_sleep = std::move(callback);
     }
 
     // Register callback for sleeping state change; multiple callbacks are allowed

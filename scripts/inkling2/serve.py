@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -55,7 +56,10 @@ PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
                  "draft": True, "draft_sampling": "greedy", "draft_depth": 7, "draft_adaptive": False,
                  "context": 6029312, "slot_context": CODING_SLOT_CONTEXT, "kv": "q4_0", "kv_mixed": True, "swa_kv": "q8_0",
-                 "cache_ram": 262144, "keep_graphs": 32, "keep_prompt_graphs": True, "prompt_shapes": 32,
+                 "cache_ram": 262144, "keep_graphs": 64, "keep_prompt_graphs": True, "prompt_shapes": 32,
+                 # v11 sweep (reports/inkling2-v11-host-and-ubatch): target ub2048 beat ub256 300.48 vs 217.59 tok/s warm23 e2e,
+                 # both with 64 kept graphs. The draft keeps its own 256-row ubatch.
+                 "ubatch_size": BATCH_SIZE,
                  # Prompt tokens beside decode match the 256-row retained prompt shape: in the v4 4-card run the
                  # 1024-token mixed steps took 260 ms to 1.41 s and stalled every decoding stream
                  # (reports/inkling2-4card-v4-combined-toks.md). A prompt read alone still fills -b 2048.
@@ -93,7 +97,7 @@ def arguments(argv=None):
     parser.add_argument("--model", type=Path, help="A local GGUF in place of the profile's pack")
     parser.add_argument("--draft", action=argparse.BooleanOptionalAction,
                         help="Use the paired native DSpark draft (tensor-4 default: on when serving the profile pack; "
-                             "also applies the draft layout: ubatch 256, full pool across all cards)")
+                             "also applies the draft layout: full pool across all cards)")
     parser.add_argument("--draft-layout", action=argparse.BooleanOptionalAction,
                         help="Apply the draft layout without a draft: the matched control of a draft A/B")
     parser.add_argument("--draft-model", type=Path, help="An explicit Inkling DSpark GGUF with its own vocabulary tensors")
@@ -152,10 +156,11 @@ def arguments(argv=None):
                              "(tensor-4 default; neutral greedy chains with static exclusions only)")
     parser.add_argument("--reference-sinks", action="store_true",
                         help="Use the padded, shifted relative-position table for comparison with the original attention")
-    parser.add_argument("--ubatch-size", type=int,
-                        help=f"Maximum tokens in one physical microbatch (1..{BATCH_SIZE}, default: {BATCH_SIZE} or {DRAFT_UBATCH_SIZE} with a draft)")
+    parser.add_argument("--ubatch-size", "-ub", type=int,
+                        help=f"Maximum target tokens in one physical microbatch (1..{BATCH_SIZE}, default: the profile's, {BATCH_SIZE}); "
+                             f"the draft keeps its own {DRAFT_UBATCH_SIZE}")
     parser.add_argument("--keep-graphs", "--kept-graphs", type=int, metavar="N",
-                        help="Keep up to N scheduler graphs (0..256; 0 disables, tensor-4 default: 32) and reuse matching "
+                        help="Keep up to N scheduler graphs (0..256; 0 disables, tensor-4 default: 64) and reuse matching "
                              "batch shapes across sessions with fixed convolution rows.")
     parser.add_argument("--expert-row-limit", type=expert_row_limit, metavar="N|auto",
                         help="Try the SM120 Q3_K/Q4_K/Q5_K routed matrix-vector kernel up to N rows (8..32); "
@@ -246,16 +251,17 @@ def arguments(argv=None):
     text = cli_args.tuned.read_text() if cli_args.tuned.exists() else ""
     tuned = json.loads(text).get(cli_args.profile, {}) if text.strip() else {}
     # The search's options go first, so the same option on the command line replaces them
-    args = parser.parse_args([word for name, value in tuned.items() if name.startswith("--")
+    args = parser.parse_args([word for name, value in tuned.items() if name.startswith("--") and name not in GRAPH_OPTIONS
                               for word in option_words(name, value)] + argv)
     args.explicit = explicit
-    args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--")}
+    args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--") and name not in GRAPH_ENV}
     profile = PROFILES[args.profile]
+    args.keep_graphs, args.meta_graphs = graph_count(cli_args.keep_graphs, tuned, profile)
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
                           ("mean_mask_decode", True), ("reduction_route", "host"),
                           ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("draft_adaptive", False), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
-                          ("keep_graphs", 0), ("keep_prompt_graphs", False), ("prompt_shapes", None),
+                          ("keep_prompt_graphs", False), ("prompt_shapes", None),
                           ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
                           ("stable_prefill", False), ("sort_expert_rows", True), ("query_first_decode", True),
                           ("compact_greedy", True), ("kv_runs", True), ("packed_prefill", True),
@@ -278,6 +284,41 @@ def arguments(argv=None):
         args.host_owner_rows = (profile.get("host_owner_rows", False) and args.reduction_route == profile["reduction_route"]
                                 and args.reduction_wire == "bf16")
     return args
+
+
+GRAPH_OPTIONS = ("--keep-graphs", "--kept-graphs")
+GRAPH_ENV = ("LLAMA_GRAPH_SLOTS", "GGML_META_CAPTURE_GRAPHS")
+ENGINE_GRAPHS, ENGINE_META_GRAPHS = 32, 46  # the engine's defaults when neither variable is set
+MAX_GRAPHS = 1024  # the engine's cap for LLAMA_GRAPH_SLOTS and GGML_META_CAPTURE_GRAPHS (tunables.toml)
+
+
+def saved_int(name, value, low, high):
+    """A saved setting as an integer in low..high, or None with a warning. Only an int or a string of digits counts."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+        number = int(value)
+    else:
+        number = None
+    if number is None or not low <= number <= high:
+        print(f"serve.py: ignoring saved {name}={value!r}: not an integer in {low}..{high}", file=sys.stderr)
+        return None
+    return number
+
+
+def graph_count(cli, tuned, profile):
+    """Kept graphs and a saved meta capture count or None: CLI, saved option, saved env, profile, engine default.
+    A saved value means what the same option means: 0 turns graph reuse off."""
+    if cli is not None:
+        return cli, None
+    for name in GRAPH_OPTIONS:
+        if name in tuned and (count := saved_int(name, tuned[name], 0, MAX_GRAPHS)) is not None:
+            return count, None
+    if "LLAMA_GRAPH_SLOTS" in tuned and (count := saved_int("LLAMA_GRAPH_SLOTS", tuned["LLAMA_GRAPH_SLOTS"], 0, MAX_GRAPHS)) is not None:
+        meta = tuned.get("GGML_META_CAPTURE_GRAPHS")
+        # the meta count the search measured beside this count
+        return count, saved_int("GGML_META_CAPTURE_GRAPHS", meta, 2, sys.maxsize) if meta is not None and count > 0 else None
+    return profile.get("keep_graphs", ENGINE_GRAPHS), None
 
 
 def option_words(name, value):
@@ -321,10 +362,10 @@ def make_plan(args):
         raise ValueError(f"slots must be 1..{MAX_SLOTS}")
     ubatch_size = args.ubatch_size
     if ubatch_size is None:
-        ubatch_size = DRAFT_UBATCH_SIZE if draft_layout else BATCH_SIZE
+        ubatch_size = profile.get("ubatch_size", BATCH_SIZE)
     if not 1 <= ubatch_size <= BATCH_SIZE:
         raise ValueError(f"ubatch-size must be 1..{BATCH_SIZE}")
-    if not 0 <= args.keep_graphs <= 256:
+    if "keep_graphs" in args.explicit and not 0 <= args.keep_graphs <= 256:
         raise ValueError("keep-graphs must be 0..256")
     if not 0 <= args.checkpoint_rows <= 64:
         raise ValueError("checkpoint-rows must be 0..64")
@@ -477,15 +518,11 @@ def make_plan(args):
         env.pop("LLAMA_INKLING2_KV_MIXED_HOT", None)
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
-        meta_graphs = args.keep_graphs + prompt_headroom + args.checkpoint_rows
-        if args.keep_graphs != 32:
+        meta_graphs = min(args.meta_graphs or args.keep_graphs + prompt_headroom + args.checkpoint_rows, MAX_GRAPHS)
+        if args.keep_graphs != ENGINE_GRAPHS:
             env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
-        elif "keep_graphs" in args.explicit:
-            env.pop("LLAMA_GRAPH_SLOTS", None)
-        if meta_graphs != 46:
+        if meta_graphs != ENGINE_META_GRAPHS:
             env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
-        elif "keep_graphs" in args.explicit:
-            env.pop("GGML_META_CAPTURE_GRAPHS", None)
         set_default_on("LLAMA_GRAPH_PROMPT_KEPT", args.keep_prompt_graphs, "keep_prompt_graphs")
     else:
         env.update({"LLAMA_GRAPH_SLOTS": "3", "GGML_META_CAPTURE_GRAPHS": "4",

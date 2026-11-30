@@ -7,10 +7,12 @@
 #include "speculative.h"
 
 #undef NDEBUG
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <tuple>
 #include <vector>
 
 static const llama_model * g_model   = nullptr;
@@ -131,6 +133,337 @@ static void test_what_a_sequence_keeps() {
         assert(!jobs[0].error);
         assert(jobs[0].accepted == (n_remaining == 2 ? llama_tokens({a, b}) : n_remaining == 1 ? llama_tokens({a}) : llama_tokens({a, b, c, d})));
     }
+}
+
+static common_params_sampling greedy_params() {
+    common_params_sampling params;
+    params.seed = 19;
+    params.temp = 0.0f;
+    params.top_k = 0;
+    params.top_p = 1.0f;
+    params.min_p = 0.0f;
+    return params;
+}
+
+struct compact_row {
+    std::vector<llama_token> ids;
+    std::vector<float> logits;
+
+    llama_sampling_row view() const {
+        llama_sampling_row row = {};
+        row.token = LLAMA_TOKEN_NULL;
+        row.greedy_candidates = true;
+        row.candidates = ids.data();
+        row.sampled_logits = logits.data();
+        row.n_candidates = row.n_sampled_logits = ids.size();
+        return row;
+    }
+};
+
+static void test_compact_greedy_verify() {
+    const llama_token a = 1000, b = g_n_vocab/2 - 1, c = 3000, d = 4000, ban = 23;
+    const llama_token end = llama_vocab_eos(g_vocab);
+    const llama_token other = b + 1;
+    auto ra = only(a), rb = only(b), rc = only(c), rd = only(d), re = only(end);
+    rb[other] = rb[b];
+    for (bool filtered : {false, true}) {
+        auto params = greedy_params();
+        if (filtered) {
+            params.top_k = 40;
+            params.top_p = 0.95f;
+            params.min_p = 0.05f;
+            params.logit_bias = {{ban, -INFINITY}, {ban, -INFINITY}};
+        }
+        ra[ban] = filtered ? 1.0f : -1000.0f;
+        rb[ban] = ra[ban];
+        rc[ban] = ra[ban];
+        rd[ban] = ra[ban];
+        re[ban] = ra[ban];
+        const compact_row ca = filtered ? compact_row{{ban, a}, {1.0f, 0.0f}} : compact_row{{a}, {0.0f}};
+        const compact_row cb = filtered ? compact_row{{ban, b}, {1.0f, 0.0f}} : compact_row{{b}, {0.0f}};
+        const compact_row cc = filtered ? compact_row{{ban, c}, {1.0f, 0.0f}} : compact_row{{c}, {0.0f}};
+        const compact_row cd = filtered ? compact_row{{ban, d}, {1.0f, 0.0f}} : compact_row{{d}, {0.0f}};
+        const compact_row ce = filtered ? compact_row{{ban, end}, {1.0f, 0.0f}} : compact_row{{end}, {0.0f}};
+        const llama_tokens draft = {a, b, c}, eog_draft = {a, end, c}, mismatch = {c, b, c};
+        for (const auto & tc : std::vector<std::tuple<const llama_tokens *, int, llama_tokens>>{
+                {&draft, -1, {a, b, c, d}}, {&eog_draft, -1, {a, end}},
+                {&draft, 1, {a}}, {&draft, 2, {a, b}}, {&mismatch, -1, {a}}}) {
+            const auto & [proposed, remaining, expected] = tc;
+            const bool eog = proposed == &eog_draft;
+            common_sampler_ptr whole(common_sampler_init(g_model, params));
+            common_sampler_ptr cut(common_sampler_clone(whole.get()));
+            common_sampler_ptr checkpoint(common_sampler_clone(cut.get()));
+            assert(common_sampler_n_greedy_candidates(cut.get()) == (filtered ? 2 : 1));
+
+            std::vector<common_speculative_verify> jobs(2);
+            jobs[0].smpl = whole.get();
+            jobs[1].smpl = cut.get();
+            for (auto & job : jobs) {
+                job.draft = proposed;
+                job.n_remaining = remaining;
+            }
+            jobs[0].rows = {row_of(ra), row_of(eog ? re : rb), row_of(rc), row_of(rd)};
+            jobs[1].rows = {ca.view(), (eog ? ce : cb).view(), cc.view(), cd.view()};
+            jobs[1].rows.resize(common_speculative_n_check(proposed->size(), remaining) + 1);
+            common_speculative_sample_and_accept_batch(g_vocab, jobs, 2);
+            for (const auto & job : jobs) {
+                assert(!job.error && job.accepted == expected);
+                assert(common_sampler_last(job.smpl) == expected.back());
+            }
+            assert(common_sampler_next_seed(whole.get()) == common_sampler_next_seed(cut.get()));
+
+            common_sampler_copy(checkpoint.get(), cut.get());
+            common_speculative_sample_and_accept_batch(g_vocab, jobs, 2);
+            assert(!jobs[1].error && jobs[1].accepted == expected);
+            assert(common_sampler_last(cut.get()) == expected.back());
+            assert(common_sampler_next_seed(cut.get()) == common_sampler_next_seed(checkpoint.get()));
+        }
+    }
+
+    auto params = greedy_params();
+    params.grammar = {COMMON_GRAMMAR_TYPE_TOOL_CALLS, "root ::= .+"};
+    params.grammar_lazy = true;
+    params.grammar_triggers = {{COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN, "", a}};
+    common_sampler_ptr lazy(common_sampler_init(g_model, params));
+    const compact_row trigger{{a}, {0.0f}}, next{{b}, {0.0f}};
+    const llama_sampling_row rows[] = {trigger.view(), next.view()};
+    assert(common_sampler_backend_passive(lazy.get()));
+    assert(common_sampler_sample_and_accept_n(lazy.get(), g_vocab, rows, {a}) == llama_tokens{a});
+    assert(!common_sampler_backend_passive(lazy.get()));
+}
+
+static void test_compact_nonfinite_greedy() {
+    auto params = greedy_params();
+    params.top_p = 0.95f;
+    common_sampler_ptr smpl(common_sampler_init(g_model, params));
+    assert(common_sampler_n_greedy_candidates(smpl.get()) == 1);
+    const compact_row sticky{{0}, {NAN}}, skip{{5, 7}, {NAN, 3.0f}}, all_inf{{0}, {-INFINITY}};
+    assert(common_sampler_sample(smpl.get(), g_vocab, sticky.view()) == 0);
+    assert(common_sampler_sample(smpl.get(), g_vocab, skip.view()) == 7);
+    assert(common_sampler_sample(smpl.get(), g_vocab, all_inf.view()) == 0);
+}
+
+static void test_compact_refuses_other_samplers() {
+    const auto row = only(1000);
+    for (auto configure : std::vector<void (*)(common_params_sampling &)>{
+            [](auto & p) { p.penalty_repeat = 1.1f; },
+            [](auto & p) { p.logit_bias = {{5000, 1.0f}}; }}) {
+        auto params = greedy_params();
+        configure(params);
+        common_sampler_ptr smpl(common_sampler_init(g_model, params));
+        assert(common_sampler_n_greedy_candidates(smpl.get()) == 0);
+        assert(common_sampler_greedy_adjusted_max(smpl.get()) >= 0);
+    }
+    for (auto configure : std::vector<void (*)(common_params_sampling &)>{
+            [](auto & p) { p.typ_p = 0.95f; },
+            [](auto & p) { p.xtc_probability = 0.5f; },
+            [](auto & p) { p.dry_multiplier = 0.5f; },
+            [](auto & p) { p.top_n_sigma = 1.0f; },
+            [](auto & p) { p.mirostat = 2; },
+            [](auto & p) { p.n_probs = 1; },
+            [](auto & p) { p.temp = 0.5f; }}) {
+        auto params = greedy_params();
+        configure(params);
+        common_sampler_ptr smpl(common_sampler_init(g_model, params));
+        assert(common_sampler_n_greedy_candidates(smpl.get()) == 0);
+        assert(common_sampler_greedy_adjusted_max(smpl.get()) == -1);
+        assert(common_sampler_sample(smpl.get(), g_vocab, row_of(row)) == 1000);
+    }
+    // a penalty after a filter changes only the tokens the filter kept: not the argmax of adjusted logits
+    auto params = greedy_params();
+    params.penalty_repeat = 1.1f;
+    params.top_k = 40;
+    params.samplers = {COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_PENALTIES, COMMON_SAMPLER_TYPE_TEMPERATURE};
+    common_sampler_ptr late(common_sampler_init(g_model, params));
+    assert(common_sampler_greedy_adjusted_max(late.get()) == -1);
+}
+
+// What get_candidates_ith gives for a skip row (ggml_top_k_candidates_sample with skip_ids): each of 4 vocab parts'
+// best token outside the list, greedy order (first NaN only at token 0), then the raw logit of every listed ID.
+static compact_row skip_row(const std::vector<float> & logits, const std::vector<llama_token> & skip) {
+    constexpr int parts = 4;
+    const int32_t shard = (g_n_vocab + parts - 1)/parts;
+    std::vector<bool> listed(g_n_vocab);
+    for (const auto id : skip) {
+        listed[id] = true;
+    }
+    compact_row row;
+    for (int p = 0; p < parts; ++p) {
+        int32_t best = -1;
+        for (int32_t t = p*shard; t < std::min(g_n_vocab, (p + 1)*shard); ++t) {
+            if (listed[t] || (std::isnan(logits[t]) && t != 0)) {
+                continue;
+            }
+            if (best < 0 || logits[t] > logits[best]) {
+                best = t;
+            }
+        }
+        if (best >= 0) {
+            row.ids.push_back(best);
+            row.logits.push_back(logits[best]);
+        }
+    }
+    for (const auto id : skip) {
+        row.ids.push_back(id);
+        row.logits.push_back(logits[id]);
+    }
+    return row;
+}
+
+// The list the server gives a slot before a decode (set_greedy_skip_lists): token 0, the IDs its chain changes, and
+// the draft.
+static std::vector<llama_token> skip_list(const common_sampler * smpl, const llama_tokens & draft) {
+    std::vector<llama_token> ids(1, 0);
+    common_sampler_greedy_adjusted(smpl, ids);
+    ids.insert(ids.end(), draft.begin(), draft.end());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    assert((int32_t) ids.size() <= common_sampler_greedy_adjusted_max(smpl) + 1 + (int32_t) draft.size());
+    return ids;
+}
+
+// Skip rows verify a draft as whole rows do, for penalized and biased greedy chains: the same tokens kept, the same
+// sampler after, and the same again after a checkpoint restore.
+static void test_compact_skip_verify() {
+    const llama_token end = llama_vocab_eos(g_vocab);
+    std::vector<void (*)(common_params_sampling &)> chains = {
+        [](auto & p) { p.logit_bias = {{23, -INFINITY}, {77, -INFINITY}}; },
+        [](auto & p) { p.logit_bias = {{501, 5.0f}, {502, -3.0f}, {501, 0.25f}}; },
+        [](auto & p) { p.penalty_repeat = 1.1f; p.penalty_last_n = 256; },
+        [](auto & p) { p.penalty_repeat = 0.9f; p.penalty_freq = -0.5f; p.penalty_last_n = 64; },
+        // scripts/glm53/rate.py over the default chain
+        [](auto & p) { p.penalty_repeat = 1.1f; p.penalty_last_n = 256; p.top_k = 40; p.top_p = 0.95f; p.min_p = 0.05f; },
+        [](auto & p) { p.penalty_repeat = 1.1f; p.penalty_last_n = 256; p.logit_bias = {{503, 2.0f}}; p.top_k = 40; },
+    };
+    std::mt19937 rng(4242);
+    std::uniform_int_distribution<int32_t> any_token(1, g_n_vocab - 1);
+    std::uniform_int_distribution<int32_t> recent(1000, 1063);
+    std::normal_distribution<float> noise(0.0f, 1.0f);
+    size_t n_rows = 0, n_kept = 0, max_list = 0;
+    for (size_t c = 0; c < chains.size(); ++c) {
+        auto params = greedy_params();
+        chains[c](params);
+        common_sampler_ptr base(common_sampler_init(g_model, params));
+        // a whole row of a chain cut to its largest logits first never selects a NaN, token 0's included; a row of
+        // every token's through a top-k has no fixed answer for one
+        const bool cut_first = common_sampler_n_candidates(base.get()) > 0;
+        const bool nan_ok    = cut_first || params.top_k <= 0;
+        assert(common_sampler_greedy_adjusted_max(base.get()) >= 0);
+        // a history the window holds, each token several times, so the penalties change the winners below
+        llama_tokens history;
+        for (int i = 0; i < 300; ++i) {
+            history.push_back(recent(rng));
+            common_sampler_accept(base.get(), history.back(), true);
+        }
+        for (int trial = 0; trial < 24; ++trial) {
+            // rows whose largest raw logits are recent tokens, an unpenalized rival tied with a penalized one after
+            // the penalty, and a few ties and NaNs
+            std::vector<std::vector<float>> rows(8, std::vector<float>(g_n_vocab));
+            for (auto & row : rows) {
+                for (auto & v : row) {
+                    v = noise(rng);
+                }
+                for (int k = 0; k < 6; ++k) {
+                    row[recent(rng)] = 6.0f + noise(rng);
+                }
+                const llama_token h = history[history.size() - 1 - (rng() % 50)];
+                row[h] = 9.0f;
+                row[any_token(rng)] = 9.0f/1.1f;
+                row[any_token(rng)] = 9.0f/1.1f;
+                row[501] = row[502] = row[503] = 4.0f;
+                row[any_token(rng)] = row[any_token(rng)] = 8.5f;
+                if (nan_ok && trial % 4 == 1) {
+                    row[any_token(rng)] = NAN;
+                }
+                if (cut_first && trial % 8 == 5) {
+                    row[0] = NAN;
+                }
+                // fewer numbers than the cut keeps: NaN everywhere but the strongest tokens
+                if (cut_first && trial % 12 == 7) {
+                    for (auto & v : row) {
+                        v = v > 5.0f ? v : NAN;
+                    }
+                }
+                if (trial % 8 == 3) {
+                    row[0] = row[h];
+                }
+            }
+            // the draft the whole rows accept, then cut by a mismatch, an EOG, or the output limit
+            common_sampler_ptr probe(common_sampler_clone(base.get()));
+            llama_tokens draft;
+            for (int i = 0; i < 7; ++i) {
+                draft.push_back(common_sampler_sample(probe.get(), g_vocab, row_of(rows[i])));
+                common_sampler_accept(probe.get(), draft.back(), true);
+            }
+            const int kind = trial % 6;
+            int32_t n_remaining = -1;
+            if (kind == 1) {
+                draft[rng() % 7] = any_token(rng);
+            } else if (kind == 2) {
+                draft[3] = end;
+                rows[3][end] = 50.0f;
+            } else if (kind == 3) {
+                n_remaining = 1 + trial % 2;
+            } else if (kind == 4) {
+                draft.resize(1 + rng() % 7);
+            }
+
+            common_sampler_ptr whole(common_sampler_clone(base.get()));
+            common_sampler_ptr cut(common_sampler_clone(base.get()));
+            common_sampler_ptr checkpoint(common_sampler_clone(base.get()));
+            const auto skip = skip_list(cut.get(), draft);
+            max_list = std::max(max_list, skip.size());
+            std::vector<compact_row> compact;
+            for (size_t i = 0; i <= draft.size(); ++i) {
+                compact.push_back(skip_row(rows[i], skip));
+            }
+
+            std::vector<common_speculative_verify> jobs(2);
+            jobs[0].smpl = whole.get();
+            jobs[1].smpl = cut.get();
+            for (auto & job : jobs) {
+                job.draft = &draft;
+                job.n_remaining = n_remaining;
+            }
+            const size_t n_check = common_speculative_n_check(draft.size(), n_remaining);
+            for (size_t i = 0; i <= n_check; ++i) {
+                jobs[0].rows.push_back(row_of(rows[i]));
+                jobs[1].rows.push_back(compact[i].view());
+            }
+            common_speculative_sample_and_accept_batch(g_vocab, jobs, 2);
+            assert(!jobs[0].error && !jobs[1].error);
+            if (jobs[0].accepted != jobs[1].accepted) {
+                fprintf(stderr, "FAIL skip verify chain=%zu trial=%d kept %zu vs %zu\n", c, trial,
+                        jobs[0].accepted.size(), jobs[1].accepted.size());
+                assert(false);
+            }
+            assert(common_sampler_last(whole.get()) == common_sampler_last(cut.get()));
+            const llama_tokens kept = jobs[1].accepted;
+            n_rows += n_check + 1;
+            n_kept += jobs[1].accepted.size();
+
+            // the samplers after verify agree on a fresh row, penalties included
+            const auto & fresh = rows[7];
+            const auto fresh_skip = skip_list(cut.get(), {});
+            assert(common_sampler_sample(whole.get(), g_vocab, row_of(fresh)) ==
+                   common_sampler_sample(cut.get(), g_vocab, skip_row(fresh, fresh_skip).view()));
+
+            // rollback: the restored sampler verifies the same rows to the same tokens
+            common_sampler_copy(checkpoint.get(), cut.get());
+            jobs.resize(1);
+            jobs[0] = {};
+            jobs[0].smpl = cut.get();
+            jobs[0].draft = &draft;
+            jobs[0].n_remaining = n_remaining;
+            for (size_t i = 0; i <= n_check; ++i) {
+                jobs[0].rows.push_back(compact[i].view());
+            }
+            common_speculative_sample_and_accept_batch(g_vocab, jobs, 1);
+            assert(!jobs[0].error && jobs[0].accepted == kept);
+            assert(common_sampler_last(cut.get()) == kept.back());
+        }
+    }
+    printf("skip verify: %zu rows, %zu tokens kept, longest list %zu\n", n_rows, n_kept, max_list);
 }
 
 // rows a drafter guesses right six times in ten: logits of unit noise, and one token holding 0.6 of the probability
@@ -438,6 +771,10 @@ int main(int argc, char ** argv) {
     g_n_vocab = llama_vocab_n_tokens(g_vocab);
 
     test_what_a_sequence_keeps();
+    test_compact_greedy_verify();
+    test_compact_nonfinite_greedy();
+    test_compact_refuses_other_samplers();
+    test_compact_skip_verify();
     test_side_by_side_keeps_what_each_keeps_alone();
     test_rejection_side_by_side_keeps_what_each_keeps_alone();
     test_rejection_keeps_the_target_distribution(5);

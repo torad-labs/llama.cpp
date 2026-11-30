@@ -61,6 +61,19 @@ LLAMA_API bool llama_set_mtp_graph_reuse(struct llama_context * ctx, int32_t n_m
 // False for any other sampler, and for a grammar that constrains (triggered, or not lazy).
 LLAMA_API bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl);
 
+// A temperature-zero greedy chain whose logit changes are one bias and one penalties sampler, before any filter: the
+// most token IDs it can change (distinct bias IDs plus the penalty window), or -1 for any other chain.
+LLAMA_API int32_t llama_sampler_chain_greedy_adjusted_max(const struct llama_sampler * chain);
+
+// Append the token IDs such a chain changes now: its bias IDs and the tokens in its penalty window.
+LLAMA_API void llama_sampler_chain_greedy_adjusted(const struct llama_sampler * chain, std::vector<llama_token> & ids);
+
+// Select from a greedy shortlist of raw logits: the chain's bias and penalties are applied here, in chain order. The
+// shortlist must hold every adjusted ID and the best unadjusted one. skip_nan: no NaN is selected, as a whole row cut
+// to its largest logits first selects (common_sampler_top_k_candidates); else a NaN at token 0 is, as a scan in token
+// order selects, and token 0 must then be in the shortlist when it is NaN.
+LLAMA_API llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_sampler * chain, const llama_sampling_row & row, bool skip_nan);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

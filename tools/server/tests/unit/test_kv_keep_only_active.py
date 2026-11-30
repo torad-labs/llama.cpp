@@ -4,7 +4,9 @@ import random
 import re
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Generator, cast
+
 import pytest
 import requests
 from utils import *
@@ -223,6 +225,138 @@ def test_exchange_save_async(monkeypatch):
     assert replies[0] == replies[1]
 
 
+@pytest.fixture
+def hold_victim_save(tmp_path, monkeypatch):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("requires a FIFO for the state transfer latch")
+    fifo = tmp_path / "release"
+    os.mkfifo(fifo)
+    monkeypatch.setenv("LLAMA_STATE_SAVE_ASYNC", "1")
+    monkeypatch.setenv("LLAMA_STATE_RESTORE_ASYNC", "1")
+    monkeypatch.setenv("LLAMA_TEST_STATE_SAVE_HOLD", str(fifo))
+    return fifo
+
+
+def _exchange_turn(prompt, **kwargs):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "cache_prompt": True, "n_predict": 1, **kwargs}, timeout=30)
+    assert res.status_code == 200, res.body
+    return res.body
+
+
+def _held_exchange(fifo, pool, prompt):
+    log = LogReader(server.log_path)
+    displaced = pool.submit(_exchange_turn, prompt, id_slot=0)
+    assert "save=saving" in log.wait_for("save=saving")
+    _wait_held_save(fifo)
+    return displaced
+
+
+def _wait_held_save(fifo):
+    held = fifo.with_suffix(".held")
+    deadline = time.monotonic() + 2
+    while (not held.exists() or not held.read_text().strip()) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert held.read_text().strip() == "0"
+
+
+def _release_exchange(fifo):
+    if (fifo.parent / "release.held").exists():
+        with fifo.open("w") as release:
+            release.write("1")
+
+
+def _launch_span_ms(log):
+    times = []
+    for line in log.splitlines():
+        if "processing task, is_child =" in line and not re.search(r"\bid\s+0 \|", line):
+            stamp = re.match(r"(\d+)\.(\d+)\.(\d+)\.(\d+)", line)
+            assert stamp, line
+            minutes, seconds, millis, micros = map(int, stamp.groups())
+            times.append(((minutes * 60 + seconds) * 1000 + millis) * 1000 + micros)
+    assert len(times) >= 4, log
+    return (times[-1] - times[0]) / 1000
+
+
+def test_free_slots_admit_a_burst_during_a_victim_save(hold_victim_save, monkeypatch):
+    fifo = hold_victim_save
+    monkeypatch.setenv("LLAMA_ARG_LOG_TIMESTAMPS", "1")
+    monkeypatch.setenv("LLAMA_ARG_LOG_PREFIX", "1")
+    server.no_cache_idle_slots = True
+    server.n_slots, server.n_ctx = 6, 2048
+    resume = LONG_PROMPT + " Then he saw a castle."
+    server.start()
+    _exchange_turn(LONG_PROMPT, id_slot=0)
+    control = _exchange_turn(resume, id_slot=0)
+    server.stop()
+    server.start()
+    _exchange_turn(LONG_PROMPT, id_slot=0)
+    log = LogReader(server.log_path)
+    log.drain()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        try:
+            _exchange_turn("Before the wave, a red kite.", id_slot=1)
+            displaced = _held_exchange(fifo, pool, OTHER_PROMPT)
+            requests = [pool.submit(_exchange_turn, text) for text in (
+                "A zebra walks home.", "Candles burn brightly.", "Winter arrives early.")]
+            _, blocked = wait(requests, timeout=2)
+            if not blocked:
+                observed = log.drain()
+                print(f"victim-save burst first-to-last launch: {_launch_span_ms(observed):.3f} ms", flush=True)
+                log = LogReader(server.log_path)
+                log.drain()
+                assert "cache_save reason=saved slot=0" not in observed
+        finally:
+            _release_exchange(fifo)
+        assert displaced.result()["id_slot"] == 0
+        for request in requests:
+            request.result()
+        if blocked:
+            print(f"victim-save burst first-to-last launch: {_launch_span_ms(log.drain()):.3f} ms", flush=True)
+        assert not blocked, "an empty slot waited for an unrelated save"
+    returned = _exchange_turn(resume, id_slot=5)
+    assert returned["id_slot"] == 5
+    assert "cache_restore reason=restored slot=5" in log.wait_for("cache_restore reason=restored slot=5")
+    assert returned["content"] == control["content"]
+    assert {key: returned["timings"][key] for key in ("cache_n", "prompt_n")} == {
+        key: control["timings"][key] for key in ("cache_n", "prompt_n")}
+
+
+def test_victim_saves_use_credit_without_blocking_ready_slots(hold_victim_save, monkeypatch):
+    fifo = hold_victim_save
+    monkeypatch.setenv("LLAMA_STATE_SAVE_CONCURRENCY", "2")
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "0")
+    server.no_cache_idle_slots = True
+    server.n_slots, server.n_ctx = 4, 4096
+    server.start()
+    resident = ("Crocodiles guard the river. " * 16).strip()
+    for slot, prompt in enumerate((LONG_PROMPT * 2, "Sparrows sing.", resident, OTHER_PROMPT * 2)):
+        _exchange_turn(prompt, id_slot=slot)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        try:
+            first = _held_exchange(fifo, pool, "Dragons soar above the village.")
+            log = LogReader(server.log_path)
+            second = pool.submit(_exchange_turn, "A blue whale swims north.")
+            assert "cache_save reason=saving slot=1" in log.wait_for("cache_save reason=saving slot=1")
+            third = pool.submit(_exchange_turn, "Unrelated food: tomatoes.", id_slot=3)
+            assert "save=deferred_credit" in log.wait_for("save=deferred_credit")
+            named = pool.submit(_exchange_turn, "A patient visitor.", id_slot=0)
+            returning = pool.submit(_exchange_turn, LONG_PROMPT * 2 + " The knight returned.")
+            assert "for saving prefix" in log.wait_for("for saving prefix")
+
+            ready = pool.submit(_exchange_turn, resident + " They watch for boats.").result(timeout=2)
+            assert ready["id_slot"] == 2 and ready["timings"]["cache_n"] > 0
+            assert all(not request.done() for request in (first, second, third, named, returning))
+        finally:
+            _release_exchange(fifo)
+        assert first.result()["id_slot"] == named.result()["id_slot"] == 0
+        second.result()
+        assert third.result()["id_slot"] == 3
+        assert returning.result()["timings"]["cache_n"] > 0
+
+
 # LLAMA_PROMPT_CACHE_DIR: the sessions of a server that is stopped are files in the directory, and the server started next
 # with the same model takes them into its prompt cache. Both conversations come back with as many tokens reused and the
 # same replies as on a server that never stopped
@@ -431,6 +565,45 @@ def test_pool_pressure_purges_idle_before_rejecting():
     assert resumed.body["timings"]["cache_n"] >= 349
     metrics = server.make_request("GET", "/metrics").body
     assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+
+
+@pytest.mark.parametrize("save_reason", ["exchange", "idle"])
+def test_pool_pressure_reuses_slot_after_its_save(hold_victim_save, save_reason):
+    fifo = hold_victim_save
+    server.server_metrics = True
+    server.no_cache_idle_slots = True
+    server.slot_idle_offload = int(save_reason == "idle")
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    tokenized = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5})
+    assert tokenized.status_code == 200
+    tokens = tokenized.body["tokens"]
+    assert len(tokens) > 370
+
+    _exchange_turn(tokens[:350], id_slot=0)
+    displaced = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            if save_reason == "exchange":
+                displaced = _held_exchange(fifo, pool, "A violet flower.")
+            else:
+                _wait_held_save(fifo)
+            log = LogReader(server.log_path)
+            log.drain()
+            request = pool.submit(_exchange_turn, list(reversed(tokens[:350])), id_slot=1)
+            assert "processing task, is_child =" in log.wait_for("processing task, is_child =")
+            done, _ = wait([request], timeout=0.5)
+            assert not done, "admission rejected a request while its chosen victim was still saving"
+        finally:
+            _release_exchange(fifo)
+        assert request.result()["id_slot"] == 1
+        if displaced is not None:
+            assert displaced.result()["id_slot"] == 0
+
+    resumed = _exchange_turn(tokens[:370], id_slot=0)
+    assert resumed["timings"]["cache_n"] >= 349
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in server.make_request("GET", "/metrics").body
 
 
 @pytest.mark.parametrize("stream,ctx_size", [(False, 512), (True, 512), (False, 1024)])

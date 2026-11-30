@@ -268,6 +268,7 @@ extern "C" {
     typedef bool   (*ggml_backend_graph_capturable_t)(ggml_backend_t backend, struct ggml_cgraph * cgraph);
     typedef void   (*ggml_backend_capture_begin_t)(ggml_backend_t backend);
     typedef void * (*ggml_backend_capture_end_t)(ggml_backend_t backend);
+    typedef void * (*ggml_backend_capture_end_ranked_t)(ggml_backend_t backend, int rank, uint64_t parent_uid, uint64_t split_uid);
     // optional: whether the backend's device has no room for a capture's executable now. Asked before begin: the
     // caller puts the capture off and evaluates its steps, since a backend may be unable to fail end's instantiation
     // safely once the device is full.
@@ -418,6 +419,7 @@ extern "C" {
 
     // Get the number of splits of the last graph
     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+    GGML_API uint64_t             ggml_backend_sched_get_split_uid(ggml_backend_sched_t sched, int split);
     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
 
     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
@@ -428,6 +430,8 @@ extern "C" {
     // graph. ggml_backend_sched_get_buffer_size then gives the shared buffer's size where the graph took it
     // (ggml_backend_sched_buffer_is_shared).
     GGML_API void                       ggml_backend_sched_set_shared_buffers(ggml_backend_sched_t sched, ggml_gallocr_shared_t shared);
+    // Do not grow the arena or allocate a private compute buffer for this scheduler's next graph.
+    GGML_API void                 ggml_backend_sched_set_shared_only(ggml_backend_sched_t sched, bool shared_only);
     GGML_API bool                       ggml_backend_sched_buffer_is_shared(ggml_backend_sched_t sched, ggml_backend_t backend);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);

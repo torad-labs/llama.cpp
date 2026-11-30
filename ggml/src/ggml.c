@@ -5484,13 +5484,14 @@ struct ggml_tensor * ggml_top_k_candidates_bounded(
         int                   n_parts,
         int                   n_vocab,
         bool                  first_nan) {
-    return ggml_top_k_candidates_sample(ctx, a, NULL, k, n_parts, n_vocab, first_nan);
+    return ggml_top_k_candidates_sample(ctx, a, NULL, NULL, k, n_parts, n_vocab, first_nan);
 }
 
 struct ggml_tensor * ggml_top_k_candidates_sample(
         struct ggml_context * ctx,
         struct ggml_tensor  * a,
         struct ggml_tensor  * draw_params,
+        struct ggml_tensor  * skip_ids,
         int                   k,
         int                   n_parts,
         int                   n_vocab,
@@ -5503,10 +5504,16 @@ struct ggml_tensor * ggml_top_k_candidates_sample(
         GGML_ASSERT(draw_params->ne[0] == 2 && draw_params->ne[1] == a->ne[1] && draw_params->ne[2] == 1 && draw_params->ne[3] == 1);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, k, n_parts, a->ne[1]);
+    if (skip_ids) {
+        GGML_ASSERT(k == 1 && first_nan && !draw_params);
+        GGML_ASSERT(skip_ids->type == GGML_TYPE_I32 && ggml_is_contiguous(skip_ids) && skip_ids->ne[2] == 1 && skip_ids->ne[3] == 1);
+        GGML_ASSERT(skip_ids->ne[0] > 0 && skip_ids->ne[0] <= INT32_MAX - 2 && skip_ids->ne[1] == a->ne[1]);
+    }
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, skip_ids ? 2 + skip_ids->ne[0] : k, n_parts, a->ne[1]);
     result->op     = GGML_OP_TOP_K_CANDIDATES;
     result->src[0] = a;
     result->src[1] = draw_params;
+    result->src[2] = skip_ids;
     ggml_set_op_params_i32(result, 0, 0); // global column offset, set by the Meta backend
     ggml_set_op_params_i32(result, 1, n_vocab);
     ggml_set_op_params_i32(result, 2, first_nan);

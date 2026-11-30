@@ -17,6 +17,7 @@ struct llama_model;
 struct llama_context;
 
 class llama_kpool_views;
+class llama_state_async;
 class llama_kv_runs;
 struct llama_kv_delta_state;
 
@@ -200,6 +201,7 @@ public:
     uint32_t get_n_stream() const;
     uint32_t get_n_devices() const;
     llama_swa_type get_swa_type() const { return swa_type; }
+    void set_state_transfers(llama_state_async * transfers) { state_transfers = transfers; }
     void add_state_seq_size(llama_state_seq_size & info) const;
 
     bool get_has_shift() const;
@@ -533,6 +535,7 @@ private:
 
     // this is the SWA type of the cache - not to be confused with the model SWA type
     const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
+    llama_state_async * state_transfers = nullptr;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;

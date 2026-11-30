@@ -1,6 +1,8 @@
 #include "llama-kv-cache.h"
+#include "llama-state-async.h"
 
 #include "gguf.h"
+#include "ggml-ledger.h"
 
 #include "../ggml/src/ggml-quants.h"
 
@@ -12,6 +14,7 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <array>
 #include <algorithm>
 #include <cassert>
 #include <cinttypes>
@@ -1249,6 +1252,18 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         n_tokens = n_tokens / n_seqs;
     }
 
+    // A masked SWA cell is still owned while its state rows are being transferred.
+    std::array<int8_t, LLAMA_MAX_SEQ> transferring = {};
+    const auto can_reclaim = [&](llama_seq_id owner) {
+        if (!state_transfers) {
+            return true;
+        }
+        auto & status = transferring[owner];
+        if (status == 0) {
+            status = state_transfers->pending(owner) ? -1 : 1;
+        }
+        return status > 0;
+    };
     slot_info res = {
         /*.s0   =*/ LLAMA_MAX_SEQ,
         /*.s1   =*/ 0,
@@ -1316,7 +1331,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                             continue;
                         }
                         --remaining;
-                        if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(owner) + 1)) {
+                        if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(owner) + 1) || !can_reclaim(owner)) {
                             can_use = false;
                             break;
                         }
@@ -3185,6 +3200,49 @@ bool llama_kv_cache_set_input_kq_mask(
 static constexpr int64_t LLAMA_KV_RESIDENT_KQ_MASK_MAX_ROWS = 32;
 static constexpr int64_t LLAMA_KV_RESIDENT_KV_RUNS_MAX_CAP  = 512 * 1024;
 
+enum class kv_delta_kind { cell_pos, kq_mask, kv_runs };
+
+static void kv_delta_record(kv_delta_kind kind, size_t changed, size_t rebuilt, size_t bytes, size_t spans) {
+    if (!ggml_ledger_on()) {
+        return;
+    }
+    struct slots {
+        int changed, rebuilt, bytes, spans;
+    };
+    static const slots metrics[] = {
+        { ggml_ledger_slot("kv.delta.cell_pos.changed_cells"), ggml_ledger_slot("kv.delta.cell_pos.rebuild_bytes"),
+          ggml_ledger_slot("kv.delta.cell_pos.submitted_bytes"), ggml_ledger_slot("kv.delta.cell_pos.submitted_spans") },
+        { ggml_ledger_slot("kv.delta.kq_mask.changed_words"), ggml_ledger_slot("kv.delta.kq_mask.rebuild_bytes"),
+          ggml_ledger_slot("kv.delta.kq_mask.submitted_bytes"), ggml_ledger_slot("kv.delta.kq_mask.submitted_spans") },
+        { ggml_ledger_slot("kv.delta.kv_runs.changed_entries"), ggml_ledger_slot("kv.delta.kv_runs.rebuild_bytes"),
+          ggml_ledger_slot("kv.delta.kv_runs.submitted_bytes"), ggml_ledger_slot("kv.delta.kv_runs.submitted_spans") },
+    };
+    const auto & m = metrics[size_t(kind)];
+    if (changed) { ggml_ledger_add(m.changed, changed); }
+    if (rebuilt) { ggml_ledger_add(m.rebuilt, rebuilt); }
+    if (spans) {
+        ggml_ledger_add(m.bytes, bytes);
+        ggml_ledger_add(m.spans, spans);
+    }
+}
+
+static int kv_delta_pinned_slot() {
+    static const int slot = [] {
+        const int id = ggml_ledger_slot("kv.delta.stage.pinned_bytes");
+        ggml_ledger_set(id, 0);
+        return id;
+    }();
+    return slot;
+}
+
+static bool kv_delta_buft_is_pinned(ggml_backend_buffer_type_t buft) {
+    const auto dev = ggml_backend_buft_get_device(buft);
+    const auto reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using pinned_fn = bool (*)(ggml_backend_buffer_type_t);
+    const auto pinned = reg ? (pinned_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_is_pinned") : nullptr;
+    return pinned && pinned(buft);
+}
+
 struct llama_kv_delta_buf {
     struct slot_t {
         ggml_backend_event_t              uploaded       = nullptr;
@@ -3192,17 +3250,23 @@ struct llama_kv_delta_buf {
         ggml_backend_buffer_t             stage_buf      = nullptr;
         uint8_t                         * stage_ptr      = nullptr;
         size_t                            stage_cap      = 0;
+        size_t                            pinned_bytes   = 0;
         std::vector<uint8_t>              stage_vec;
         std::vector<std::vector<uint8_t>> spill;
     };
 
+    static constexpr int    n_slots        = 4;
     ggml_context          * ctx            = nullptr;
     ggml_backend_buffer_t   buffer         = nullptr;
     ggml_tensor           * tensor         = nullptr;
     ggml_backend_t          upload_backend = nullptr;
-    slot_t                  slots[2]       = {};
+    slot_t                  slots[n_slots] = {};
     int                     cur_slot       = 0;
     size_t                  stage_used     = 0;
+    size_t                  staged_bytes   = 0;
+    size_t                  spill_bytes    = 0;
+    bool                    measure_stage  = ggml_ledger_on();
+    size_t                  max_stage_cap  = 0;
     bool                    batch_spans    = true;
 
     std::vector<ggml_tensor *> pending_tensors;
@@ -3210,9 +3274,39 @@ struct llama_kv_delta_buf {
     std::vector<size_t>        pending_offsets;
     std::vector<size_t>        pending_sizes;
 
+    static void release_stage(slot_t & sl) {
+        if (sl.stage_buf) {
+            if (sl.pinned_bytes) {
+                ggml_ledger_gauge_add(kv_delta_pinned_slot(), -(int64_t) sl.pinned_bytes);
+                sl.pinned_bytes = 0;
+            }
+            ggml_backend_buffer_free(sl.stage_buf);
+            sl.stage_buf = nullptr;
+        }
+        sl.stage_ptr = nullptr;
+        sl.stage_cap = 0;
+    }
+
+    void report_stage(const slot_t & sl) const {
+        if (measure_stage) {
+            kv_delta_pinned_slot();
+            static const int stage = ggml_ledger_slot("kv.delta.stage.bytes");
+            static const int alignment = ggml_ledger_slot("kv.delta.stage.alignment_bytes");
+            static const int spill = ggml_ledger_slot("kv.delta.stage.spill_bytes");
+            static const int pageable = ggml_ledger_slot("kv.delta.stage.pageable_bytes");
+            ggml_ledger_add(stage, staged_bytes + spill_bytes);
+            ggml_ledger_add(alignment, stage_used - staged_bytes);
+            if (spill_bytes) { ggml_ledger_add(spill, spill_bytes); }
+            const size_t pageable_bytes = spill_bytes + (sl.pinned_bytes ? 0 : staged_bytes);
+            if (pageable_bytes) { ggml_ledger_add(pageable, pageable_bytes); }
+        }
+    }
+
     void release_slots() {
         for (auto & sl : slots) {
             if (sl.upload_pending && sl.uploaded) {
+                static const int release_wait = ggml_ledger_slot("kv.delta.stage.release_wait_us");
+                ggml_ledger_timer t(release_wait);
                 ggml_backend_event_synchronize(sl.uploaded);
                 sl.upload_pending = false;
             }
@@ -3220,17 +3314,13 @@ struct llama_kv_delta_buf {
                 ggml_backend_event_free(sl.uploaded);
                 sl.uploaded = nullptr;
             }
-            if (sl.stage_buf) {
-                ggml_backend_buffer_free(sl.stage_buf);
-                sl.stage_buf = nullptr;
-            }
-            sl.stage_ptr = nullptr;
-            sl.stage_cap = 0;
+            release_stage(sl);
             sl.stage_vec.clear();
             sl.spill.clear();
         }
         cur_slot = 0;
         stage_used = 0;
+        max_stage_cap = 0;
     }
 
     ~llama_kv_delta_buf() {
@@ -3257,17 +3347,18 @@ struct llama_kv_delta_buf {
         }
         auto & sl = slots[cur_slot];
         if (sl.upload_pending && sl.uploaded) {
+            static const int wait = ggml_ledger_slot("kv.delta.stage.wait_us");
+            ggml_ledger_timer t(wait);
             ggml_backend_event_synchronize(sl.uploaded);
+            t.stop();
             sl.upload_pending = false;
         }
         if (need_bytes > sl.stage_cap) {
-            const size_t new_cap = std::max<size_t>(need_bytes, std::max<size_t>(sl.stage_cap * 2, 65536));
-            if (sl.stage_buf) {
-                ggml_backend_buffer_free(sl.stage_buf);
-                sl.stage_buf = nullptr;
-                sl.stage_ptr = nullptr;
-                sl.stage_cap = 0;
-            }
+            const size_t new_cap = std::max<size_t>(need_bytes, std::max<size_t>(std::max(sl.stage_cap * 2, max_stage_cap), 262144));
+            max_stage_cap = std::max(max_stage_cap, new_cap);
+            static const int grow = ggml_ledger_slot("kv.delta.stage.grow_us");
+            ggml_ledger_timer t(grow);
+            release_stage(sl);
             ggml_backend_dev_t dev = ggml_backend_get_device(backend);
             ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
             if (host_buft) {
@@ -3282,8 +3373,13 @@ struct llama_kv_delta_buf {
                 sl.stage_ptr = sl.stage_vec.data();
                 sl.stage_cap = new_cap;
             }
+            t.stop();
+            if (measure_stage && sl.stage_buf && kv_delta_buft_is_pinned(ggml_backend_buffer_get_type(sl.stage_buf))) {
+                sl.pinned_bytes = ggml_backend_buffer_get_size(sl.stage_buf);
+                ggml_ledger_gauge_add(kv_delta_pinned_slot(), sl.pinned_bytes);
+            }
         }
-        stage_used = 0;
+        stage_used = staged_bytes = spill_bytes = 0;
         sl.spill.clear();
         pending_tensors.clear();
         pending_data.clear();
@@ -3301,9 +3397,11 @@ struct llama_kv_delta_buf {
         if (sl.stage_ptr && aligned + nbytes <= sl.stage_cap) {
             dst_stage = sl.stage_ptr + aligned;
             stage_used = aligned + nbytes;
+            staged_bytes += nbytes;
         } else {
             sl.spill.emplace_back(nbytes);
             dst_stage = sl.spill.back().data();
+            spill_bytes += nbytes;
         }
         std::memcpy(dst_stage, src, nbytes);
         pending_tensors.push_back(dst);
@@ -3330,6 +3428,7 @@ struct llama_kv_delta_buf {
         pending_data.clear();
         pending_offsets.clear();
         pending_sizes.clear();
+        report_stage(slots[cur_slot]);
         record_upload();
     }
 
@@ -3338,6 +3437,8 @@ struct llama_kv_delta_buf {
         auto & sl = slots[cur_slot];
         std::memcpy(sl.stage_ptr, src, rows * width);
         ggml_backend_tensor_set_2d_async(upload_backend, dst, sl.stage_ptr, 0, width, rows, stride, width);
+        stage_used = staged_bytes = rows * width;
+        report_stage(sl);
         record_upload();
     }
 
@@ -3346,9 +3447,12 @@ struct llama_kv_delta_buf {
         if (sl.uploaded) {
             ggml_backend_event_record(sl.uploaded, upload_backend);
             sl.upload_pending = true;
-            cur_slot ^= 1;
+            cur_slot = (cur_slot + 1) % n_slots;
         } else {
+            static const int no_event_wait = ggml_ledger_slot("kv.delta.stage.no_event_wait_us");
+            ggml_ledger_timer t(no_event_wait);
             ggml_backend_synchronize(upload_backend);
+            t.stop();
             stage_used = 0;
             sl.spill.clear();
         }
@@ -3515,6 +3619,7 @@ void llama_kv_cache::sync_resident_cell_pos(ggml_tensor * dst, ggml_backend_sche
     size_t raw_bytes = 0;
     size_t stage_bytes = 0;
     bool did_full = false;
+    size_t changed = 0, rebuilt = 0;
 
     // Plane 0: cell positions across [0 .. cells.size()), never colliding with plane 1 at cp.tensor->nb[2].
     if (!p0_listed) {
@@ -3525,6 +3630,7 @@ void llama_kv_cache::sync_resident_cell_pos(ggml_tensor * dst, ggml_backend_sche
         if (hi > 0) {
             const size_t nb = hi * sizeof(llama_pos);
             p0_ranges.emplace_back(0, hi);
+            rebuilt += nb;
             raw_bytes   += nb;
             stage_bytes += (nb + 15) & ~size_t(15);
             did_full = true;
@@ -3535,6 +3641,7 @@ void llama_kv_cache::sync_resident_cell_pos(ggml_tensor * dst, ggml_backend_sche
             std::sort(dirty.begin(), dirty.end());
             dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
             delta_state->cell_pos_hi = std::max<size_t>({ delta_state->cell_pos_hi, (size_t) cells.used_max_p1(), (size_t) dirty.back() + 1 });
+            changed += dirty.size();
             build_ranges(dirty, p0_ranges, raw_bytes, stage_bytes);
         }
     }
@@ -3585,6 +3692,7 @@ void llama_kv_cache::sync_resident_cell_pos(ggml_tensor * dst, ggml_backend_sche
             if (hi_hot > 0) {
                 const size_t nb = hi_hot * sizeof(int32_t);
                 p1_ranges.emplace_back(0, hi_hot);
+                rebuilt += nb;
                 raw_bytes   += nb;
                 stage_bytes += (nb + 15) & ~size_t(15);
                 did_full = true;
@@ -3664,6 +3772,7 @@ void llama_kv_cache::sync_resident_cell_pos(ggml_tensor * dst, ggml_backend_sche
             }
             if (!p1_dirty.empty()) {
                 delta_state->hot_map_hi = std::max<size_t>(delta_state->hot_map_hi, (size_t) p1_dirty.back() + 1);
+                changed += p1_dirty.size();
                 build_ranges(p1_dirty, p1_ranges, raw_bytes, stage_bytes);
             }
         }
@@ -3681,6 +3790,7 @@ void llama_kv_cache::sync_resident_cell_pos(ggml_tensor * dst, ggml_backend_sche
     }
     delta_stats.cell_pos.spans += n_spans;
     delta_stats.cell_pos.bytes += raw_bytes;
+    kv_delta_record(kv_delta_kind::cell_pos, changed, rebuilt, raw_bytes, n_spans);
 
     if (backend) {
         cp.begin_upload(backend, stage_bytes);
@@ -3832,6 +3942,7 @@ void llama_kv_cache::sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch
         const size_t row_bytes = host_view.nb[1];
         const size_t nbytes = n_tokens * row_bytes;
         delta_stats.kq_mask.bytes += nbytes;
+        kv_delta_record(kv_delta_kind::kq_mask, 0, nbytes, nbytes, upload_words < n_words ? n_tokens : 1);
         if (upload_words < n_words) {
             delta_stats.kq_mask.delta_uploads++;
             delta_stats.kq_mask.spans += n_tokens;
@@ -3896,6 +4007,7 @@ void llama_kv_cache::sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch
     size_t raw_bytes   = 0;
     size_t total_bytes = 0;
     bool did_full = false;
+    size_t changed = 0, rebuilt = 0;
 
     for (uint32_t r = 0; r < n_tokens; ++r) {
         const llama_seq_id seq = ubatch->seq_id[r][0];
@@ -3940,6 +4052,7 @@ void llama_kv_cache::sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch
             if (!dw.empty()) {
                 std::sort(dw.begin(), dw.end());
                 dw.erase(std::unique(dw.begin(), dw.end()), dw.end());
+                changed += dw.size();
                 for (size_t idx = 0; idx < dw.size(); ) {
                     const size_t w0 = dw[idx];
                     size_t w1 = w0 + 1;
@@ -3956,6 +4069,7 @@ void llama_kv_cache::sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch
             }
         } else {
             cells.copy_seq_mask(seq, row_ptr, n_words, p_min, n_swa);
+            rebuilt += n_words * sizeof(uint16_t);
             rs = { seq, p_min, true, true };
             const size_t nb = n_words * sizeof(uint16_t);
             spans.push_back({ r * n_words * sizeof(uint16_t), row_ptr, nb });
@@ -3975,6 +4089,7 @@ void llama_kv_cache::sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch
     }
     delta_stats.kq_mask.spans += spans.size();
     delta_stats.kq_mask.bytes += raw_bytes;
+    kv_delta_record(kv_delta_kind::kq_mask, changed, rebuilt, raw_bytes, spans.size());
 
     if (backend) {
         km.begin_upload(backend, total_bytes);
@@ -4071,6 +4186,7 @@ void llama_kv_cache::sync_resident_kv_runs(ggml_tensor * dst, const llama_ubatch
     size_t raw_bytes   = 0;
     size_t stage_bytes = 0;
     bool did_full = false;
+    size_t changed = 0, rebuilt = 0;
     static const int32_t zero4[4] = { 0, 0, 0, 0 };
 
     for (int64_t s = 0; s < n_rows_p1; ++s) {
@@ -4088,6 +4204,7 @@ void llama_kv_cache::sync_resident_kv_runs(ggml_tensor * dst, const llama_ubatch
             raw_bytes   += nb;
             stage_bytes += nb;
             did_full = true;
+            rebuilt += nb;
             continue;
         }
 
@@ -4113,6 +4230,7 @@ void llama_kv_cache::sync_resident_kv_runs(ggml_tensor * dst, const llama_ubatch
             const int32_t * want = e < cur_len ? (tm + 4 * e) : zero4;
             int32_t * cur = sh + 4 * e;
             if (cur[0] != want[0] || cur[1] != want[1] || cur[2] != want[2] || cur[3] != want[3]) {
+                ++changed;
                 cur[0] = want[0];
                 cur[1] = want[1];
                 cur[2] = want[2];
@@ -4142,6 +4260,7 @@ void llama_kv_cache::sync_resident_kv_runs(ggml_tensor * dst, const llama_ubatch
     }
     delta_stats.kv_runs.spans += spans.size();
     delta_stats.kv_runs.bytes += raw_bytes;
+    kv_delta_record(kv_delta_kind::kv_runs, changed, rebuilt, raw_bytes, spans.size());
 
     auto & kr = delta_state->kv_runs;
     ggml_backend_t backend = sched ? ggml_backend_sched_get_tensor_backend(sched, dst) : nullptr;
@@ -4290,6 +4409,9 @@ void llama_kv_cache::set_input_cell_pos(ggml_tensor * dst, const llama_ubatch * 
             delta_stats.cell_pos.bytes += (size_t) n_kv * sizeof(int32_t);
         }
     }
+    const size_t spans = dst->ne[1] * dst->ne[2];
+    const size_t bytes = spans * n_kv * sizeof(llama_pos);
+    kv_delta_record(kv_delta_kind::cell_pos, 0, bytes, bytes, spans);
     delta_stats.cell_pos.calls++;
     delta_stats.cell_pos.full_uploads++;
 }
@@ -4322,6 +4444,7 @@ void llama_kv_cache::set_input_kv_runs(ggml_tensor * dst, const llama_ubatch * u
     delta_stats.kv_runs.full_uploads++;
     delta_stats.kv_runs.spans++;
     delta_stats.kv_runs.bytes += nbytes;
+    kv_delta_record(kv_delta_kind::kv_runs, 0, nbytes, nbytes, 1);
     if (!delta_state) {
         delta_state = std::make_shared<llama_kv_delta_state>();
     }

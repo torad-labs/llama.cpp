@@ -777,8 +777,11 @@ struct llm_graph_input_inkling2_draft : llm_graph_input_i {
 
     void set_input(const llama_ubatch *) override {}
 
-    bool can_reuse(const llm_graph_params & params) override {
-        return rows == inkling2_draft_rows(params.ubatch, params.n_outputs);
+    std::optional<graph_miss_reason> reuse_error(const llm_graph_params & params) override {
+        if (rows != inkling2_draft_rows(params.ubatch, params.n_outputs)) {
+            return graph_miss_reason::draft_output_layout;
+        }
+        return {};
     }
 
     const int64_t rows;

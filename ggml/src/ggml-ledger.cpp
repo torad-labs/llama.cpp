@@ -153,6 +153,17 @@ void ggml_ledger_set(int slot, int64_t value) {
     }
 }
 
+void ggml_ledger_gauge_add(int slot, int64_t delta) {
+    if (slot >= 0) {
+        slot_data & s = g_slots[slot];
+        s.gauge.store(true, std::memory_order_relaxed);
+        const int64_t value = s.sum.fetch_add(delta, std::memory_order_relaxed) + delta;
+        int64_t seen = s.max.load(std::memory_order_relaxed);
+        while (value > seen && !s.max.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {
+        }
+    }
+}
+
 bool ggml_ledger_step(void) {
     if (!ggml_ledger_on()) {
         return false;

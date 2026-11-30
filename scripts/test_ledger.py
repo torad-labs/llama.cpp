@@ -21,7 +21,7 @@ AFTER = snapshot(3_000_000, 300, 38, {
     "stage.iteration": {"n": 150, "sum": 1_800_000, "max": 20000, "h": {"14": 150}},
     "cuda.span_us[0]": {"n": 38, "sum": 139_000, "max": 4100, "h": {"12": 38}},
     "cuda.mem.used_mib[0]": {"g": 97107, "max": 97107},
-    "graph.kept.reject.ubatch_shape_or_sequences": {"n": 4, "sum": 276, "max": 69, "h": {"7": 4}},
+    "graph.kept.reason.inkling_target.verify_8.ubatch_shape": {"n": 4, "sum": 276, "max": 69, "h": {"7": 4}},
 })
 
 
@@ -31,7 +31,7 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(diff["seconds"], 2.0)
         self.assertEqual(diff["steps"], 200)
         self.assertEqual(diff["slots"]["decode.total"], {"n": 200, "sum": 1_000_000, "max": 120_000, "h": {13: 198, 17: 2}})
-        self.assertEqual(diff["slots"]["graph.kept.reject.ubatch_shape_or_sequences"]["n"], 4)
+        self.assertEqual(diff["slots"]["graph.kept.reason.inkling_target.verify_8.ubatch_shape"]["n"], 4)
 
     def test_a_gauge_keeps_its_last_value(self):
         self.assertEqual(ledger.difference(BEFORE, AFTER)["slots"]["cuda.mem.used_mib[0]"], {"g": 97107, "max": 97107})
@@ -54,6 +54,21 @@ class LedgerTest(unittest.TestCase):
         ledger.render(ledger.difference(BEFORE, AFTER), out)
         # 100,000 us over 25 timed decodes is 4,000 us a decode, of the 10,000 us a decode took: 40%
         self.assertIn("4000.0 us a decode, 40% of a decode's wall time", out.getvalue())
+
+    def test_lookup_reasons_and_build_destinations_have_exact_totals(self):
+        after = snapshot(3_000_000, 300, 38, {
+            "graph.kept.reason.inkling_target.verify_8.kv_extent_swa": {"n": 2, "sum": 360, "max": 184, "h": {"8": 2}},
+            "graph.build.route.inkling_target.verify_8.main_slot_limit": {"n": 1, "sum": 184, "max": 184, "h": {"8": 1}},
+            "graph.build.route.inkling_target.verify_8.kept_slot": {"n": 1, "sum": 176, "max": 176, "h": {"8": 1}},
+        })
+        out = io.StringIO()
+        ledger.render(ledger.difference(None, after), out)
+        report = out.getvalue()
+        self.assertIn("Graph lookup misses by lane, shape and reason", report)
+        self.assertIn("Graph builds by lane, shape and route", report)
+        self.assertRegex(report, r"inkling_target\.verify_8\.kv_extent_swa\s+2\s+360")
+        self.assertRegex(report, r"inkling_target\.verify_8\.main_slot_limit\s+1\s+184")
+        self.assertRegex(report, r"inkling_target\.verify_8\.kept_slot\s+1\s+176")
 
     def test_one_snapshot_reads_as_everything_since_the_process_began(self):
         diff = ledger.difference(None, AFTER)

@@ -15,11 +15,13 @@ def bin_dir() -> str:
     return os.path.dirname(os.path.abspath(server))
 
 
-def write_model(folder: str, stdev: float | None = None) -> str:
+def write_model(folder: str, stdev: float | None = None, *, seed: int | None = None) -> str:
     """The inkling2 model test-llama-archs builds from its fixture, from the same build as the server."""
     cmd = [os.path.join(bin_dir(), "test-llama-archs"), "-a", "inkling2", "-o", folder]
     if stdev is not None:
         cmd += ["-d", str(stdev)]
+    if seed is not None:
+        cmd += ["-s", str(seed)]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     models = sorted(glob.glob(os.path.join(folder, "inkling2*.gguf")))
     assert models, f"test-llama-archs wrote no inkling2 model in {folder}"

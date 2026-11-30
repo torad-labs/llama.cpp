@@ -3169,10 +3169,58 @@ static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_to
 #endif
 }
 
+// One penalized logit. Out of line, so every caller (the chain, the AVX2 row and the compact greedy rows) gets the same
+// float operations, with no contraction that differs by call site.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static float llama_sampler_penalty_adjust(const llama_sampler_penalties & pen, float logit, int count) {
+    if (logit <= 0) {
+        logit *= pen.penalty_repeat;
+    } else {
+        logit /= pen.penalty_repeat;
+    }
+    const float sub = float(count) * pen.penalty_freq;
+    return logit - (sub + float(count > 0) * pen.penalty_present);
+}
+
 static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
 
     if (ctx->is_disabled()) {
+        return;
+    }
+
+    if (ctx->token_count.empty()) {
+        cur_p->sorted = false;
+        return;
+    }
+
+    auto apply_one = [&](float & logit, int count) {
+        assert(count > 0 && count <= ctx->penalty_last_n);
+        logit = llama_sampler_penalty_adjust(*ctx, logit, count);
+    };
+
+    if (cur_p->size > 256) {
+        uint64_t bloom[64] = {};
+        for (const auto & kv : ctx->token_count) {
+            const uint32_t h = (uint32_t(kv.first) * 2654435761u) >> 20;
+            bloom[h >> 6] |= 1ULL << (h & 63);
+        }
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const llama_token id = cur_p->data[i].id;
+            const uint32_t h = (uint32_t(id) * 2654435761u) >> 20;
+            if ((bloom[h >> 6] & (1ULL << (h & 63))) == 0) {
+                continue;
+            }
+            const auto token_iter = ctx->token_count.find(id);
+            if (token_iter != ctx->token_count.end()) {
+                apply_one(cur_p->data[i].logit, token_iter->second);
+            }
+        }
+        cur_p->sorted = false;
         return;
     }
 
@@ -3183,19 +3231,7 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
             continue;
         }
 
-        const int count = token_iter->second;
-
-        assert(count > 0 && count <= ctx->penalty_last_n);
-
-        // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
-        // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
-        } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
-        }
-
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        apply_one(cur_p->data[i].logit, token_iter->second);
     }
 
     cur_p->sorted = false;
@@ -4426,43 +4462,68 @@ bool llama_sampler_chain_coupled(const struct llama_sampler * chain) {
     return true;
 }
 
-int32_t llama_sampler_chain_greedy_candidates(const struct llama_sampler * chain) {
+static bool llama_sampler_is_greedy_filter(const llama_sampler * smpl) {
+    if (sampling_ties_legacy()) {
+        return false;
+    }
+    if (smpl->iface == &llama_sampler_top_k_i) {
+        return static_cast<const llama_sampler_top_k *>(smpl->ctx)->k >= 1;
+    }
+    if (smpl->iface == &llama_sampler_top_p_i) {
+        return static_cast<const llama_sampler_top_p *>(smpl->ctx)->p >= 0.0f;
+    }
+    if (smpl->iface == &llama_sampler_min_p_i) {
+        const float p = static_cast<const llama_sampler_min_p *>(smpl->ctx)->p;
+        return p > 0.0f && p <= 1.0f;
+    }
+    return false;
+}
+
+// A temperature-zero greedy chain whose only logit changes before its filters are one logit bias and one penalties
+// sampler, in either order. The filters keep the argmax, so the token is the argmax of the adjusted logits.
+struct llama_sampler_greedy_plan {
+    const llama_sampler_logit_bias * bias = nullptr;
+    const llama_sampler_penalties *  pen  = nullptr;
+    bool pen_before_bias = false;
+};
+
+static bool llama_sampler_chain_greedy_plan(const struct llama_sampler * chain, llama_sampler_greedy_plan & plan) {
     if (!chain || chain->iface != &llama_sampler_chain_i) {
-        return 0;
+        return false;
     }
     const auto * p = static_cast<const llama_sampler_chain *>(chain->ctx);
     if (p->is_init) {
-        return 0;
+        return false;
     }
 
-    bool biased = false, temperature = false, greedy = false;
-    int32_t count = 1;
+    plan = {};
+    bool biased = false, temperature = false, filtered = false, greedy = false;
     for (const auto & s : p->samplers) {
         const auto * iface = s.ptr->iface;
         if (iface == &llama_sampler_empty_i) {
             continue;
         }
         if (greedy) {
-            return 0;
+            return false;
         }
-        if (iface == &llama_sampler_logit_bias_i && !biased && !temperature) {
+        if (iface == &llama_sampler_logit_bias_i && !biased && !filtered && !temperature) {
             const auto * bias = static_cast<const llama_sampler_logit_bias *>(s.ptr->ctx);
-            llama_token prev = -1;
             for (const auto & lb : bias->by_token) {
-                if (lb.bias != -INFINITY || lb.token < 0 || lb.token >= bias->n_vocab) {
-                    return 0;
+                if (lb.token < 0 || lb.token >= bias->n_vocab) {
+                    return false;
                 }
-                count += lb.token != prev;
-                prev = lb.token;
             }
-            if (count > bias->n_vocab) {
-                return 0;
-            }
+            plan.bias = bias;
             biased = true;
+        } else if (iface == &llama_sampler_penalties_i && !plan.pen && !filtered && !temperature) {
+            plan.pen = static_cast<const llama_sampler_penalties *>(s.ptr->ctx);
+            plan.pen_before_bias = !biased;
+        } else if (llama_sampler_is_greedy_filter(s.ptr)) {
+            filtered = true;
         } else if (!temperature && iface == &llama_sampler_temp_ext_i) {
             const auto * temp = static_cast<const llama_sampler_temp_ext *>(s.ptr->ctx);
             if (temp->temp != 0.0f || temp->delta != 0.0f) {
-                return 0;
+                return false;
             }
             temperature = true;
         } else if (!temperature && iface == &llama_sampler_temp_i &&
@@ -4471,10 +4532,123 @@ int32_t llama_sampler_chain_greedy_candidates(const struct llama_sampler * chain
         } else if (iface == &llama_sampler_greedy_i) {
             greedy = true;
         } else {
+            return false;
+        }
+    }
+    return temperature && greedy;
+}
+
+int32_t llama_sampler_chain_greedy_candidates(const struct llama_sampler * chain) {
+    llama_sampler_greedy_plan plan;
+    if (!llama_sampler_chain_greedy_plan(chain, plan) || plan.pen) {
+        return 0;
+    }
+    int32_t count = 1;
+    if (plan.bias) {
+        llama_token prev = -1;
+        for (const auto & lb : plan.bias->by_token) {
+            if (lb.bias != -INFINITY) {
+                return 0;
+            }
+            count += lb.token != prev;
+            prev = lb.token;
+        }
+        if (count > plan.bias->n_vocab) {
             return 0;
         }
     }
-    return greedy ? count : 0;
+    return count;
+}
+
+int32_t llama_sampler_chain_greedy_adjusted_max(const struct llama_sampler * chain) {
+    llama_sampler_greedy_plan plan;
+    if (!llama_sampler_chain_greedy_plan(chain, plan)) {
+        return -1;
+    }
+    int32_t count = 0;
+    if (plan.bias) {
+        llama_token prev = -1;
+        for (const auto & lb : plan.bias->by_token) {
+            count += lb.token != prev;
+            prev = lb.token;
+        }
+    }
+    if (plan.pen && !plan.pen->is_disabled()) {
+        count += plan.pen->penalty_last_n;
+    }
+    return count;
+}
+
+void llama_sampler_chain_greedy_adjusted(const struct llama_sampler * chain, std::vector<llama_token> & ids) {
+    llama_sampler_greedy_plan plan;
+    if (!llama_sampler_chain_greedy_plan(chain, plan)) {
+        return;
+    }
+    if (plan.bias) {
+        llama_token prev = -1;
+        for (const auto & lb : plan.bias->by_token) {
+            if (lb.token != prev) {
+                ids.push_back(lb.token);
+            }
+            prev = lb.token;
+        }
+    }
+    if (plan.pen && !plan.pen->is_disabled()) {
+        for (const auto & kv : plan.pen->token_count) {
+            ids.push_back(kv.first);
+        }
+    }
+}
+
+llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_sampler * chain, const llama_sampling_row & row, bool skip_nan) {
+    llama_sampler_greedy_plan plan;
+    const bool ok = llama_sampler_chain_greedy_plan(chain, plan);
+    GGML_ASSERT(ok && "compact greedy rows need a certified chain");
+    const llama_sampler_penalties * pen = plan.pen && !plan.pen->is_disabled() && !plan.pen->token_count.empty() ? plan.pen : nullptr;
+
+    auto apply_bias = [&](llama_token id, float & logit) {
+        const auto & by_token = plan.bias->by_token;
+        auto it = std::lower_bound(by_token.begin(), by_token.end(), id,
+                [](const llama_logit_bias & lb, llama_token token) { return lb.token < token; });
+        for (; it != by_token.end() && it->token == id; ++it) {
+            logit += it->bias;
+        }
+    };
+    auto apply_pen = [&](llama_token id, float & logit) {
+        const auto it = pen->token_count.find(id);
+        if (it != pen->token_count.end()) {
+            logit = llama_sampler_penalty_adjust(*pen, logit, it->second);
+        }
+    };
+
+    // The shortlist can omit token 0, but it still wins if every adjusted logit is -inf. A shortlist read with skip_nan
+    // holds the lowest ID that is a number (skip records), which a cut row keeps first: the lowest ID present wins.
+    llama_token best_id = skip_nan ? LLAMA_TOKEN_NULL : 0;
+    float best = -INFINITY;
+    for (uint32_t i = 0; i < row.n_candidates; ++i) {
+        const llama_token id = row.candidates[i];
+        float logit = row.sampled_logits[i];
+        if (pen && plan.pen_before_bias) {
+            apply_pen(id, logit);
+        }
+        if (plan.bias) {
+            apply_bias(id, logit);
+        }
+        if (pen && !plan.pen_before_bias) {
+            apply_pen(id, logit);
+        }
+        if (std::isnan(logit)) {
+            if (!skip_nan && id == 0) {
+                return id;
+            }
+            continue;
+        }
+        if (best_id == LLAMA_TOKEN_NULL || logit > best || (logit == best && id < best_id)) {
+            best = logit;
+            best_id = id;
+        }
+    }
+    return best_id == LLAMA_TOKEN_NULL ? 0 : best_id;
 }
 
 float llama_sampler_chain_pure_temp(const struct llama_sampler * chain) {
@@ -4851,10 +5025,215 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
     // had probability 0 and the draft is kept
     return last != LLAMA_TOKEN_NULL ? last : last_in != LLAMA_TOKEN_NULL ? last_in : draft;
 }
+struct llama_sampler_greedy_row {
+    const float *                   logits          = nullptr;
+    int32_t                         n               = 0;
+    const llama_logit_bias *        bias            = nullptr;
+    size_t                          n_bias          = 0;
+    const llama_sampler_penalties * pen             = nullptr;
+    bool                            pen_before_bias = false;
+    bool                            seen_filter     = false;
+};
+
+static bool llama_sampler_chain_row_greedy(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
+        llama_sampler_greedy_row & out) {
+    static const bool cpu_draws = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (!cpu_draws || sampling_one_pass_legacy() || logits == nullptr || n_vocab < 2 ||
+            chain == nullptr || chain->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+    auto * p = (llama_sampler_chain *) chain->ctx;
+
+    const llama_sampler_logit_bias * bias = nullptr;
+    const llama_sampler_penalties *  pen  = nullptr;
+    bool pen_before_bias = false;
+    bool seen_filter     = false;
+    bool greedy          = false;
+    bool is_backend      = p->is_init;
+
+    for (const auto & s : p->samplers) {
+        if (is_backend && s.is_backend) {
+            continue;
+        }
+        is_backend = false;
+
+        const auto * iface = s.ptr->iface;
+        if (greedy) {
+            return false;
+        }
+        if (iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (iface == &llama_sampler_logit_bias_i && bias == nullptr && !seen_filter) {
+            bias = (const llama_sampler_logit_bias *) s.ptr->ctx;
+        } else if (iface == &llama_sampler_penalties_i && pen == nullptr && !seen_filter) {
+            const auto * cur_pen = (const llama_sampler_penalties *) s.ptr->ctx;
+            if (!cur_pen->is_disabled()) {
+                pen = cur_pen;
+                pen_before_bias = (bias == nullptr);
+            }
+        } else if (llama_sampler_is_greedy_filter(s.ptr)) {
+            seen_filter = true;
+        } else if (iface == &llama_sampler_temp_i &&
+                   ((const llama_sampler_temp *) s.ptr->ctx)->temp <= 0.0f) {
+            seen_filter = true;
+        } else if (iface == &llama_sampler_temp_ext_i &&
+                   ((const llama_sampler_temp_ext *) s.ptr->ctx)->delta <= 0.0f &&
+                   ((const llama_sampler_temp_ext *) s.ptr->ctx)->temp <= 0.0f) {
+            seen_filter = true;
+        } else if (iface == &llama_sampler_greedy_i) {
+            greedy = true;
+        } else {
+            return false;
+        }
+    }
+    if (!greedy) {
+        return false;
+    }
+
+    out.logits          = logits;
+    out.n               = n_vocab;
+    out.bias            = bias ? bias->by_token.data() : nullptr;
+    out.n_bias          = bias ? bias->by_token.size() : 0;
+    out.pen             = pen;
+    out.pen_before_bias = pen_before_bias;
+    out.seen_filter     = seen_filter;
+    return true;
+}
+
+// Single-pass AVX2 argmax over logits with optional logit_bias and penalties; returns LLAMA_TOKEN_NULL on NaN/non-finite filter edge cases.
+LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_greedy(const llama_sampler_greedy_row & row) {
+    std::vector<std::pair<llama_token, int>> pen_sorted;
+    if (row.pen != nullptr && !row.pen->token_count.empty()) {
+        pen_sorted.reserve(row.pen->token_count.size());
+        for (const auto & kv : row.pen->token_count) {
+            if (kv.first >= 0 && kv.first < row.n) {
+                pen_sorted.push_back(kv);
+            }
+        }
+        std::sort(pen_sorted.begin(), pen_sorted.end(), [](const auto & a, const auto & b) {
+            return a.first < b.first;
+        });
+    }
+
+    const int32_t n_blocks = (row.n - 1) / LLAMA_SAMPLER_ROW_BLOCK + 1;
+    alignas(32) float buf[LLAMA_SAMPLER_ROW_BLOCK];
+
+    const llama_logit_bias * lb_it  = row.bias;
+    const llama_logit_bias * lb_end = row.bias + row.n_bias;
+    while (lb_it != lb_end && lb_it->token < 0) {
+        ++lb_it;
+    }
+    auto pen_it  = pen_sorted.begin();
+    auto pen_end = pen_sorted.end();
+
+    auto get_block = [&](int32_t b, int32_t & n_b) -> const float * {
+        const int64_t beg64 = (int64_t) b * LLAMA_SAMPLER_ROW_BLOCK;
+        n_b = (int32_t) std::min<int64_t>(LLAMA_SAMPLER_ROW_BLOCK, (int64_t) row.n - beg64);
+        const int64_t end64 = beg64 + n_b;
+
+        const bool has_lb  = lb_it != lb_end && (int64_t) lb_it->token < end64;
+        const bool has_pen = pen_it != pen_end && (int64_t) pen_it->first < end64;
+        if (n_b == LLAMA_SAMPLER_ROW_BLOCK && !has_lb && !has_pen) {
+            return row.logits + beg64;
+        }
+
+        std::copy(row.logits + beg64, row.logits + end64, buf);
+        std::fill(buf + n_b, buf + LLAMA_SAMPLER_ROW_BLOCK, -INFINITY);
+
+        auto apply_lb = [&]() {
+            for (; lb_it != lb_end && (int64_t) lb_it->token < end64; ++lb_it) {
+                buf[(int64_t) lb_it->token - beg64] += lb_it->bias;
+            }
+        };
+        auto apply_pen = [&]() {
+            for (; pen_it != pen_end && (int64_t) pen_it->first < end64; ++pen_it) {
+                float & v = buf[(int64_t) pen_it->first - beg64];
+                v = llama_sampler_penalty_adjust(*row.pen, v, pen_it->second);
+            }
+        };
+
+        if (row.pen_before_bias) {
+            if (has_pen) { apply_pen(); }
+            if (has_lb)  { apply_lb();  }
+        } else {
+            if (has_lb)  { apply_lb();  }
+            if (has_pen) { apply_pen(); }
+        }
+        return buf;
+    };
+
+    int32_t n_b = 0;
+    const float * x0 = get_block(0, n_b);
+    llama_token best_id  = 0;
+    float       best_val = x0[0];
+    if (std::isnan(best_val)) {
+        return row.seen_filter ? LLAMA_TOKEN_NULL : 0;
+    }
+
+    __m256 v_best = _mm256_set1_ps(best_val);
+    __m256 v_nan  = _mm256_setzero_ps();
+    for (int32_t i = 0; i < LLAMA_SAMPLER_ROW_BLOCK; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x0 + i);
+        if (row.seen_filter) {
+            v_nan = _mm256_or_ps(v_nan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+        }
+        if (_mm256_movemask_ps(_mm256_cmp_ps(v, v_best, _CMP_GT_OQ)) != 0) {
+            const int32_t lim = std::min<int32_t>(i + 8, n_b);
+            for (int32_t k = std::max<int32_t>(i, 1); k < lim; ++k) {
+                if (x0[k] > best_val) {
+                    best_val = x0[k];
+                    best_id  = k;
+                }
+            }
+            v_best = _mm256_set1_ps(best_val);
+        }
+    }
+
+    for (int32_t b = 1; b < n_blocks; ++b) {
+        const int64_t beg64 = (int64_t) b * LLAMA_SAMPLER_ROW_BLOCK;
+        const float * x = get_block(b, n_b);
+        for (int32_t i = 0; i < LLAMA_SAMPLER_ROW_BLOCK; i += 8) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            if (row.seen_filter) {
+                v_nan = _mm256_or_ps(v_nan, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+            }
+            if (_mm256_movemask_ps(_mm256_cmp_ps(v, v_best, _CMP_GT_OQ)) != 0) {
+                const int32_t lim = std::min<int32_t>(i + 8, n_b);
+                for (int32_t k = i; k < lim; ++k) {
+                    if (x[k] > best_val) {
+                        best_val = x[k];
+                        best_id  = (llama_token) (beg64 + k);
+                    }
+                }
+                v_best = _mm256_set1_ps(best_val);
+            }
+        }
+    }
+
+    if (row.seen_filter && (_mm256_movemask_ps(v_nan) != 0 || !std::isfinite(best_val))) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    return best_id;
+}
 #endif // LLAMA_SAMPLER_ROW_VEC
 
 llama_token llama_sampler_chain_sample_row(struct llama_sampler * chain, const float * logits, int32_t n_vocab) {
 #ifdef LLAMA_SAMPLER_ROW_VEC
+    llama_sampler_greedy_row greedy_row;
+    if (llama_sampler_chain_row_greedy(chain, logits, n_vocab, greedy_row)) {
+        auto * p = (llama_sampler_chain *) chain->ctx;
+        const int64_t t0 = p->params.no_perf ? 0 : ggml_time_us();
+        const llama_token id = llama_sampler_row_greedy(greedy_row);
+        if (id != LLAMA_TOKEN_NULL) {
+            if (!p->params.no_perf) {
+                p->t_sample_us += ggml_time_us() - t0;
+            }
+            return id;
+        }
+        return LLAMA_TOKEN_NULL;
+    }
     llama_sampler_row row;
     llama_sampler_dist * dist = llama_sampler_chain_row(chain, logits, n_vocab, row);
     if (dist == nullptr) {

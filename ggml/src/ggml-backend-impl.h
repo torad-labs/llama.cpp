@@ -133,6 +133,7 @@ extern "C" {
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+    GGML_API void           ggml_backend_meta_retire_graph  (ggml_backend_t meta_backend, uint64_t uid, uint64_t uid_parent);
 
     // a meta buffer's buffer on its index-th device, whose tensors the meta backend's index-th simple backend computes
     GGML_API size_t                ggml_backend_meta_buffer_n_bufs       (ggml_backend_buffer_t meta_buf);

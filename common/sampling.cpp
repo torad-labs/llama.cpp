@@ -264,15 +264,25 @@ static void top_k_candidates_buffered(const float * logits, int32_t n_vocab, int
         }
     }
 
-    // a row too short for blocks: the buffer starts as its first logits, whatever they are
-    const int32_t n_first = (int32_t) std::min<size_t>(cap, (size_t) n_vocab);
-    for (int32_t i = 0; i < n_first; ++i) {
-        out[i] = llama_token_data{i, logits[i], 0.0f};
+    // a row too short for blocks, or with fewer than k logits above the bar: the buffer starts as its first logits
+    // that are numbers, whatever they are, so no NaN is kept and the cut orders numbers only. A row of NaNs only keeps
+    // its first logits
+    n = 0;
+    int32_t next = 0;
+    for (; next < n_vocab && n < cap; ++next) {
+        if (!std::isnan(logits[next])) {
+            out[n++] = llama_token_data{next, logits[next], 0.0f};
+        }
     }
-    n = (size_t) n_first;
+    if (n == 0) {
+        next = (int32_t) std::min<size_t>(cap, (size_t) n_vocab);
+        for (int32_t i = 0; i < next; ++i) {
+            out[n++] = llama_token_data{i, logits[i], 0.0f};
+        }
+    }
     if (n > keep) {
         cut();
-        scan(n_first);
+        scan(next);
     }
     finish();
 }
@@ -354,6 +364,8 @@ struct common_sampler {
     // that only lower logits, their window too (sampler_top_k_first)
     int32_t n_candidates = 0;
     int32_t n_greedy_candidates = 0;
+    // the most token IDs a greedy chain's bias and penalties change, -1 when it is not such a chain
+    int32_t n_greedy_adjusted = -1;
     float   pure_temp = 0.0f;
 
     // common_sampler_sample_coupled's copy of the chain, the tokens a drafter proposed that the copy has accepted since
@@ -389,14 +401,6 @@ struct common_sampler {
             cur.resize(sampled_logits_count);
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
-            }
-            // Run static exclusions and strict greedy in the same token order as the whole row.
-            if (n_greedy_candidates > 0 && sampled_logits_count < (uint32_t) n_vocab) {
-                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
-                    return a.id < b.id;
-                });
-                cur_p = { cur.data(), cur.size(), -1, false };
-                return;
             }
             // a backend's top-k gives its candidates in no fixed order among equal logits: sorted by logit, ties by id,
             // as common_sampler_top_k_candidates sorts them, the chain draws from them as from the k the CPU takes (a
@@ -794,8 +798,9 @@ struct common_sampler * common_sampler_init(
     // the CPU cuts a row, to the top-k and the window
     result->top_k_first  = window == 0 ? top_k : 0;
     result->n_candidates = top_k > 0 ? top_k + window : 0;
-    if (params.n_probs == 0 && params.top_k <= 0 && params.temp == 0.0f) {
+    if (params.n_probs == 0 && params.temp == 0.0f) {
         result->n_greedy_candidates = llama_sampler_chain_greedy_candidates(chain);
+        result->n_greedy_adjusted   = llama_sampler_chain_greedy_adjusted_max(chain);
     }
     if (params.n_probs == 0 && !params.coupled && !sampler_coupled()) {
         result->pure_temp = llama_sampler_chain_pure_temp(chain);
@@ -865,6 +870,17 @@ int32_t common_sampler_n_candidates(const struct common_sampler * gsmpl) {
 
 int32_t common_sampler_n_greedy_candidates(const struct common_sampler * gsmpl) {
     return gsmpl && !top_k_prefilter_legacy() ? gsmpl->n_greedy_candidates : 0;
+}
+
+// skip records stand for the whole row as the default cut reads it (top_k_candidates_buffered): the legacy cuts keep a
+// NaN or order ties apart from it, so under them a row is read whole
+int32_t common_sampler_greedy_adjusted_max(const struct common_sampler * gsmpl) {
+    return gsmpl && !top_k_prefilter_legacy() && !top_k_heap_legacy() && !sampling_ties_legacy() ?
+        gsmpl->n_greedy_adjusted : -1;
+}
+
+void common_sampler_greedy_adjusted(const struct common_sampler * gsmpl, std::vector<llama_token> & ids) {
+    llama_sampler_chain_greedy_adjusted(gsmpl->chain, ids);
 }
 
 float common_sampler_pure_temp(const struct common_sampler * gsmpl) {
@@ -952,6 +968,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     result->top_k_first  = gsmpl->top_k_first;
     result->n_candidates = gsmpl->n_candidates;
     result->n_greedy_candidates = gsmpl->n_greedy_candidates;
+    result->n_greedy_adjusted   = gsmpl->n_greedy_adjusted;
     result->pure_temp    = gsmpl->pure_temp;
     return result;
 }
@@ -972,6 +989,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->top_k_first  = src->top_k_first;
     dst->n_candidates = src->n_candidates;
     dst->n_greedy_candidates = src->n_greedy_candidates;
+    dst->n_greedy_adjusted   = src->n_greedy_adjusted;
     dst->pure_temp    = src->pure_temp;
     dst->prev         = src->prev;
     dst->cur          = src->cur;
@@ -1065,7 +1083,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
     // A caller that reads no candidate has a row of every token's logit drawn in one pass, where the chain is one that
     // takes it. Not while something before the chain changes logits (every_token): the budget, when it does not force,
     // changes none.
-    if (token_only && !every_token && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
+    if (row.greedy_candidates) {
+        GGML_ASSERT((gsmpl->n_greedy_candidates > 0 || gsmpl->n_greedy_adjusted >= 0) && common_sampler_backend_passive(gsmpl));
+        // the whole row this stands for: one with a NaN reaches the chain cut to its largest logits, which hold none
+        // (set_logits), or as every token's
+        const int32_t n_cut = every_token ? 0 : gsmpl->n_candidates;
+        id = llama_sampler_chain_sample_greedy_candidates(chain, row, n_cut > 0 && n_cut < n_vocab);
+    } else if (token_only && !every_token && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
             row.sampled_probs == nullptr) {
         id = llama_sampler_chain_sample_row(chain, row.logits, n_vocab);
     }
@@ -1262,7 +1286,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     const auto row = [&](size_t i) -> const llama_sampling_row & {
         return rows[i];
     };
-    return sample_and_accept_n(gsmpl, vocab, row, draft, grammar_first, true, on_sample);
+    return sample_and_accept_n(gsmpl, vocab, row, draft, grammar_first, !on_sample, on_sample);
 }
 
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {

@@ -542,7 +542,7 @@ public:
 
     ggml_meta_measure_attach(const ggml_tensor * root, ggml_backend_buffer_t prov_, bool use_cache, scratch & work_)
             : prov(prov_), work(work_) {
-        work.stack.push_back((ggml_tensor *) root);
+        work.stack.push_back(const_cast<ggml_tensor *>(root));
         while (!work.stack.empty()) {
             ggml_tensor * t = work.stack.back();
             work.stack.pop_back();
@@ -963,7 +963,7 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 // Container to hold the tensor slices per simple ggml backend buffer.
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
-    std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
         ctxs.reserve(n_simple);
@@ -996,26 +996,228 @@ struct ggml_backend_meta_buffer_context {
     // the simple buffers are another meta buffer's, which frees them (ggml_backend_meta_buffer_alias)
     bool alias = false;
 
-    // FIXME
-    // The size of the split state cache is unbounded and can theoretically grow infinitely large.
-    // However, it is also expensive to build and clearing it on every rebuild in ggml_backend_meta_graph_compute is too expensive.
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
     struct cached_split {
         ggml_backend_meta_split_state first;
         char second[nbtc];
         bool owned_rows = false;
     };
-    using split_key = std::pair<const ggml_tensor *, bool>;
-    struct split_key_hash {
-        size_t operator()(const split_key & key) const {
-            return std::hash<const ggml_tensor *>{}(key.first) ^ size_t(key.second);
+
+    // Pointer-stable chunked cache with flat open-addressed lookup and O(1) epoch clear.
+    struct split_cache {
+        static constexpr size_t chunk_bits = 6;
+        static constexpr size_t chunk_size = size_t(1) << chunk_bits;
+
+        struct slot {
+            const ggml_tensor * key = nullptr;
+            uint32_t            epoch = 0;
+            uint32_t            idx[2] = { UINT32_MAX, UINT32_MAX };
+        };
+
+        std::vector<slot>                            dir;
+        std::vector<std::unique_ptr<cached_split[]>> chunks;
+        uint32_t                                     cur_epoch = 1;
+        uint32_t                                     used      = 0;
+        size_t                                       n_keys    = 0;
+
+        static size_t hash_ptr(const ggml_tensor * p) {
+            uint64_t x = (uint64_t) (uintptr_t) p;
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdULL;
+            x ^= x >> 33;
+            return (size_t) x;
+        }
+
+        cached_split & at(uint32_t pos) {
+            return chunks[pos >> chunk_bits][pos & (chunk_size - 1)];
+        }
+
+        const cached_split & at(uint32_t pos) const {
+            return chunks[pos >> chunk_bits][pos & (chunk_size - 1)];
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<slot> next(new_cap);
+            const size_t mask = new_cap - 1;
+            for (const slot & s : dir) {
+                if (s.epoch != cur_epoch) {
+                    continue;
+                }
+                size_t pos = hash_ptr(s.key) & mask;
+                while (next[pos].epoch == cur_epoch) {
+                    pos = (pos + 1) & mask;
+                }
+                next[pos] = s;
+            }
+            dir.swap(next);
+        }
+
+        const cached_split * find(const ggml_tensor * key, bool assume_sync) const {
+            if (n_keys == 0) {
+                return nullptr;
+            }
+            const size_t mask = dir.size() - 1;
+            size_t pos = hash_ptr(key) & mask;
+            while (true) {
+                const slot & s = dir[pos];
+                if (s.epoch != cur_epoch) {
+                    return nullptr;
+                }
+                if (s.key == key) {
+                    const uint32_t idx = s.idx[assume_sync];
+                    return idx == UINT32_MAX ? nullptr : &at(idx);
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        cached_split & get_or_insert(const ggml_tensor * key, bool assume_sync) {
+            if ((n_keys + 1) * 10 > dir.size() * 7) {
+                rehash(dir.empty() ? 64 : dir.size() * 2);
+            }
+            const size_t mask = dir.size() - 1;
+            size_t pos = hash_ptr(key) & mask;
+            while (true) {
+                slot & s = dir[pos];
+                if (s.epoch != cur_epoch || s.key == key) {
+                    const bool is_new_key = s.epoch != cur_epoch;
+                    uint32_t idx = is_new_key ? UINT32_MAX : s.idx[assume_sync];
+                    if (idx == UINT32_MAX) {
+                        const uint32_t next_idx = used;
+                        if ((next_idx >> chunk_bits) >= chunks.size()) {
+                            chunks.emplace_back(new cached_split[chunk_size]);
+                        }
+                        used = next_idx + 1;
+                        idx  = next_idx;
+                    }
+                    if (is_new_key) {
+                        s.key    = key;
+                        s.epoch  = cur_epoch;
+                        s.idx[0] = UINT32_MAX;
+                        s.idx[1] = UINT32_MAX;
+                        n_keys++;
+                    }
+                    s.idx[assume_sync] = idx;
+                    return at(idx);
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        void erase(const ggml_tensor * key, bool assume_sync) {
+            if (n_keys == 0) {
+                return;
+            }
+            const size_t mask = dir.size() - 1;
+            size_t pos = hash_ptr(key) & mask;
+            while (dir[pos].epoch == cur_epoch) {
+                if (dir[pos].key == key) {
+                    dir[pos].idx[assume_sync] = UINT32_MAX;
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+
+        size_t size() const { return used; }
+
+        void clear() {
+            if (n_keys == 0 && used == 0) {
+                return;
+            }
+            n_keys = 0;
+            used   = 0;
+            if (++cur_epoch == 0) {
+                cur_epoch = 1;
+                std::fill(dir.begin(), dir.end(), slot{});
+            }
+        }
+
+        void reset_storage() {
+            clear();
+            chunks.clear();
+            chunks.shrink_to_fit();
+            dir.clear();
+            dir.shrink_to_fit();
         }
     };
-    std::unordered_map<split_key, cached_split, split_key_hash> split_state_cache;
+
+    struct ptr_set {
+        struct slot {
+            const ggml_tensor * key   = nullptr;
+            uint32_t            epoch = 0;
+        };
+
+        std::vector<slot> dir;
+        uint32_t          cur_epoch = 1;
+        size_t            n_keys    = 0;
+
+        void rehash(size_t new_cap) {
+            std::vector<slot> next(new_cap);
+            const size_t mask = new_cap - 1;
+            for (const slot & s : dir) {
+                if (s.epoch != cur_epoch) {
+                    continue;
+                }
+                size_t pos = split_cache::hash_ptr(s.key) & mask;
+                while (next[pos].epoch == cur_epoch) {
+                    pos = (pos + 1) & mask;
+                }
+                next[pos] = s;
+            }
+            dir.swap(next);
+        }
+
+        bool count(const ggml_tensor * key) const {
+            if (n_keys == 0) {
+                return false;
+            }
+            const size_t mask = dir.size() - 1;
+            size_t pos = split_cache::hash_ptr(key) & mask;
+            while (dir[pos].epoch == cur_epoch) {
+                if (dir[pos].key == key) {
+                    return true;
+                }
+                pos = (pos + 1) & mask;
+            }
+            return false;
+        }
+
+        void insert(const ggml_tensor * key) {
+            if ((n_keys + 1) * 10 > dir.size() * 7) {
+                rehash(dir.empty() ? 256 : dir.size() * 2);
+            }
+            const size_t mask = dir.size() - 1;
+            size_t pos = split_cache::hash_ptr(key) & mask;
+            while (dir[pos].epoch == cur_epoch) {
+                if (dir[pos].key == key) {
+                    return;
+                }
+                pos = (pos + 1) & mask;
+            }
+            dir[pos] = { key, cur_epoch };
+            n_keys++;
+        }
+
+        size_t size() const { return n_keys; }
+
+        void clear() {
+            if (n_keys == 0) {
+                return;
+            }
+            n_keys = 0;
+            if (++cur_epoch == 0) {
+                cur_epoch = 1;
+                std::fill(dir.begin(), dir.end(), slot{});
+            }
+        }
+    };
+
+    split_cache split_state_cache;
     // Only leaves allocated with this buffer. Graph views can borrow the buffer, not these entries.
     std::unordered_map<const ggml_tensor *, cached_split> permanent_splits;
     uint64_t measure_epoch = 0;
-    std::unordered_set<const ggml_tensor *> measure_foreign;
+    ptr_set measure_foreign;
 
     int debug;
 
@@ -1032,9 +1234,11 @@ struct ggml_backend_meta_buffer_context {
 
     // nullptr for a tensor that was not initialized in this buffer
     const std::vector<ggml_tensor *> * find_simple_tensors(const ggml_tensor * tensor) const {
-        const auto it_static = stc_static.simple_tensors.find(tensor);
-        if (it_static != stc_static.simple_tensors.end()) {
-            return &it_static->second;
+        if (!stc_static.simple_tensors.empty()) {
+            const auto it_static = stc_static.simple_tensors.find(tensor);
+            if (it_static != stc_static.simple_tensors.end()) {
+                return &it_static->second;
+            }
         }
         const auto it = initialized.find(tensor);
         return it != initialized.end() ? &it->second.simple_tensors : nullptr;
@@ -1219,16 +1423,18 @@ static const ggml_backend_meta_buffer_context::cached_split * ggml_backend_meta_
     }
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     auto * ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
-    if (const auto it = ctx->permanent_splits.find(tensor); it != ctx->permanent_splits.end()) {
-        return &it->second;
+    if (!ctx->permanent_splits.empty()) {
+        if (const auto it = ctx->permanent_splits.find(tensor); it != ctx->permanent_splits.end()) {
+            return &it->second;
+        }
     }
-    const auto it = ctx->split_state_cache.find({tensor, assume_sync});
-    if (it == ctx->split_state_cache.end()) { return nullptr; }
-    if (ctx->measure_epoch == 0 && memcmp(it->second.second, tensor, sizeof(it->second.second)) != 0) {
+    const auto * cached = ctx->split_state_cache.find(tensor, assume_sync);
+    if (cached == nullptr) { return nullptr; }
+    if (ctx->measure_epoch == 0 && memcmp(cached->second, tensor, sizeof(cached->second)) != 0) {
         ctx->split_state_cache.clear();
         return nullptr;
     }
-    return &it->second;
+    return cached;
 }
 
 static const ggml_backend_meta_buffer_context::cached_split & ggml_backend_meta_cached_split(const ggml_tensor * tensor, bool assume_sync) {
@@ -1987,6 +2193,7 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
 
         if (tensor->op == GGML_OP_TOP_K_CANDIDATES) {
             GGML_ASSERT(!tensor->src[1] || src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            GGML_ASSERT(!tensor->src[2] || src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             auto ret = src_ss[0];
             if (ret.axis == GGML_BACKEND_SPLIT_AXIS_0) {
                 GGML_ASSERT(ret.n_segments == 1 && ret.nr[0] == 1);
@@ -2371,58 +2578,55 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
         return split_state;
     };
 
-    const std::pair key = std::make_pair(tensor, assume_sync);
-    {
-        const auto state = calculate_split_state();
-        bool is_owned = false;
-        if (state.axis >= 0 && state.axis < GGML_MAX_DIMS) {
-            is_owned = (tensor->flags & GGML_TENSOR_FLAG_META) &&
-                (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_RESHAPE || tensor->op == GGML_OP_VIEW);
-            for (const auto * source : tensor->src) {
-                if (source != tensor) { is_owned = is_owned || owned_rows(source); }
-            }
+    const auto state = calculate_split_state();
+    bool is_owned = false;
+    if (state.axis >= 0 && state.axis < GGML_MAX_DIMS) {
+        is_owned = (tensor->flags & GGML_TENSOR_FLAG_META) &&
+            (tensor->op == GGML_OP_NONE || tensor->op == GGML_OP_RESHAPE || tensor->op == GGML_OP_VIEW);
+        for (const auto * source : tensor->src) {
+            if (source != tensor) { is_owned = is_owned || owned_rows(source); }
         }
-        auto & cached = buf_ctx->split_state_cache[key];
-        cached.first = state;
-        cached.owned_rows = is_owned;
-        if (buf_ctx->measure_epoch == 0) {
-            memcpy(cached.second, tensor, sizeof(cached.second));
-        }
-        if (buf_ctx->debug > 0) {
-            std::string srcs_info;
-            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-                if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
-                    continue;
-                }
-                if (!srcs_info.empty()) {
-                    srcs_info += ", ";
-                }
-                const ggml_backend_meta_split_state split_state =
-                        ggml_backend_meta_cached_split(tensor->src[i], true).first;
-                GGML_ASSERT(split_state.n_segments == 1);
-                const char * axis_name = ggml_backend_meta_split_axis_name(split_state.axis);
-                std::string ne_info;
-                for (size_t j = 0; j < n_bufs; j++) {
-                    if (!ne_info.empty()) {
-                        ne_info += ", ";
-                    }
-                    ne_info += std::to_string(split_state.ne[j]) + "x" + std::to_string(split_state.nr[0]);
-                }
-                srcs_info += std::string(tensor->src[i]->name) + "[" + ggml_op_name(tensor->src[i]->op) + ", " + axis_name + ", {" + ne_info + "}]";
+    }
+    auto & cached = buf_ctx->split_state_cache.get_or_insert(tensor, assume_sync);
+    cached.first = state;
+    cached.owned_rows = is_owned;
+    if (buf_ctx->measure_epoch == 0) {
+        memcpy(cached.second, tensor, sizeof(cached.second));
+    }
+    if (buf_ctx->debug > 0) {
+        std::string srcs_info;
+        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                continue;
             }
+            if (!srcs_info.empty()) {
+                srcs_info += ", ";
+            }
+            const ggml_backend_meta_split_state split_state =
+                    ggml_backend_meta_cached_split(tensor->src[i], true).first;
+            GGML_ASSERT(split_state.n_segments == 1);
+            const char * axis_name = ggml_backend_meta_split_axis_name(split_state.axis);
             std::string ne_info;
             for (size_t j = 0; j < n_bufs; j++) {
                 if (!ne_info.empty()) {
                     ne_info += ", ";
                 }
-                ne_info += std::to_string(state.ne[j]) + "x" + std::to_string(state.nr[0]);
+                ne_info += std::to_string(split_state.ne[j]) + "x" + std::to_string(split_state.nr[0]);
             }
-            GGML_LOG_DEBUG("SPLIT_STATE: {%s} -> %s[%s, %s, {%s}]\n", srcs_info.c_str(), tensor->name, ggml_op_name(tensor->op),
-                ggml_backend_meta_split_axis_name(state.axis), ne_info.c_str());
+            srcs_info += std::string(tensor->src[i]->name) + "[" + ggml_op_name(tensor->src[i]->op) + ", " + axis_name + ", {" + ne_info + "}]";
         }
+        std::string ne_info;
+        for (size_t j = 0; j < n_bufs; j++) {
+            if (!ne_info.empty()) {
+                ne_info += ", ";
+            }
+            ne_info += std::to_string(state.ne[j]) + "x" + std::to_string(state.nr[0]);
+        }
+        GGML_LOG_DEBUG("SPLIT_STATE: {%s} -> %s[%s, %s, {%s}]\n", srcs_info.c_str(), tensor->name, ggml_op_name(tensor->op),
+            ggml_backend_meta_split_axis_name(state.axis), ne_info.c_str());
     }
 
-    const ggml_backend_meta_split_state & ret = buf_ctx->split_state_cache[key].first;
+    const ggml_backend_meta_split_state & ret = cached.first;
     GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
 #ifndef NDEBUG
     if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
@@ -2635,6 +2839,9 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
         if (candidates) {
             ggml_set_op_params_i32(t_ij, 0, int32_t(candidate_offset));
             candidate_offset += candidate_split.ne[j];
+        } else if (tensor->op == GGML_OP_TOP_K_CANDIDATES && tensor->src[2] && candidate_split.axis == GGML_BACKEND_SPLIT_AXIS_1) {
+            ggml_set_op_params_i32(t_ij, 3, int32_t(candidate_offset));
+            candidate_offset += candidate_split.ne[j];
         }
         if (gather) {
             const int     axis  = split_state_gather.axis;
@@ -2787,10 +2994,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
     ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_static;
-    const auto it_static = stc.simple_tensors.find(tensor);
-    if (it_static != stc.simple_tensors.end()) {
-        ggml_backend_meta_buffer_make_simple_tensors(tensor, [&](size_t j) { return stc.ctxs[j].get(); }, it_static->second);
-        return GGML_STATUS_SUCCESS;
+    if (!stc.simple_tensors.empty()) {
+        const auto it_static = stc.simple_tensors.find(tensor);
+        if (it_static != stc.simple_tensors.end()) {
+            ggml_backend_meta_buffer_make_simple_tensors(tensor, [&](size_t j) { return stc.ctxs[j].get(); }, it_static->second);
+            return GGML_STATUS_SUCCESS;
+        }
     }
     ggml_backend_meta_simple_tensor_entry & entry = buf_ctx->initialized[tensor];
     if (entry.ctx) {
@@ -3733,16 +3942,26 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
 
     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
     ggml_backend_meta_simple_tensor_container & stc = meta_buf_ctx->stc_static;
+    stc.simple_tensors.reserve(n_tensors);
+    meta_buf_ctx->permanent_splits.reserve(n_tensors);
+    bool all_leaves = true;
     for (int i = 0; i < n_tensors; i++) {
         ggml_tensor * t = tensors[i];
         t->buffer = meta_buf;
         ggml_backend_meta_buffer_make_simple_tensors(t, [&](size_t j) { return stc.ctxs[j].get(); }, stc.simple_tensors[t]);
         if (t->op == GGML_OP_NONE && !t->view_src) {
             // A leaf's split is independent of assume_sync and fixed by the slices just made.
-            auto split = meta_buf_ctx->split_state_cache.extract({t, true});
-            meta_buf_ctx->permanent_splits.emplace(t, std::move(split.mapped()));
+            const auto * split = meta_buf_ctx->split_state_cache.find(t, true);
+            GGML_ASSERT(split != nullptr);
+            meta_buf_ctx->permanent_splits.emplace(t, *split);
+            meta_buf_ctx->split_state_cache.erase(t, true);
+        } else {
+            all_leaves = false;
         }
         t->data = (void *) 0x2000000000000000; // FIXME
+    }
+    if (all_leaves) {
+        meta_buf_ctx->split_state_cache.reset_storage();
     }
     for (size_t i = 0; i < n_simple_bufts; i++) {
         ggml_context * ctx = meta_buf_ctx->stc_static.ctxs[i].get();
@@ -3861,6 +4080,7 @@ struct ggml_backend_meta_context {
         ggml_backend_graph_capturable_t          graph_capturable     = nullptr;
         ggml_backend_capture_begin_t             begin                = nullptr;
         ggml_backend_capture_end_t               end                  = nullptr;
+        ggml_backend_capture_end_ranked_t        end_ranked           = nullptr;
         ggml_backend_capture_no_memory_t         no_memory            = nullptr; // null: a capture is never put off
         ggml_backend_capture_launch_t            launch               = nullptr;
         ggml_backend_capture_free_t              free                 = nullptr;
@@ -4042,6 +4262,39 @@ struct ggml_backend_meta_context {
         }
         steps_kept.erase(it);
         return same;
+    }
+
+    void retire_graph(uint64_t uid_cgraph, uint64_t uid_parent) {
+        if (uid_cgraph != 0) {
+            if (uid == uid_cgraph) {
+                steps_put();
+            }
+            steps_kept.erase(uid_cgraph);
+        }
+        const uint64_t parent = uid_parent ? uid_parent : uid_cgraph;
+        if (parent == 0) {
+            return;
+        }
+        auto gen = capture.generations.find(parent);
+        if (gen == capture.generations.end()) {
+            return;
+        }
+        if (trace_graphs) {
+            GGML_LOG_INFO("graph_trace layer=meta event=retire context=%p uid=%llu parent_uid=%llu fragments=%zu\n",
+                (void *) this, (unsigned long long) uid_cgraph, (unsigned long long) parent, gen->second.fragments.size());
+        }
+        for (uint64_t retired_uid : gen->second.fragments) {
+            if (uid == retired_uid) {
+                steps_put();
+            }
+            steps_kept.erase(retired_uid);
+            auto retired = capture.graphs.find(retired_uid);
+            if (retired != capture.graphs.end()) {
+                capture_free(retired->second);
+                capture.graphs.erase(retired);
+            }
+        }
+        capture.generations.erase(gen);
     }
 
     // Launches a replay on every device. The calling thread launches the devices in turn; at the start of each replay it
@@ -4303,6 +4556,8 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_capturable");
             capture.begin  = (ggml_backend_capture_begin_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_begin");
             capture.end    = (ggml_backend_capture_end_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_end");
+            capture.end_ranked = (ggml_backend_capture_end_ranked_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_end_ranked");
             capture.no_memory = (ggml_backend_capture_no_memory_t)
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_no_memory");
             capture.launch = (ggml_backend_capture_launch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_capture_launch");
@@ -5484,7 +5739,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             // turn, four devices' executables of a target decode took 40 ms of host (Nov 10, 2026 box trace)
             std::vector<void *> execs(n_backends);
             backend_ctx->device_run([&](size_t j) {
-                execs[j] = cap.end(backend_ctx->backend_configs[j].backend);
+                auto * rank_backend = backend_ctx->backend_configs[j].backend;
+                execs[j] = cap.end_ranked ? cap.end_ranked(rank_backend, (int) j, cgraph->uid_parent, cgraph->uid) :
+                    cap.end(rank_backend);
             });
             bool captured = true;
             for (size_t j = 0; j < n_backends; j++) {
@@ -5592,6 +5849,12 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     GGML_ASSERT(ggml_backend_is_meta(meta_backend));
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
+}
+
+void ggml_backend_meta_retire_graph(ggml_backend_t meta_backend, uint64_t uid, uint64_t uid_parent) {
+    GGML_ASSERT(ggml_backend_is_meta(meta_backend));
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) meta_backend->context;
+    backend_ctx->retire_graph(uid, uid_parent);
 }
 
 static void ggml_backend_copy_simple_rows(

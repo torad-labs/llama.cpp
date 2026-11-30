@@ -21,11 +21,12 @@ ENV = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "LL
 TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912",
                "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated",
                "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
-               "LLAMA_PROMPT_SHAPES": "1", "LLAMA_CHECKPOINT_RAM_MIB": "16384"}
+               "LLAMA_PROMPT_SHAPES": "1", "LLAMA_CHECKPOINT_RAM_MIB": "16384",
+               "LLAMA_GRAPH_SLOTS": "64", "GGML_META_CAPTURE_GRAPHS": "78"}
 
 
 def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="256",
-           ubatch="256", draft=None, draft_sampling="greedy"):
+           ubatch="2048", draft=None, draft_sampling="greedy"):
     argv = [SERVER, "-m", str(PACKS / (pack + ".gguf")), "--mmproj", projector,
             "-ngl", "99", "-sm", "tensor", "-ts", "1,1,1,1", "--jinja", "-fa", "on", "--poll", "0",
             "--cache-type-k", kv, "--cache-type-v", kv,
@@ -67,7 +68,8 @@ class ProfilePlanTest(unittest.TestCase):
                 "--spec-draft-n-max": "7", "--spec-draft-sampling": "greedy",
                 "--spec-draft-device": "CUDA0,CUDA1,CUDA2,CUDA3", "--spec-draft-type-k": "q8_0",
                 "--spec-draft-split-mode": "tensor",
-                "--cache-type-k": "q4_0", "--cache-type-k-swa": "q8_0", "-c": "6029312", "-ub": "256",
+                "--cache-type-k": "q4_0", "--cache-type-k-swa": "q8_0", "-c": "6029312", "-ub": "2048",
+                "--spec-draft-ubatch": "256",
             }.items():
                 self.assertEqual(auto[auto.index(flag) + 1], value)
             self.assertNotIn("LLAMA_INKLING2_KV_MIXED", auto_env)
@@ -77,6 +79,8 @@ class ProfilePlanTest(unittest.TestCase):
             self.assertEqual(prob[prob.index("--spec-draft-sampling") + 1], "probabilistic")
             override, _ = plan("--packs", root, "--draft", "--ubatch-size", "512")
             self.assertEqual(override[override.index("-ub") + 1], "512")
+            self.assertEqual(override[override.index("--spec-draft-ubatch") + 1], "256")
+            self.assertEqual(plain[plain.index("-ub") + 1], "2048")
             control, _ = plan("--packs", root, "--draft-layout", "--no-draft")
             self.assertEqual(control, auto[:auto.index("--spec-type")])
             custom = ["--packs", root, "--model", str(packs / "custom.gguf")]
@@ -302,6 +306,67 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(env, {**TENSOR4_ENV, "LLAMA_INKLING2_SHIFT_SINKS": "1"})
 
     def test_graph_retention(self):
+        env = plan()[1]
+        self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
+
+    def test_saved_graph_counts_win_over_the_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, tuned = Path(root), Path(root) / "tuned.json"
+            (out / "best.json").write_text(json.dumps({"settings": {"LLAMA_GRAPH_SLOTS": "48", "GGML_META_CAPTURE_GRAPHS": "62"},
+                                                       "tokens_per_second": 100, "baseline_tokens_per_second": 99}))
+            subprocess.run([sys.executable, str(serve.ROOT / "scripts/inkling2/search.py"), "apply", "--out", root,
+                            "--tuned", str(tuned)], check=True, stdout=subprocess.DEVNULL)
+            env = plan("--tuned", str(tuned))[1]
+            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("48", "62"))
+            cli = plan("--tuned", str(tuned), "--keep-graphs", "32")[1]
+            self.assertNotIn("LLAMA_GRAPH_SLOTS", cli)
+            self.assertNotIn("GGML_META_CAPTURE_GRAPHS", cli)
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "48"}}))
+            self.assertEqual(plan("--tuned", str(tuned))[1]["GGML_META_CAPTURE_GRAPHS"], "62")
+            tuned.write_text(json.dumps({"tensor-4": {"--keep-graphs": "40", "--ubatch-size": "512"}}))
+            argv, env = plan("--tuned", str(tuned))
+            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("40", "54"))
+            self.assertEqual(argv[argv.index("-ub") + 1], "512")
+            cli_argv = plan("--tuned", str(tuned), "-ub", "1024")[0]
+            self.assertEqual(cli_argv[cli_argv.index("-ub") + 1], "1024")
+            tuned.write_text("{}")
+            env = plan("--tuned", str(tuned))[1]
+            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
+
+    def test_saved_graph_counts_resolve_once(self):
+        def counts(env):
+            return env.get("LLAMA_GRAPH_SLOTS"), env.get("GGML_META_CAPTURE_GRAPHS")
+        with tempfile.TemporaryDirectory() as root:
+            out, tuned = Path(root), Path(root) / "tuned.json"
+            def apply(settings):
+                (out / "best.json").write_text(json.dumps({"settings": settings, "tokens_per_second": 100,
+                                                           "baseline_tokens_per_second": 99}))
+                subprocess.run([sys.executable, str(serve.ROOT / "scripts/inkling2/search.py"), "apply", "--out", root,
+                                "--tuned", str(tuned)], check=True, stdout=subprocess.DEVNULL)
+            apply({"LLAMA_GRAPH_SLOTS": "48", "GGML_META_CAPTURE_GRAPHS": "62"})
+            apply({"--keep-graphs": "32"})
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), (None, None))
+            tuned.write_text(json.dumps({"tensor-4": {"--keep-graphs": "40", "LLAMA_GRAPH_SLOTS": "48"}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("40", "54"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "0", "GGML_META_CAPTURE_GRAPHS": "62"}}))
+            off = plan("--tuned", str(tuned))[1]
+            self.assertEqual(off, plan("--keep-graphs", "0")[1])
+            self.assertEqual((counts(off), off["LLAMA_GRAPH_ANY_SEQS"]), (("3", "4"), "0"))
+            for bad in ("-1", "x"):
+                tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+            for bad in (-0.5, "-0.5", 2.0, True):
+                tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": 1024}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("1024", "1024"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "1000", "GGML_META_CAPTURE_GRAPHS": "2000"}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("1000", "1024"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "257"}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("257", "271"))
+            self.assertEqual(counts(plan("--tuned", str(tuned), "--keep-graphs", "16")[1]), ("16", "30"))
         env = plan("--keep-graphs", "32")[1]
         self.assertEqual(env, plan("--kept-graphs", "32")[1])
         self.assertNotIn("LLAMA_GRAPH_SLOTS", env)

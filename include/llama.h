@@ -1018,6 +1018,8 @@ extern "C" {
            llama_state_seq_flags   flags);
 
     // a copy one of the two started still runs. seq_id == -1: any copy, a staged one included
+    // Notify from the copy worker after a sequence copy becomes ready. The callback must outlive the context and must not wait for its copies.
+    LLAMA_API void llama_state_seq_async_set_notify(struct llama_context * ctx, void (*notify)(void *), void * user_data);
     LLAMA_API bool llama_state_seq_async_pending(const struct llama_context * ctx, llama_seq_id seq_id);
     LLAMA_API void llama_state_seq_async_wait   (const struct llama_context * ctx, llama_seq_id seq_id);
 
@@ -1274,6 +1276,9 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // Wait for the current decode's outputs if they are still pending.
+    LLAMA_API void llama_synchronize_outputs(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
@@ -1352,6 +1357,7 @@ extern "C" {
         uint32_t n_sampled_logits;
         uint32_t n_sampled_probs;
         uint32_t n_candidates;
+        bool greedy_candidates; // strict greedy shortlist, not a top-k sampling distribution
     };
 
     // Read one sampling row after one synchronization, with or without backend samplers.
@@ -1359,15 +1365,39 @@ extern "C" {
     // Pointers borrow the context output storage and must not be kept across operations that change it.
     LLAMA_API struct llama_sampling_row llama_get_sampling_row_ith(struct llama_context * ctx, int32_t i);
 
+    enum llama_sampling_row_route {
+        LLAMA_SAMPLING_ROW_WHOLE,
+        LLAMA_SAMPLING_ROW_TOP_K,
+        LLAMA_SAMPLING_ROW_COMPACT,
+        LLAMA_SAMPLING_ROW_SKIP,
+        LLAMA_SAMPLING_ROW_OTHER,
+    };
+
+    // Inspect a row after synchronizing outputs, without unpacking its candidate records.
+    LLAMA_API enum llama_sampling_row_route llama_get_sampling_row_route_ith(struct llama_context * ctx, int32_t i);
+
     // Read the output rows of a sequence as the k largest of their logits in place of the rows.
     // llama_get_sampling_row_ith gives them as the row's candidates and sampled logits, the largest first and ties by
     // token id, with logits NULL. k is one number a context and 0 turns it off; rows of other sequences stay whole.
     LLAMA_API void llama_set_output_candidates(struct llama_context * ctx, int32_t k);
     LLAMA_API void llama_set_seq_candidates(struct llama_context * ctx, llama_seq_id seq_id, bool enable);
 
+    LLAMA_API bool llama_supports_seq_greedy_candidates(const struct llama_context * ctx);
+
+    // Width of the skip list of compact greedy rows, fixed for the context (0: off). With it on, each vocab part of a
+    // greedy row returns its best token outside the sequence's list and the raw logits of the listed tokens.
+    LLAMA_API void llama_set_output_skip(struct llama_context * ctx, int32_t n);
+
+    // The token IDs a greedy sequence's next rows return as raw logits: every ID its sampler can change. With skip lists
+    // on, the rows of a greedy sequence with no list, or a list wider than the context's, are read whole.
+    LLAMA_API void llama_set_seq_greedy_skip(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * ids, int32_t n_ids);
+
     // Mark a sequence for strict greedy sampling from a bounded shortlist. Returns false if the context does not
     // support it. A batch uses the compact head only when every output sequence has opted in.
     LLAMA_API bool llama_set_seq_greedy_candidates(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // Like greedy candidates, but use the ordinary top-k route when this row's ubatch cannot use skip records.
+    LLAMA_API bool llama_set_seq_greedy_skip_candidates(struct llama_context * ctx, llama_seq_id seq_id, bool top_k_fallback);
 
     // Mark a sequence for distributed sharded-vocab GPU temperature sampling (exact Gumbel-Max per shard).
     // Returns false if the context does not support it. Call llama_set_seq_sample_seed() before each decode step.
@@ -1414,6 +1444,7 @@ extern "C" {
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+    LLAMA_API bool llama_supports_chunked_draft_feed(const struct llama_context * ctx);
 
     // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
@@ -1729,7 +1760,7 @@ extern "C" {
     LLAMA_API bool llama_sampler_chain_coupled(const struct llama_sampler * chain);
 
     // Candidates sufficient for exact greedy selection: one plus the number of distinct static exclusions.
-    // Returns zero for a chain with any other active transform. The shortlist is sampled in token ID order.
+    // Allows temperature zero and argmax-preserving filters; returns zero for other chains.
     LLAMA_API int32_t llama_sampler_chain_greedy_candidates(const struct llama_sampler * chain);
     LLAMA_API float   llama_sampler_chain_pure_temp(const struct llama_sampler * chain);
 
