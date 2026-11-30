@@ -307,7 +307,7 @@ static bool check_donor_outcomes(ggml_backend_dev_t gpu) {
     }
 
     const auto backend = ggml_backend_dev_init(gpu, nullptr);
-    auto * ctx = ggml_init({6*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true});
+    auto * ctx = ggml_init({7*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true});
     ggml_tensor * x[2], * y[2];
     ggml_cgraph * graphs[2];
     for (int i = 0; i < 2; ++i) {
@@ -316,6 +316,7 @@ static bool check_donor_outcomes(ggml_backend_dev_t gpu) {
         graphs[i] = ggml_new_graph(ctx);
         ggml_build_forward_expand(graphs[i], y[i]);
     }
+    auto * extra = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128);
     auto * buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     GGML_ASSERT(buffer);
     const int64_t cold = ledger_count("cuda.outer.fresh.no_eligible_donor[0]");
@@ -350,10 +351,51 @@ static bool check_donor_outcomes(ggml_backend_dev_t gpu) {
         n_rejected == (legacy ? 0 : 1) && n_topology == (legacy ? 0 : 1);
     printf("%s CUDA donor outcomes: no_eligible=%lld updated=%lld rejected=%lld incompatible=%lld\n", ok ? "ok" : "FAIL",
         (long long) n_cold, (long long) n_success, (long long) n_rejected, (long long) n_topology);
+    // Capture three copies as a chain, then as a fork with the same three nodes.
+    auto * aux = ggml_backend_dev_init(gpu, nullptr);
+    auto * fork = ggml_backend_event_new(gpu);
+    auto * join = ggml_backend_event_new(gpu);
+    GGML_ASSERT(aux && fork && join);
+    const int64_t topology_before = ledger_count("cuda.outer.update.topology_changed[0]");
+    const int64_t fallback_before = ledger_count("cuda.outer.fresh.attempted_and_rejected[0]");
+    for (int i = 0; i < 2; ++i) {
+        std::vector<float> input(128, float(5 + i)), output(128);
+        ggml_backend_tensor_set(x[0], input.data(), 0, ggml_nbytes(x[0]));
+        begin(backend);
+        ggml_backend_tensor_copy_async(backend, backend, x[0], y[0]);
+        if (i) {
+            ggml_backend_event_record(fork, backend);
+            ggml_backend_event_wait(aux, fork);
+        }
+        ggml_backend_tensor_copy_async(backend, backend, x[0], y[1]);
+        auto * last = i ? aux : backend;
+        ggml_backend_tensor_copy_async(last, last, x[0], extra);
+        if (i) {
+            ggml_backend_event_record(join, aux);
+            ggml_backend_event_wait(backend, join);
+        }
+        auto * exec = end(backend);
+        GGML_ASSERT(exec);
+        launch(backend, exec);
+        ggml_backend_synchronize(backend);
+        for (auto * target : {y[0], y[1], extra}) {
+            ggml_backend_tensor_get(target, output.data(), 0, ggml_nbytes(target));
+            GGML_ASSERT(output == input);
+        }
+        release(backend, exec);
+    }
+    const int64_t n_graph_topology = ledger_count("cuda.outer.update.topology_changed[0]") - topology_before;
+    const int64_t n_graph_fallback = ledger_count("cuda.outer.fresh.attempted_and_rejected[0]") - fallback_before;
+    const bool topology_ok = n_graph_topology == (legacy ? 0 : 1) && n_graph_fallback == (legacy ? 0 : 1);
+    printf("%s equal-node chain to fork: topology_changed=%lld rejected=%lld\n", topology_ok ? "ok" : "FAIL",
+        (long long) n_graph_topology, (long long) n_graph_fallback);
+    ggml_backend_event_free(fork);
+    ggml_backend_event_free(join);
+    ggml_backend_free(aux);
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
     ggml_backend_free(backend);
-    return ok;
+    return ok && topology_ok;
 }
 
 static bool check_reset_and_free(std::vector<ggml_backend_dev_t> gpus) {
