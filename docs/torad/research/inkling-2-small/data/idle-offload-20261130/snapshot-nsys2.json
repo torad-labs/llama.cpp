@@ -1,0 +1,90 @@
+[
+ {
+  "size": 32768,
+  "cold_ttft_s": 10.318217515945435,
+  "cold_timings": {
+   "prompt_n": 36090,
+   "cache_n": 0,
+   "predicted_n": 32
+  },
+  "offload": {
+   "kind": "offload",
+   "slot": 0,
+   "tokens": 36121,
+   "bytes": 1520317496,
+   "ms": 488.51,
+   "t0": 1796024792.7200208,
+   "t1": 1796024793.2085307
+  },
+  "restore": {
+   "kind": "restore",
+   "slot": 1,
+   "tokens": 36121,
+   "bytes": 1520317496,
+   "ms": 113.3,
+   "t0": 1796024793.2960083,
+   "t1": 1796024793.4093084
+  },
+  "restore_ttft_s": 0.4432077407836914,
+  "restore_timings": {
+   "prompt_n": 16,
+   "cache_n": 36086,
+   "predicted_n": 32
+  },
+  "reread_ttft_s": 7.839917898178101,
+  "reread_timings": {
+   "prompt_n": 36102,
+   "cache_n": 0,
+   "predicted_n": 32
+  },
+  "same_reply": true,
+  "offload_GBps": 3.1121522507215817,
+  "offload_bytes_per_token": 42089.573821322774,
+  "restore_GBps": 13.418512762577228,
+  "restore_bytes_per_token": 42089.573821322774
+ },
+ {
+  "size": 131072,
+  "cold_ttft_s": 35.36407995223999,
+  "cold_timings": {
+   "prompt_n": 144181,
+   "cache_n": 0,
+   "predicted_n": 32
+  },
+  "offload": {
+   "kind": "offload",
+   "slot": 2,
+   "tokens": 144212,
+   "bytes": 3157760460,
+   "ms": 841.87,
+   "t0": 1796024867.9977329,
+   "t1": 1796024868.839603
+  },
+  "restore": {
+   "kind": "restore",
+   "slot": 3,
+   "tokens": 144212,
+   "bytes": 3157760460,
+   "ms": 225.56,
+   "t0": 1796024869.156047,
+   "t1": 1796024869.381607
+  },
+  "restore_ttft_s": 0.93916916847229,
+  "restore_timings": {
+   "prompt_n": 16,
+   "cache_n": 144177,
+   "predicted_n": 32
+  },
+  "reread_ttft_s": 34.471747159957886,
+  "reread_timings": {
+   "prompt_n": 144193,
+   "cache_n": 0,
+   "predicted_n": 32
+  },
+  "same_reply": true,
+  "offload_GBps": 3.7508884507109173,
+  "offload_bytes_per_token": 21896.655340748344,
+  "restore_GBps": 13.999647366554354,
+  "restore_bytes_per_token": 21896.655340748344
+ }
+]

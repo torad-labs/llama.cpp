@@ -1,0 +1,124 @@
+# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed, excluding cached tokens
+# TYPE llamacpp:prompt_tokens_total counter
+llamacpp:prompt_tokens_total 1.43104e+06
+# HELP llamacpp:prompt_tokens_cached_total Number of prompt tokens reused from the cache
+# TYPE llamacpp:prompt_tokens_cached_total counter
+llamacpp:prompt_tokens_cached_total 1.28888e+06
+# HELP llamacpp:prompt_seconds_total Total time spent processing prompts
+# TYPE llamacpp:prompt_seconds_total counter
+llamacpp:prompt_seconds_total 1199.09
+# HELP llamacpp:tokens_predicted_total Number of generation tokens processed
+# TYPE llamacpp:tokens_predicted_total counter
+llamacpp:tokens_predicted_total 47520
+# HELP llamacpp:tokens_predicted_seconds_total Total time spent generating tokens
+# TYPE llamacpp:tokens_predicted_seconds_total counter
+llamacpp:tokens_predicted_seconds_total 4846.46
+# HELP llamacpp:n_decode_total Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding
+# TYPE llamacpp:n_decode_total counter
+llamacpp:n_decode_total 8383
+# HELP llamacpp:n_tokens_max Largest observed sequence length (prompt + generation)
+# TYPE llamacpp:n_tokens_max counter
+llamacpp:n_tokens_max 144312
+# HELP llamacpp:spec_decode_num_draft_tokens_total Speculative: Total draft tokens generated
+# TYPE llamacpp:spec_decode_num_draft_tokens_total counter
+llamacpp:spec_decode_num_draft_tokens_total 130525
+# HELP llamacpp:spec_decode_num_accepted_tokens_total Speculative: Total draft tokens accepted by the target model
+# TYPE llamacpp:spec_decode_num_accepted_tokens_total counter
+llamacpp:spec_decode_num_accepted_tokens_total 28588
+# HELP llamacpp:spec_decode_num_drafts_total Speculative: Total speculative decoding verification steps
+# TYPE llamacpp:spec_decode_num_drafts_total counter
+llamacpp:spec_decode_num_drafts_total 18687
+# HELP llamacpp:spec_decode_num_reject_rows_total Speculative: Total draft rows verified by rejection sampling
+# TYPE llamacpp:spec_decode_num_reject_rows_total counter
+llamacpp:spec_decode_num_reject_rows_total 0
+# HELP llamacpp:requests_rejected_pool_pressure_total Requests rejected because the shared KV pool could not fit them
+# TYPE llamacpp:requests_rejected_pool_pressure_total counter
+llamacpp:requests_rejected_pool_pressure_total 0
+# HELP llamacpp:slot_restores_total Completed slot restores from the host prompt cache
+# TYPE llamacpp:slot_restores_total counter
+llamacpp:slot_restores_total 73
+# HELP llamacpp:slot_restored_bytes_total Bytes of snapshots restored from the host prompt cache
+# TYPE llamacpp:slot_restored_bytes_total counter
+llamacpp:slot_restored_bytes_total 5.10256e+10
+# HELP llamacpp:prompt_cache_hits_total Prompt lookups that selected a snapshot in the host cache
+# TYPE llamacpp:prompt_cache_hits_total counter
+llamacpp:prompt_cache_hits_total 73
+# HELP llamacpp:prompt_cache_misses_total Prompt lookups that did not select a snapshot in the host cache
+# TYPE llamacpp:prompt_cache_misses_total counter
+llamacpp:prompt_cache_misses_total 83
+# HELP llamacpp:prompt_cache_pin_hits_total Number of prompt restores from pinned prefixes
+# TYPE llamacpp:prompt_cache_pin_hits_total counter
+llamacpp:prompt_cache_pin_hits_total 0
+# HELP llamacpp:prompt_cache_evictions_total Prompt cache snapshots dropped to make room
+# TYPE llamacpp:prompt_cache_evictions_total counter
+llamacpp:prompt_cache_evictions_total 0
+# HELP llamacpp:prompt_tokens_restored_total Prompt tokens reused from restored host snapshots
+# TYPE llamacpp:prompt_tokens_restored_total counter
+llamacpp:prompt_tokens_restored_total 933369
+# HELP llamacpp:prompt_tokens_prefilled_total Prompt tokens evaluated by the model
+# TYPE llamacpp:prompt_tokens_prefilled_total counter
+llamacpp:prompt_tokens_prefilled_total 1.43104e+06
+# HELP llamacpp:prompt_tokens_seconds Average prompt throughput in tokens/s
+# TYPE llamacpp:prompt_tokens_seconds gauge
+llamacpp:prompt_tokens_seconds 1193.43
+# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s
+# TYPE llamacpp:predicted_tokens_seconds gauge
+llamacpp:predicted_tokens_seconds 9.75743
+# HELP llamacpp:requests_processing Number of requests processing
+# TYPE llamacpp:requests_processing gauge
+llamacpp:requests_processing 0
+# HELP llamacpp:requests_deferred Number of requests deferred
+# TYPE llamacpp:requests_deferred gauge
+llamacpp:requests_deferred 0
+# HELP llamacpp:n_busy_slots_per_decode Average number of busy slots per llama_decode() call
+# TYPE llamacpp:n_busy_slots_per_decode gauge
+llamacpp:n_busy_slots_per_decode 19.1613
+# HELP llamacpp:slots_resident Slots holding a prompt in model memory
+# TYPE llamacpp:slots_resident gauge
+llamacpp:slots_resident 0
+# HELP llamacpp:slots_idle Slots not processing a request
+# TYPE llamacpp:slots_idle gauge
+llamacpp:slots_idle 23
+# HELP llamacpp:slots_offloaded Slots with their offloaded snapshot still in the host prompt cache
+# TYPE llamacpp:slots_offloaded gauge
+llamacpp:slots_offloaded 23
+# HELP llamacpp:prompt_cache_bytes Bytes of published snapshots in the host prompt cache
+# TYPE llamacpp:prompt_cache_bytes gauge
+llamacpp:prompt_cache_bytes 8.33771e+10
+# HELP llamacpp:prompt_cache_pins Number of pinned prefixes in the host prompt cache
+# TYPE llamacpp:prompt_cache_pins gauge
+llamacpp:prompt_cache_pins 0
+# HELP llamacpp:prompt_cache_pin_bytes Bytes of pinned prefixes in the host prompt cache
+# TYPE llamacpp:prompt_cache_pin_bytes gauge
+llamacpp:prompt_cache_pin_bytes 0
+# HELP llamacpp:prompt_cache_entries Published snapshots in the host prompt cache
+# TYPE llamacpp:prompt_cache_entries gauge
+llamacpp:prompt_cache_entries 225
+# HELP llamacpp:slot_offloads_total Slots cleared after saving to the host prompt cache
+# TYPE llamacpp:slot_offloads_total counter
+llamacpp:slot_offloads_total{reason="idle"} 47
+llamacpp:slot_offloads_total{reason="pressure"} 0
+# HELP llamacpp:slot_restore_seconds Host prompt cache restore latency in seconds
+# TYPE llamacpp:slot_restore_seconds histogram
+llamacpp:slot_restore_seconds_bucket{le="0.005"} 0
+llamacpp:slot_restore_seconds_bucket{le="0.01"} 0
+llamacpp:slot_restore_seconds_bucket{le="0.025"} 0
+llamacpp:slot_restore_seconds_bucket{le="0.05"} 0
+llamacpp:slot_restore_seconds_bucket{le="0.1"} 0
+llamacpp:slot_restore_seconds_bucket{le="0.25"} 6
+llamacpp:slot_restore_seconds_bucket{le="0.5"} 32
+llamacpp:slot_restore_seconds_bucket{le="1"} 68
+llamacpp:slot_restore_seconds_bucket{le="2.5"} 72
+llamacpp:slot_restore_seconds_bucket{le="10"} 73
+llamacpp:slot_restore_seconds_bucket{le="+Inf"} 73
+llamacpp:slot_restore_seconds_sum 43.3974
+llamacpp:slot_restore_seconds_count 73
+# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per draft position
+# TYPE llamacpp:spec_decode_num_accepted_tokens_per_pos_total counter
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 12228
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 7119
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="2"} 4221
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="3"} 2279
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="4"} 1375
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="5"} 851
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="6"} 515

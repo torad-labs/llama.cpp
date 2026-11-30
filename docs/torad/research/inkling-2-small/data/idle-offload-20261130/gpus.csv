@@ -1,0 +1,5 @@
+index, name, pci.bus_id, pcie.link.gen.current, pcie.link.width.current, memory.used [MiB]
+0, NVIDIA RTX PRO 6000 Blackwell Server Edition, 00000001:04:00.0, 1, 16, 0 MiB
+1, NVIDIA RTX PRO 6000 Blackwell Server Edition, 00000001:44:00.0, 1, 16, 0 MiB
+2, NVIDIA RTX PRO 6000 Blackwell Server Edition, 00000001:8E:00.0, 1, 16, 0 MiB
+3, NVIDIA RTX PRO 6000 Blackwell Server Edition, 00000001:C8:00.0, 1, 16, 0 MiB
