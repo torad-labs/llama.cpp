@@ -89,12 +89,11 @@ llama_context_ptr make_context(llama_model * model, const context_shape & shape,
 
 // decodes one batch of (token, position, sequence) rows, every row an output, and records its logits
 void decode(llama_context * ctx, const std::vector<std::array<int32_t, 3>> & rows, record & out) {
-    llama_batch batch = llama_batch_init(rows.size(), 0, 1);
+    common_batch batch(ctx);
     for (const auto & [token, pos, seq] : rows) {
-        batch_add(batch, token, pos, {seq}, true);
+        batch.add(token, pos, seq, true);
     }
-    const int32_t ret = llama_decode(ctx, batch);
-    llama_batch_free(batch);
+    const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     if (ret != 0) {
         throw std::runtime_error("inkling2: decode failed with " + std::to_string(ret));
     }
@@ -563,12 +562,14 @@ bool compact_greedy(std::size_t seed, const std::vector<ggml_backend_dev_t> & de
             llama_set_seq_candidates(candidate.get(), 1, false);
         }
 
-        llama_batch batch = llama_batch_init(2, 0, 1);
-        batch_add(batch, (13*pos + 5) % vocab, pos, {0}, true);
-        batch_add(batch, (19*pos + 7) % vocab, pos, {1}, true);
-        const int ref_rc = llama_decode(reference.get(), batch);
-        const int cand_rc = llama_decode(candidate.get(), batch);
-        llama_batch_free(batch);
+        const auto decode_step = [&](llama_context * ctx) {
+            common_batch batch(ctx);
+            batch.add((13*pos + 5) % vocab, pos, 0, true);
+            batch.add((19*pos + 7) % vocab, pos, 1, true);
+            return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        };
+        const int ref_rc = decode_step(reference.get());
+        const int cand_rc = decode_step(candidate.get());
         if (ref_rc != 0 || cand_rc != 0) {
             return false;
         }
@@ -1169,10 +1170,9 @@ int test_inkling_loop(size_t seed, ggml_backend_dev_t dev) {
         decode_span(ctx.get(), tokens(4, 31), 0, 0, pre);
         bool abort_now = true;
         llama_set_abort_callback(ctx.get(), [](void * data) { return *static_cast<bool *>(data); }, &abort_now);
-        llama_batch batch = llama_batch_init(1, 0, 1);
-        batch_add(batch, tokens(1, 32)[0], 4, {0}, true);
-        const int32_t ret = llama_decode(ctx.get(), batch);
-        llama_batch_free(batch);
+        common_batch batch(ctx.get());
+        batch.add(tokens(1, 32)[0], 4, 0, true);
+        const int32_t ret = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
         llama_set_abort_callback(ctx.get(), nullptr, nullptr);
         const llama_pos pmax = llama_memory_seq_pos_max(llama_get_memory(ctx.get()), 0);
         check(ret == 2 && pmax < 4, "failed decode with rollback depth 0 does not leave pos 4 live");

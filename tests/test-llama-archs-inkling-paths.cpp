@@ -65,6 +65,7 @@
 
 #include "test-llama-archs.h"
 
+#include "common.h"
 #include "llama-archs-gguf.h"
 #include "../ggml/src/ggml-attn-mask.h"
 #include "../src/llama-kv-runs.h"
@@ -399,13 +400,12 @@ llama_context_ptr make_context(llama_model * model, const shape & s, nodes_seen 
 void decode(llama_context * ctx, const std::vector<std::array<int32_t, 3>> & rows, std::vector<float> & out,
         const std::optional<std::vector<size_t>> & output_rows = std::nullopt) {
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-    llama_batch batch = llama_batch_init(rows.size(), 0, 1);
+    common_batch batch(ctx);
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto & [token, pos, seq] = rows[i];
-        batch_add(batch, token, pos, {seq}, !output_rows || std::binary_search(output_rows->begin(), output_rows->end(), i));
+        batch.add(token, pos, seq, !output_rows || std::binary_search(output_rows->begin(), output_rows->end(), i));
     }
-    const int32_t ret = llama_decode(ctx, batch);
-    llama_batch_free(batch);
+    const int32_t ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     if (ret != 0) {
         throw std::runtime_error("inkling2: decode failed with " + std::to_string(ret));
     }
