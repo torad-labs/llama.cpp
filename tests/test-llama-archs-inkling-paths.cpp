@@ -639,9 +639,9 @@ int test_graph_ledger(size_t seed) {
     std::vector<float> logits;
     decode(ctx.get(), {{1, 0, 0}}, logits);
     decode(ctx.get(), {{2, 1, 0}}, logits);
-    decode(ctx.get(), span(get_tokens(256, 128, seed), 2, 0), logits, std::vector<size_t>{});
-    decode(ctx.get(), {{3, 258, 0}}, logits);
-    decode(ctx.get(), {{4, 259, 0}}, logits);
+    decode(ctx.get(), span(get_tokens(512, 128, seed), 2, 0), logits, std::vector<size_t>{});
+    decode(ctx.get(), {{3, 514, 0}}, logits);
+    decode(ctx.get(), {{4, 515, 0}}, logits);
     ctx.reset();
 
     setenv("LLAMA_GRAPH_SLOTS", "0", 1);
@@ -659,10 +659,10 @@ int test_graph_ledger(size_t seed) {
     bool ok = true;
     ok &= check("graph.kept.reason.inkling_target.verify_1.no_shape", 2, 2);
     ok &= check("graph.kept.reason.inkling_target.verify_1.kv_extent_base", 1, 1);
-    ok &= check("graph.kept.reason.inkling_target.prompt_single.ineligible", 1, 256);
+    ok &= check("graph.kept.reason.inkling_target.prompt_single.ineligible", 1, 512);
     ok &= check("graph.build.route.inkling_target.verify_1.kept_slot", 2, 2);
     ok &= check("graph.build.route.inkling_target.verify_1.main_no_slot", 1, 1);
-    ok &= check("graph.build.route.inkling_target.prompt_single.main_ineligible", 1, 256);
+    ok &= check("graph.build.route.inkling_target.prompt_single.main_ineligible", 1, 512);
     return ok ? 0 : 1;
 }
 
@@ -693,7 +693,7 @@ int test_graph_variants(size_t seed) {
         const auto rows = span(get_tokens(8, 128, seed + seq), 0, seq);
         verify.insert(verify.end(), rows.begin(), rows.end());
     }
-    const auto prefix = span(get_tokens(300, 128, seed + n_verify), 0, n_verify);
+    const auto prefix = span(get_tokens(700, 128, seed + n_verify), 0, n_verify);
     const graph_ledger_snapshot before;
     std::vector<float> first[2];
     bool ok = true;
