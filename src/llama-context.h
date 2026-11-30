@@ -7,15 +7,19 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "llama-resource-leases.h"
 #include "llama-state-async.h"
+#include "llama-step-future.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
 #include <array>
+#include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -200,6 +204,32 @@ struct llama_context {
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+
+    // Step-owned results: a submitted step owns its input description, output rows and completion; the context owns
+    // execution resources only (internal API, public llama.h is unchanged). decode() and encode() run the same engine
+    // and read the same step through an adapter.
+    uint64_t                    step_context_epoch() const noexcept { return step_exec.context_epoch(); }
+    llama_step_id               last_step_id()       const noexcept { return last_submitted_step; }
+    std::function<void(llama_step_id)> readback_hook_for_test;
+    bool                        has_active_host_output_readers() const noexcept { return step_exec.has_active_host_readers(); }
+
+    llama_step_result<llama_step_future>          decode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key = 0);
+    llama_step_result<llama_step_future>          encode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key = 0);
+    llama_step_result<llama_device_handoff_lease> acquire_last_step_device_handoff(
+            llama_seq_id seq_id,
+            int32_t      first_row,
+            int32_t      n_rows,
+            int64_t      ring_dst_row    = -1,
+            uint64_t     ring_generation = 0);
+    // Waits on the execution side for every issued step: compute on the participating ranks and the host results.
+    bool finish_step_events();
+    // Same wait for compute only. A result nobody asked for is not copied back first.
+    bool finish_step_compute();
+
+    llama_lease_book &               get_lease_book() noexcept { return lease_book; }
+    const llama_lease_book &         get_lease_book() const noexcept { return lease_book; }
+    llama_snapshot_pin_table &       get_snapshot_pin_table() noexcept { return snapshot_pin_table; }
+    const llama_snapshot_pin_table & get_snapshot_pin_table() const noexcept { return snapshot_pin_table; }
 
     //
     // state save/load
@@ -456,6 +486,14 @@ private:
     llama_adapter_loras_ptr loras;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
+
+    // Declared before memory and state_async so async snapshot workers release pins before teardown, and before the
+    // step executor that binds the output storage in lease_book.
+    llama_snapshot_pin_table snapshot_pin_table;
+    llama_lease_book         lease_book;
+    bool                     output_lease_init = false;
+    uint32_t                 output_slab_rows  = 0;
+    bool                     device_bank_init  = false;
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
@@ -765,6 +803,42 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+
+    // Step execution: the submit/complete/retire machinery of one decode or encode.
+    int decode_impl(const llama_batch_ext & batch_inp, uint64_t trace_key, llama_step_future * out_future, bool * issued, bool * completed = nullptr);
+    int encode_impl(const llama_batch_ext & batch_inp, uint64_t trace_key, llama_step_future * out_future, bool * issued);
+    void ensure_step_events(ggml_backend_t compute_backend, ggml_backend_t readback_backend);
+    llama_step_host_payload build_step_host_payload(const llama_step_plan & plan, bool freeze_rows);
+    llama_step_error release_legacy_step_handles(bool observe_compute);
+    void settle_step_on_sync();
+    bool step_settle(bool with_readback);
+    bool reconcile_output_slab();
+    bool output_slab_busy() const noexcept;
+    bool ensure_output_slab(size_t bytes, uint32_t rows, bool pinned);
+    void ensure_step_bank();
+    void drain_failed_step(llama_step_id id);
+
+    // A step issued and not yet observed complete. The compute event is recorded after the latest one, so observing it
+    // completes every earlier entry as well; each host-output step keeps its own readback event.
+    struct step_inflight {
+        llama_step_id   id;
+        llama_step_plan plan;
+        uint32_t        n_ubatches   = 1;
+        bool            freeze_rows  = false;
+        bool            readback_evt = false;
+    };
+
+    llama_step_executor                      step_exec{&lease_book};
+    std::deque<step_inflight>                step_inflight_q;
+    ggml_backend_event_ptr                   ev_step_compute;
+    ggml_backend_event_ptr                   ev_step_readback;
+    ggml_backend_t                           step_compute_backend       = nullptr;
+    ggml_backend_t                           step_readback_backend      = nullptr;
+    bool                                     ev_step_compute_recorded   = false;
+    uint64_t                                 ev_step_compute_generation = 0;
+    llama_step_id                            last_submitted_step        = {};
+    std::optional<llama_step_future>         legacy_step_future;
+    std::optional<llama_host_output_lease>   legacy_output_lease;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

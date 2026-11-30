@@ -832,17 +832,25 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 #ifdef USE_CUDA_GRAPH
         ctx.capture_epoch.fetch_add(1, std::memory_order_release);
         int n_captured = 0;
+        if (!ctx.cuda_graphs.empty()) {
+            ggml_cuda_set_device(device);
+        }
         for (const auto & [key, graph] : ctx.cuda_graphs) {
-            n_captured += graph->instance != nullptr;
+            if (graph->instance != nullptr) {
+                n_captured++;
+                ctx.inner_retire_exec(graph.get(), /*detach_graph=*/ true);
+            }
             ctx.cuda_graph_forget(graph.get()); // out of the context's executable totals and LRU list
         }
         if (n_captured > 0) {
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
         }
         ctx.cuda_graphs.clear();
-        if (!ctx.outer_donors.empty()) {
+        if (!ctx.outer_donors.empty() || !ctx.outer_retiring.empty() || !ctx.inner_retiring.empty()) {
             ggml_cuda_set_device(device);
-            ctx.outer_donors.clear();
+            ctx.outer_retire_all_donors(/*drain_immediately=*/ false);
+            ctx.outer_reap_retired();
+            ctx.inner_reap_retired();
         }
 #endif // USE_CUDA_GRAPH
     }
@@ -1242,9 +1250,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
         CUDA_CHECK(cudaEventDestroy(l2_issue_join));
     }
 #ifdef USE_CUDA_GRAPH
-    if (!outer_donors.empty()) {
+    if (!outer_donors.empty() || !outer_retiring.empty() || !inner_retiring.empty()) {
         ggml_cuda_set_device(device);
-        outer_donors.clear();
+        outer_retire_all_donors(/*drain_immediately=*/ true);
+        outer_drain_retired();
+        inner_drain_retired();
     }
 #endif // USE_CUDA_GRAPH
 #if defined(GGML_CUDA_USE_L2_WINDOW)
@@ -1676,7 +1686,9 @@ static void ggml_cuda_q8_transfer(ggml_backend_cuda_buffer_context & ctx, const 
     }
     CUDA_CHECK(cudaEventRecord(workspace.ready, stream));
     workspace.recorded = true;
-    if (!async) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+    if (!async) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
 }
 
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -2424,7 +2436,11 @@ static void ggml_backend_cuda_comm_mark_shared(ggml_backend_cuda_comm_context * 
 #ifdef USE_CUDA_GRAPH
             if (was_shared != (ctx->card_shared > 0)) {
                 // graphs captured under the other policy keep its side streams
+                if (!ctx->cuda_graphs.empty()) {
+                    ggml_cuda_set_device(ctx->device);
+                }
                 for (const auto & [key, graph] : ctx->cuda_graphs) {
+                    ctx->inner_retire_exec(graph.get(), /*detach_graph=*/ true);
                     ctx->cuda_graph_forget(graph.get());
                 }
                 ctx->cuda_graphs.clear();
@@ -6166,11 +6182,13 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 // instantiated one in 0.97 with few held. False when the driver refuses: the donor's executable goes with it, and the
 // caller instantiates one.
 static bool ggml_cuda_graph_adopt(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, ggml_cuda_graph & donor) {
-    GGML_ASSERT(graph->instance == nullptr && donor.instance != nullptr);
+    GGML_ASSERT(graph->instance == nullptr && donor.instance != nullptr && donor.can_be_donor());
+    donor.transition_exec(ggml_cuda_graph_exec_state::DonorUpdating);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     // the update would keep the donor's cluster dims (see ggml_cuda_graph_get_clusters)
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(graph->graph, cuda_ctx->device);
     if (donor.clusters != clusters) {
+        donor.transition_exec(ggml_cuda_graph_exec_state::Retiring);
         return false;
     }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -6184,6 +6202,7 @@ static bool ggml_cuda_graph_adopt(ggml_backend_cuda_context * cuda_ctx, ggml_cud
 #endif // CUDART_VERSION >= 12000
     if (stat != cudaSuccess) {
         (void) cudaGetLastError();
+        donor.transition_exec(ggml_cuda_graph_exec_state::Retiring);
         if (cuda_ctx->graph_trace_enabled()) {
             GGML_LOG_INFO("graph_trace layer=cuda event=recycle_failed context=%p device=%d uid=%llu from_uid=%llu nodes=%zu\n",
                 (void *) cuda_ctx, cuda_ctx->device, (unsigned long long) graph->uid, (unsigned long long) donor.uid,
@@ -6201,6 +6220,15 @@ static bool ggml_cuda_graph_adopt(ggml_backend_cuda_context * cuda_ctx, ggml_cud
     }
     donor.instance        = nullptr;
     donor.instance_source = nullptr;
+    donor.transition_exec(ggml_cuda_graph_exec_state::Retiring);
+    donor.transition_exec(ggml_cuda_graph_exec_state::Destroyed);
+    if (graph->exec_state == ggml_cuda_graph_exec_state::Destroyed) {
+        graph->reset_exec_slot();
+    }
+    if (graph->exec_state == ggml_cuda_graph_exec_state::Empty) {
+        graph->transition_exec(ggml_cuda_graph_exec_state::Capturing);
+    }
+    graph->transition_exec(ggml_cuda_graph_exec_state::Ready);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     graph->clusters = std::move(clusters);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -6215,6 +6243,12 @@ static bool ggml_cuda_graph_adopt(ggml_backend_cuda_context * cuda_ctx, ggml_cud
 // power of two (a -sm tensor split's context holds hundreds of small graphs), at DEBUG otherwise
 static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
     const bool mem_stats = cuda_ctx->graph_mem_stats_enabled();
+    if (graph->exec_state == ggml_cuda_graph_exec_state::Destroyed) {
+        graph->reset_exec_slot();
+    }
+    if (graph->exec_state == ggml_cuda_graph_exec_state::Empty) {
+        graph->transition_exec(ggml_cuda_graph_exec_state::Capturing);
+    }
     std::unique_ptr<ggml_cuda_graph> donor;
     const ggml_backend_cuda_context::cuda_graphs_held held = cuda_ctx->cuda_graph_make_room(graph,
             ggml_backend_cuda_context::cuda_graph_recycle() ? &donor : nullptr);
@@ -6241,6 +6275,7 @@ static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
             const ggml_ledger_timer ledger_timer(ggml_ledger_on() ? ggml_cuda_ledger(cuda_ctx->device).instantiate : -1);
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
         }
+        graph->transition_exec(ggml_cuda_graph_exec_state::Ready);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->clusters = ggml_cuda_graph_get_clusters(graph->graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -6281,20 +6316,30 @@ static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
 }
 
 static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph_key & graph_key) {
+    cuda_ctx->inner_reap_retired();
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    if (graph->exec_state == ggml_cuda_graph_exec_state::Executing) {
+        if (cuda_ctx->stream_is_quiescent()) {
+            graph->transition_exec(ggml_cuda_graph_exec_state::Ready);
+        } else {
+            // Never mutate an executing executable; defer retirement and instantiate a fresh one.
+            cuda_ctx->inner_retire_exec(graph, /*detach_graph=*/ false);
+            ggml_cuda_graph_instantiate(cuda_ctx, graph);
+            return;
+        }
+    }
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     if (graph->clusters != ggml_cuda_graph_get_clusters(graph->graph, cuda_ctx->device)) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
-        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
-        graph->instance = nullptr;
-        cuda_ctx->cuda_graph_account(graph);
+        cuda_ctx->inner_retire_exec(graph, /*detach_graph=*/ false);
         ggml_cuda_graph_instantiate(cuda_ctx, graph);
         return;
     }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
+    graph->transition_exec(ggml_cuda_graph_exec_state::DonorUpdating);
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(graph->instance, graph->graph, &result_info);
@@ -6314,12 +6359,11 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         // The pre-existing graph exec cannot be updated due to violated constraints
         // so instead clear error and re-instantiate
         (void)cudaGetLastError();
-        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
-        graph->instance = nullptr;
-        cuda_ctx->cuda_graph_account(graph);
+        cuda_ctx->inner_retire_exec(graph, /*detach_graph=*/ false);
         ggml_cuda_graph_instantiate(cuda_ctx, graph);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
+        graph->transition_exec(ggml_cuda_graph_exec_state::Ready);
         if (cuda_ctx->graph_trace_enabled()) {
             GGML_LOG_INFO("graph_trace layer=cuda event=update context=%p device=%d uid=%llu\n",
                 (void *) cuda_ctx, cuda_ctx->device, (unsigned long long) graph->uid);
@@ -12040,6 +12084,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaGraphDestroy(previous_graph));
         }
         // Launch graph
+        GGML_ASSERT(graph->exec_state == ggml_cuda_graph_exec_state::Ready ||
+                    graph->exec_state == ggml_cuda_graph_exec_state::Executing);
+        if (graph->exec_state == ggml_cuda_graph_exec_state::Ready) {
+            graph->transition_exec(ggml_cuda_graph_exec_state::Executing);
+        }
         if (ggml_cuda_time_launch()) {
             struct timespec t0, t1;
             clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -12155,14 +12204,12 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
             if (!use_cuda_graph && graph->instance != nullptr) {
                 // The property snapshot already describes this call, not the old executable.
-                CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
-                graph->instance = nullptr;
-                cuda_ctx->cuda_graph_account(graph);
-                if (graph->instance_source != graph->graph) {
-                    CUDA_CHECK(cudaGraphDestroy(graph->instance_source));
+                cuda_ctx->inner_retire_exec(graph, /*detach_graph=*/ true);
+                if (graph->graph != nullptr) {
+                    CUDA_CHECK(cudaGraphDestroy(graph->graph));
+                    graph->graph = nullptr;
                 }
-                CUDA_CHECK(cudaGraphDestroy(graph->graph));
-                graph->instance_source = graph->graph = nullptr;
+                graph->instance_source = nullptr;
                 if (ggml_cuda_graph_debug_enabled()) {
                     GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                 }
@@ -12322,6 +12369,8 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
     ggml_cuda_l2_persist_check(*cuda_ctx, graph);
 #endif // defined(GGML_CUDA_USE_L2_WINDOW)
 
+    cuda_ctx->outer_reap_retired();
+
     size_t n_nodes = 0;
     CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n_nodes));
     const uint64_t cur_epoch = cuda_ctx->capture_epoch.load(std::memory_order_acquire);
@@ -12346,6 +12395,8 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
         for (auto it = cuda_ctx->outer_donors.begin(); it != cuda_ctx->outer_donors.end(); ) {
             if ((*it)->epoch != cur_epoch) {
                 if (ledger) { ggml_ledger_add(ledger->skip_epoch, 1); }
+                // Retire stale-epoch donor safely; never destroy while previous launch is still in flight.
+                cuda_ctx->outer_retire(std::move(*it));
                 it = cuda_ctx->outer_donors.erase(it);
                 continue;
             }
@@ -12361,17 +12412,17 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
                 continue;
             }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
-            if ((*it)->launched) {
-                const cudaError_t q = cudaEventQuery((*it)->done);
-                if (q == cudaErrorNotReady) {
-                    if (ledger) { ggml_ledger_add(ledger->skip_busy, 1); }
-                    ++it;
-                    continue;
-                }
-                CUDA_CHECK(q);
-                (*it)->launched = false;
+            if (!(*it)->poll_quiescent()) {
+                if (ledger) { ggml_ledger_add(ledger->skip_busy, 1); }
+                ++it;
+                continue;
+            }
+            if ((*it)->state != ggml_cuda_graph_exec_state::Ready) {
+                ++it;
+                continue;
             }
             attempted_update = true;
+            (*it)->transition(ggml_cuda_graph_exec_state::DonorUpdating);
             const int64_t t_recycle_start = ggml_time_us();
 #if CUDART_VERSION >= 12000
             cudaGraphExecUpdateResultInfo result_info = {};
@@ -12402,9 +12453,11 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
                     ggml_ledger_add(ledger->recycle_us, t_recycle_us);
                     ggml_ledger_add(ggml_cuda_ledger(cuda_ctx->device).outer_recycle, t_recycle_us);
                 }
+                (*it)->transition(ggml_cuda_graph_exec_state::Ready);
                 std::unique_ptr<ggml_cuda_outer_exec> oe = std::move(*it);
                 cuda_ctx->outer_donors.erase(it);
                 oe->epoch = cur_epoch;
+                oe->gen   = ++cuda_ctx->outer_exec_gen;
                 CUDA_CHECK(cudaGraphDestroy(graph));
                 if (cuda_ctx->graph_trace_enabled()) {
                     GGML_LOG_INFO("graph_trace layer=cuda_outer event=recycle context=%p device=%d exec=%p nodes=%zu host_us=%lld rank=%d parent_uid=%llu split_uid=%llu\n",
@@ -12414,17 +12467,25 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
                 return oe.release();
             }
             (void) cudaGetLastError();
-            ++it;
+            if (stat == cudaErrorGraphExecUpdateFailure && (*it)->epoch == cur_epoch) {
+                (*it)->transition(ggml_cuda_graph_exec_state::Ready);
+                ++it;
+            } else {
+                cuda_ctx->outer_retire(std::move(*it));
+                it = cuda_ctx->outer_donors.erase(it);
+            }
         }
     }
 
     if (!cuda_ctx->outer_donors.empty() && !cuda_ctx->cuda_graph_has_donor_room()) {
-        cuda_ctx->outer_donors.clear();
+        cuda_ctx->outer_retire_all_donors(/*drain_immediately=*/ false);
+        cuda_ctx->outer_reap_retired();
     }
     const bool mem_stats = cuda_ctx->graph_mem_stats_enabled();
     size_t free_before = 0, free_after = 0, total = 0;
     if (mem_stats) { CUDA_CHECK(cudaMemGetInfo(&free_before, &total)); }
     auto oe = std::make_unique<ggml_cuda_outer_exec>();
+    oe->transition(ggml_cuda_graph_exec_state::Capturing);
     oe->n_nodes = n_nodes;
     oe->epoch   = cur_epoch;
     oe->source  = graph;
@@ -12437,13 +12498,19 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
     }
     const int64_t t_start_us = ggml_time_us();
     cudaError_t inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
-    if (inst_err == cudaErrorMemoryAllocation && !cuda_ctx->outer_donors.empty()) {
+    if (inst_err == cudaErrorMemoryAllocation && (!cuda_ctx->outer_donors.empty() || !cuda_ctx->outer_retiring.empty())) {
         if (ledger) { ggml_ledger_add(ledger->oom_retry, 1); }
         (void) cudaGetLastError();
-        cuda_ctx->outer_donors.clear();
+        cuda_ctx->outer_retire_all_donors(/*drain_immediately=*/ true);
+        cuda_ctx->outer_drain_retired();
         inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
     }
+    if (inst_err != cudaSuccess) {
+        oe->transition(ggml_cuda_graph_exec_state::Retiring);
+    }
     CUDA_CHECK(inst_err);
+    oe->gen = ++cuda_ctx->outer_exec_gen;
+    oe->transition(ggml_cuda_graph_exec_state::Ready);
     const int64_t t_instantiate_us = ggml_time_us() - t_start_us;
     if (ledger) {
         ggml_ledger_add(ledger->instantiate_us, t_instantiate_us);
@@ -12486,6 +12553,15 @@ static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     auto * oe = (ggml_cuda_outer_exec *) exec;
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->outer_reap_retired();
+    GGML_ASSERT(oe->state == ggml_cuda_graph_exec_state::Ready ||
+                oe->state == ggml_cuda_graph_exec_state::Executing);
+    if (oe->state == ggml_cuda_graph_exec_state::Executing) {
+        (void) oe->poll_quiescent();
+    }
+    if (oe->state == ggml_cuda_graph_exec_state::Ready) {
+        oe->transition(ggml_cuda_graph_exec_state::Executing);
+    }
     if (ggml_ledger_on() && !ggml_cuda_count_inflight() && !ggml_cuda_time_launch()) {
         // a whole step of this device in one launch: counted, and on a timed decode its span on the device
         ggml_cuda_ledger_device & led = ggml_cuda_ledger(cuda_ctx->device);
@@ -12528,13 +12604,18 @@ static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec
 static void ggml_backend_cuda_capture_free(ggml_backend_t backend, void * exec) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->outer_reap_retired();
     std::unique_ptr<ggml_cuda_outer_exec> oe((ggml_cuda_outer_exec *) exec);
+    (void) oe->poll_quiescent();
     const uint64_t cur_epoch = cuda_ctx->capture_epoch.load(std::memory_order_acquire);
     if (ggml_backend_cuda_context::cuda_graph_recycle() && oe->epoch == cur_epoch && cuda_ctx->cuda_graph_has_donor_room()) {
         if (cuda_ctx->outer_donors.size() >= 4) {
+            cuda_ctx->outer_retire(std::move(cuda_ctx->outer_donors.front()));
             cuda_ctx->outer_donors.erase(cuda_ctx->outer_donors.begin());
         }
         cuda_ctx->outer_donors.push_back(std::move(oe));
+    } else {
+        cuda_ctx->outer_retire(std::move(oe));
     }
 }
 #endif // USE_CUDA_GRAPH

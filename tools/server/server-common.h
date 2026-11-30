@@ -862,7 +862,7 @@ struct server_metrics {
 // other utils
 //
 
-std::vector<llama_token_data> get_token_probabilities(llama_context * ctx, int idx, size_t n_top);
+std::vector<llama_token_data> get_token_probabilities(const llama_sampling_row & row, int n_vocab, size_t n_top);
 
 std::string safe_json_to_str(const json & data);
 

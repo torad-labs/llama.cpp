@@ -105,7 +105,9 @@ static gguf_context_ptr glm_gguf() {
     ms.add_kv(LLM_KV_LOGIT_SCALE,               1.0f);
     ms.add_kv(LLM_KV_FULL_ATTENTION_INTERVAL,   uint32_t(2));
     ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,      n_head);
-    ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,   std::vector<uint32_t>({1, 0, 1}));
+    const uint32_t n_head_kv[] = {1, 0, 1};
+    gguf_set_arr_data(ret.get(), ms.llm_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV).c_str(), GGUF_TYPE_UINT32,
+            n_head_kv, sizeof(n_head_kv) / sizeof(n_head_kv[0]));
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS,  8.0f);
     ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       uint32_t(512));
     ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     uint32_t(512));
@@ -128,7 +130,9 @@ static gguf_context_ptr glm_gguf() {
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,     uint32_t(4));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS,   uint32_t(1));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KPOOL,          uint32_t(4));
-    ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS,          std::vector<uint32_t>({8, 8, 8, 8}));
+    const uint32_t rope_sections[] = {8, 8, 8, 8};
+    gguf_set_arr_data(ret.get(), ms.llm_kv(LLM_KV_ROPE_DIMENSION_SECTIONS).c_str(), GGUF_TYPE_UINT32,
+            rope_sections, sizeof(rope_sections) / sizeof(rope_sections[0]));
     ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,               uint32_t(4));
     ms.add_kv(LLM_KV_HYPER_CONNECTION_SINKHORN_ITERATIONS, uint32_t(2));
     ms.add_kv(LLM_KV_HYPER_CONNECTION_EPSILON,             1.0e-6f);

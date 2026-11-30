@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-kv-mixed.h"
 #include "llama-memory.h"
+#include "llama-resource-leases.h"
 
 #include <memory>
 #include <unordered_map>
@@ -318,6 +319,28 @@ public:
     // preparation API
     //
 
+    struct capacity_probe_result {
+        llama_resource_fit fit                    = llama_resource_fit::fits_hot;
+        uint32_t           n_tokens_needed        = 0;
+        uint32_t           n_cells_free           = 0;
+        uint32_t           n_cells_pinned_blocked = 0;
+        uint32_t           n_ubatches_checked     = 0;
+    };
+
+    // Read-only capacity probe over a planner-local overlay; never mutates live cells, heads or logs.
+    capacity_probe_result probe_capacity(
+            const std::vector<llama_ubatch> & ubatches,
+            const llama_snapshot_pin_table  * pins = nullptr) const;
+
+    bool can_fit(
+            const std::vector<llama_ubatch> & ubatches,
+            const llama_snapshot_pin_table  * pins = nullptr) const {
+        return probe_capacity(ubatches, pins).fit == llama_resource_fit::fits_hot;
+    }
+
+    void set_snapshot_pin_table(llama_snapshot_pin_table * table) { snapshot_pins = table; }
+    llama_snapshot_pin_table * get_snapshot_pin_table() const { return snapshot_pins; }
+
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
@@ -442,6 +465,9 @@ private:
     mutable llama_kv_delta_stats delta_stats;
     const bool delta_inputs_legacy = false;
     const bool batch_delta_spans   = true;
+
+    // optional snapshot source pin table protecting physical SWA rows from reuse during async D2H saves
+    llama_snapshot_pin_table * snapshot_pins = nullptr;
 
     ggml_backend_buffer_type_t get_resident_buft() const;
     void sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform, ggml_backend_sched_t sched) const;

@@ -1282,11 +1282,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const struct llama_sampling_row * rows, const llama_tokens & draft, bool grammar_first,
-        const std::function<void(size_t, llama_token)> & on_sample) {
+        const std::function<void(size_t, llama_token)> & on_sample, bool token_only) {
     const auto row = [&](size_t i) -> const llama_sampling_row & {
         return rows[i];
     };
-    return sample_and_accept_n(gsmpl, vocab, row, draft, grammar_first, !on_sample, on_sample);
+    return sample_and_accept_n(gsmpl, vocab, row, draft, grammar_first, token_only && !on_sample, on_sample);
 }
 
 static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
@@ -1468,11 +1468,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const struct llama_sampling_row * rows, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
-        bool grammar_first) {
+        bool grammar_first, bool token_only) {
     const auto row = [&](size_t i) {
         return rows[i];
     };
-    return sample_and_accept_n_rejection(gsmpl, vocab, row, draft, draft_q, grammar_first, true);
+    return sample_and_accept_n_rejection(gsmpl, vocab, row, draft, draft_q, grammar_first, token_only);
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {

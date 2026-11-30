@@ -143,6 +143,30 @@ extern "C" {
     // Another backend of dev can read it. NULL for a tensor of another layout or buffer, or no copy on dev.
     GGML_API struct ggml_tensor * ggml_backend_meta_mirrored_tensor(const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
 
+    // Folded multi-rank completion state attached to a meta backend event.
+    // A cut completes only when sealed && !failed_mask && (completed_mask == expected_mask).
+    struct ggml_backend_meta_event_fold {
+        uint64_t step_generation;
+        uint64_t expected_mask;
+        uint64_t recorded_mask;
+        uint64_t completed_mask;
+        uint64_t failed_mask;
+        uint32_t n_ranks;
+        bool     sealed;
+        bool     completed;
+        int64_t  enqueue_begin_ns[GGML_BACKEND_META_MAX_DEVICES];
+        int64_t  enqueue_end_ns  [GGML_BACKEND_META_MAX_DEVICES];
+        int64_t  complete_ns     [GGML_BACKEND_META_MAX_DEVICES];
+    };
+
+    GGML_API size_t               ggml_backend_meta_event_n_ranks         (ggml_backend_event_t event);
+    GGML_API ggml_backend_event_t ggml_backend_meta_event_simple          (ggml_backend_event_t event, size_t index);
+    GGML_API bool                 ggml_backend_meta_event_arm             (ggml_backend_event_t event, uint64_t step_generation, uint64_t expected_mask);
+    GGML_API bool                 ggml_backend_meta_event_record_ranks    (ggml_backend_t meta_backend, ggml_backend_event_t event, uint64_t rank_mask);
+    GGML_API bool                 ggml_backend_meta_event_complete_rank   (ggml_backend_event_t event, size_t rank, bool ok, int64_t complete_ns);
+    GGML_API bool                 ggml_backend_meta_event_synchronize_fold(ggml_backend_event_t event, struct ggml_backend_meta_event_fold * out_fold);
+    GGML_API bool                 ggml_backend_meta_event_get_fold        (ggml_backend_event_t event, struct ggml_backend_meta_event_fold * out_fold);
+
     //
     // Backend (stream)
     //

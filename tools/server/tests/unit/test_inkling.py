@@ -3,7 +3,9 @@
 # what the tests read is the prompt the server renders, the status it answers with and the ids it samples.
 import base64
 import json
+import os
 import random
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -503,3 +505,14 @@ def test_inkling_generation_ends_at_the_end_token(server):
     assert res.status_code == 200, res.body
     assert res.body["choices"][0]["finish_reason"] == "stop"
     assert res.body["usage"]["completion_tokens"] == 1
+
+def test_inkling_held_step_replays_only_committed_rows(files):
+    model = os.path.join(os.path.dirname(files["model"]), "inkling2-moe.gguf")
+    result = subprocess.run(
+        [os.path.join(fx.bin_dir(), "test-server-step-loop"), model],
+        env={**os.environ, "LLAMA_DECODE_TRACE": "1"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "stage=prompt_prepare_used sequence=1 " in result.stderr

@@ -5,16 +5,16 @@
   "measured_at": "2026-11-24T13:16:00Z",
   "summary": {
     "counter": 5,
-    "kept-host-data": 15,
-    "out-of-path": 18,
+    "kept-host-data": 18,
+    "out-of-path": 20,
     "barrier": 0
   },
   "sites": [
     {
       "id": "ar-acquire-slot-pacing",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1362,
-      "line_end": 1387,
+      "line": 1379,
+      "line_end": 1404,
       "symbol": "ggml_cuda_ar_acquire_slot",
       "api": "cudaEventSynchronize",
       "anchor": "ggml_cuda_ar_acquire_slot",
@@ -26,8 +26,8 @@
     {
       "id": "ar-copy-captured-rendezvous",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1048,
-      "line_end": 1104,
+      "line": 1049,
+      "line_end": 1105,
       "symbol": "ggml_cuda_ar_ce_bump / ggml_cuda_ar_ce_wait_geq / ggml_cuda_ar_ce_wait_new",
       "api": "st.release.sys.global.u32 / ld.acquire.sys.global.u32",
       "anchor": "ggml_cuda_ar_ce_bump",
@@ -52,8 +52,8 @@
     {
       "id": "cuda-graph-concurrent-fork-join",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 11249,
-      "line_end": 11429,
+      "line": 11538,
+      "line_end": 11710,
       "symbol": "ggml_cuda_graph_evaluate_and_capture",
       "api": "ggml_cuda_arrival_signal / ggml_cuda_arrival_wait",
       "anchor": "SLOT_FORK",
@@ -65,8 +65,8 @@
     {
       "id": "cuda-l2-issuer-fork-join",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 4198,
-      "line_end": 4246,
+      "line": 4268,
+      "line_end": 4312,
       "symbol": "ggml_cuda_l2_side_fork / ggml_cuda_l2_issue_join",
       "api": "ggml_cuda_arrival_signal / ggml_cuda_arrival_wait",
       "anchor": "SLOT_L2_FORK",
@@ -90,7 +90,7 @@
     {
       "id": "context-synchronize-outputs",
       "file": "src/llama-context.cpp",
-      "line": 1649,
+      "line": 1797,
       "symbol": "llama_context::synchronize / llama_context::synchronize_outputs",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched.get())",
@@ -102,7 +102,7 @@
     {
       "id": "cuda-backend-synchronize-impl",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 5830,
+      "line": 6019,
       "symbol": "ggml_backend_cuda_synchronize",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(cuda_ctx->stream())",
@@ -114,7 +114,7 @@
     {
       "id": "cuda-device-event-synchronize-impl",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 13521,
+      "line": 14066,
       "symbol": "ggml_backend_cuda_device_event_synchronize",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize((cudaEvent_t)event->context)",
@@ -126,7 +126,7 @@
     {
       "id": "meta-backend-synchronize-impl",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 4538,
+      "line": 5106,
       "symbol": "ggml_backend_meta_synchronize",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i))",
@@ -138,10 +138,10 @@
     {
       "id": "meta-device-event-synchronize-impl",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 378,
+      "line": 401,
       "symbol": "ggml_backend_meta_device_event_synchronize",
       "api": "ggml_backend_event_synchronize",
-      "anchor": "ggml_backend_event_synchronize(simple_event)",
+      "anchor": "ggml_backend_event_synchronize(event_ctx->simple_events[j])",
       "hot_decode_path": true,
       "disposition": "kept-host-data",
       "host_data": "Multi-rank KV delta upload staging slots and host output events across meta backend ranks",
@@ -150,8 +150,8 @@
     {
       "id": "kv-delta-upload-stage-reuse",
       "file": "src/llama-kv-cache.cpp",
-      "line": 3122,
-      "line_end": 3246,
+      "line": 3516,
+      "line_end": 3496,
       "symbol": "llama_kv_delta_buf::begin_upload / end_upload",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(sl.uploaded)",
@@ -176,7 +176,7 @@
     {
       "id": "cuda-mapped-transfer",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 1506,
+      "line": 1526,
       "symbol": "ggml_cuda_mapped_transfer",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(stream)",
@@ -188,8 +188,8 @@
     {
       "id": "cuda-q8-transfer-sync",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 1636,
-      "line_end": 1669,
+      "line": 1656,
+      "line_end": 1686,
       "symbol": "ggml_cuda_q8_transfer",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(stream)",
@@ -201,7 +201,7 @@
     {
       "id": "meta-set-tensor-async-fallback",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 4298,
+      "line": 4850,
       "symbol": "ggml_backend_meta_set_tensor_async",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j))",
@@ -213,7 +213,7 @@
     {
       "id": "meta-get-tensor-async-fallback",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 4474,
+      "line": 5042,
       "symbol": "ggml_backend_meta_get_tensor_async",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j))",
@@ -225,8 +225,8 @@
     {
       "id": "context-nextn-host-rows",
       "file": "src/llama-context.cpp",
-      "line": 2613,
-      "line_end": 2630,
+      "line": 3326,
+      "line_end": 3150,
       "symbol": "llama_context::get_h_nextn_rows / set_h_nextn_rows",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_h_nextn_written.get())",
@@ -238,8 +238,8 @@
     {
       "id": "context-nextn-store-half-reuse",
       "file": "src/llama-context.cpp",
-      "line": 460,
-      "line_end": 470,
+      "line": 451,
+      "line_end": 460,
       "symbol": "llama_nextn_store::wait_half / wait_copy",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(read_done[h])",
@@ -263,7 +263,7 @@
     {
       "id": "ar-peer-free-teardown",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1548,
+      "line": 1727,
       "symbol": "ggml_cuda_ar_peer_free",
       "api": "cudaDeviceSynchronize",
       "anchor": "cudaDeviceSynchronize()",
@@ -274,8 +274,8 @@
     {
       "id": "ar-p2p-init-probe",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1669,
-      "line_end": 1694,
+      "line": 1848,
+      "line_end": 1873,
       "symbol": "ggml_cuda_ar_p2p_init",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(p->streams[i])",
@@ -286,8 +286,8 @@
     {
       "id": "ar-pipeline-free-drain",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2079,
-      "line_end": 2088,
+      "line": 2310,
+      "line_end": 2320,
       "symbol": "ggml_cuda_ar_pipeline_free",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(p->streams[i])",
@@ -298,7 +298,7 @@
     {
       "id": "cuda-vmm-pool-teardown",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 889,
+      "line": 906,
       "symbol": "ggml_cuda_pool_vmm::alloc",
       "api": "cudaDeviceSynchronize",
       "anchor": "cudaDeviceSynchronize()",
@@ -309,8 +309,8 @@
     {
       "id": "cuda-ctx-dtor-diag-stats",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 1275,
-      "line_end": 1287,
+      "line": 1295,
+      "line_end": 1303,
       "symbol": "~ggml_backend_cuda_context",
       "api": "cudaDeviceSynchronize",
       "anchor": "cudaDeviceSynchronize()",
@@ -321,7 +321,7 @@
     {
       "id": "cuda-q8-workspace-dtor",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 1420,
+      "line": 1440,
       "symbol": "~ggml_cuda_q8_transfer_workspace",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize(ready)",
@@ -332,8 +332,8 @@
     {
       "id": "cuda-sync-buffer-iface",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 1720,
-      "line_end": 2021,
+      "line": 1742,
+      "line_end": 2047,
       "symbol": "ggml_backend_cuda_buffer_set/get/clear/memset",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(cudaStreamPerThread)",
@@ -344,7 +344,7 @@
     {
       "id": "cuda-dp-expert-stats-free",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 4862,
+      "line": 4942,
       "symbol": "ggml_cuda_dp_expert_stats_free",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(ctx.stream())",
@@ -355,8 +355,8 @@
     {
       "id": "cuda-mul-mat-id-host-fallback",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 5135,
-      "line_end": 5157,
+      "line": 5214,
+      "line_end": 5232,
       "symbol": "ggml_cuda_mul_mat_id",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(stream)",
@@ -390,7 +390,7 @@
     {
       "id": "batch-copy-stage-release",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2840,
+      "line": 3183,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize(s.event)",
@@ -412,7 +412,7 @@
     {
       "id": "context-pipeline-parallel-guard",
       "file": "src/llama-context.cpp",
-      "line": 3002,
+      "line": 3738,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched_gf)",
@@ -423,8 +423,8 @@
     {
       "id": "context-graph-slot-evict-fallback",
       "file": "src/llama-context.cpp",
-      "line": 3147,
-      "line_end": 3234,
+      "line": 3913,
+      "line_end": 3727,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
@@ -435,8 +435,8 @@
     {
       "id": "context-draft-inject-handoff",
       "file": "src/llama-context.cpp",
-      "line": 3867,
-      "line_end": 3884,
+      "line": 4941,
+      "line_end": 4680,
       "symbol": "llama_context::decode",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get())",
@@ -447,7 +447,7 @@
     {
       "id": "context-nextn-copy-no-event-fallback",
       "file": "src/llama-context.cpp",
-      "line": 5079,
+      "line": 6311,
       "symbol": "llama_context::nextn_keep_rows",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(copy_backend)",
@@ -458,13 +458,73 @@
     {
       "id": "context-moe-ids-prefetch-callback",
       "file": "src/llama-context.cpp",
-      "line": 5255,
+      "line": 6488,
       "symbol": "llama_context::moe_prefetch_cb",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
       "hot_decode_path": false,
       "disposition": "out-of-path",
       "reason": "Host-RAM MoE expert cache callback; inactive when all experts are GPU-resident (tensor-4)."
+    },
+    {
+      "id": "ar-ce-memop-init-probe",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2223,
+      "symbol": "ggml_cuda_ar_pipeline_init",
+      "api": "cudaStreamSynchronize",
+      "anchor": "cudaStreamSynchronize(p->streams[i])",
+      "hot_decode_path": false,
+      "disposition": "out-of-path",
+      "reason": "One-time CUDA stream memory operation capability probe during AllReduce pipeline init."
+    },
+    {
+      "id": "meta-step-rank-event-fold",
+      "file": "ggml/src/ggml-backend-meta.cpp",
+      "line": 569,
+      "symbol": "ggml_backend_meta_event_synchronize_fold",
+      "api": "ggml_backend_event_synchronize",
+      "anchor": "ggml_backend_event_synchronize(event_ctx->simple_events[j])",
+      "hot_decode_path": true,
+      "disposition": "kept-host-data",
+      "reason": "The execution owner collects completion for the recorded ranks before publishing the step result.",
+      "host_data": "Per-rank compute/readback completion and timestamps used by the future."
+    },
+    {
+      "id": "context-step-compute-wait",
+      "file": "src/llama-context.cpp",
+      "line": 2063,
+      "line_end": 1968,
+      "symbol": "llama_context::step_settle",
+      "api": "ggml_backend_event_synchronize",
+      "anchor": "ggml_backend_event_synchronize(ev_step_compute.get())",
+      "hot_decode_path": true,
+      "disposition": "kept-host-data",
+      "reason": "Await compute on the recorded event; backends without events use scheduler synchronization.",
+      "host_data": "Compute completion and resource receipts, including steps with no host output."
+    },
+    {
+      "id": "context-step-readback-wait",
+      "file": "src/llama-context.cpp",
+      "line": 2109,
+      "line_end": 2012,
+      "symbol": "llama_context::step_settle",
+      "api": "ggml_backend_event_synchronize",
+      "anchor": "ggml_backend_event_synchronize(ev_step_readback.get())",
+      "hot_decode_path": true,
+      "disposition": "kept-host-data",
+      "reason": "Wait before publishing the frozen host view; backends without tracked readback events use the scheduler.",
+      "host_data": "Result rows requested by the host consumer."
+    },
+    {
+      "id": "context-step-failed-drain",
+      "file": "src/llama-context.cpp",
+      "line": 2114,
+      "symbol": "llama_context::drain_failed_step",
+      "api": "ggml_backend_sched_synchronize",
+      "anchor": "ggml_backend_sched_synchronize(sched.get())",
+      "hot_decode_path": false,
+      "disposition": "out-of-path",
+      "reason": "A failed issued step still owns its storage until the scheduler drains."
     }
   ],
   "verification": {
@@ -490,5 +550,943 @@
       "test-backend-ops -b CUDA0 -o MOE (WARM=1) -> PASS",
       "test-inkling-kquant-tile --tma-23 (WARM=0 & WARM=1), test-inkling-mmq-kquant --tma (WARM=1) -> PASS"
     ]
-  }
+  },
+  "alloc_graph_sites": [
+    {
+      "id": "cuda.dev.malloc_managed",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 447,
+      "symbol": "ggml_cuda_device_malloc",
+      "api": "cudaMallocManaged",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Unified-memory device allocation wrapper."
+    },
+    {
+      "id": "cuda.dev.malloc_hip_fallback",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 468,
+      "symbol": "ggml_cuda_device_malloc",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "cold_growth",
+        "fallback"
+      ],
+      "reason": "HIP fallback device allocation inside ggml_cuda_device_malloc."
+    },
+    {
+      "id": "cuda.dev.malloc_default",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 464,
+      "symbol": "ggml_cuda_device_malloc",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Primary device allocation inside ggml_cuda_device_malloc."
+    },
+    {
+      "id": "cuda.pool_leg.clear_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 822,
+      "symbol": "ggml_cuda_pool_leg::clear_pool",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "cold_growth"
+      ],
+      "reason": "Release cached scratch buffers on pool flush or destructor."
+    },
+    {
+      "id": "cuda.pool_leg.overflow_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 935,
+      "symbol": "ggml_cuda_pool_leg::free",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "cold_growth",
+        "fallback"
+      ],
+      "reason": "Free buffer when legacy pool cache slots are full."
+    },
+    {
+      "id": "cuda.pool_vmm.dtor_unmap_hip",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 968,
+      "symbol": "~ggml_cuda_pool_vmm",
+      "api": "cuMemUnmap",
+      "op": "vmm",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Unmap HIP VMM pool segments at context teardown."
+    },
+    {
+      "id": "cuda.pool_vmm.dtor_unmap",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 971,
+      "symbol": "~ggml_cuda_pool_vmm",
+      "api": "cuMemUnmap",
+      "op": "vmm",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Unmap VMM pool virtual address range at context teardown."
+    },
+    {
+      "id": "cuda.pool_vmm.grow_create",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1011,
+      "symbol": "ggml_cuda_pool_vmm::alloc",
+      "api": "cuMemCreate",
+      "op": "vmm",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Allocate VMM physical backing when scratch pool grows."
+    },
+    {
+      "id": "cuda.pool_vmm.grow_map",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1015,
+      "symbol": "ggml_cuda_pool_vmm::alloc",
+      "api": "cuMemMap",
+      "op": "vmm",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Map newly created VMM physical backing into pool address space."
+    },
+    {
+      "id": "cuda.pool_vmm.grow_release_handle",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1021,
+      "symbol": "ggml_cuda_pool_vmm::alloc",
+      "api": "cuMemRelease",
+      "op": "vmm",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Release temporary VMM allocation handle after mapping."
+    },
+    {
+      "id": "cuda.pool_debug.free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1128,
+      "symbol": "ggml_cuda_pool_debug::free",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "diag"
+      ],
+      "reason": "Debug-only exact-size pool free for compute-sanitizer memcheck."
+    },
+    {
+      "id": "cuda.ctx_dtor.route_stats_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1303,
+      "symbol": "~ggml_backend_cuda_context",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "diag"
+      ],
+      "reason": "Free diagnostic route_stats device buffer at context destruction."
+    },
+    {
+      "id": "cuda.ctx_dtor.mmq_log_records_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1400,
+      "symbol": "~ggml_backend_cuda_context",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "diag"
+      ],
+      "reason": "Free diagnostic mmq_route_log records at context destruction."
+    },
+    {
+      "id": "cuda.ctx_dtor.mmq_log_head_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1400,
+      "symbol": "~ggml_backend_cuda_context",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "diag"
+      ],
+      "reason": "Free diagnostic mmq_route_log head pointer at context destruction."
+    },
+    {
+      "id": "cuda.ctx_dtor.mmq_log_hist_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1403,
+      "symbol": "~ggml_backend_cuda_context",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "diag"
+      ],
+      "reason": "Free diagnostic mmq_route_log histogram at context destruction."
+    },
+    {
+      "id": "cuda.ctx_dtor.cublas_ws_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1415,
+      "symbol": "~ggml_backend_cuda_context",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free per-stream cuBLAS workspace at context destruction."
+    },
+    {
+      "id": "cuda.q8_ws.dtor_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1442,
+      "symbol": "~ggml_cuda_q8_transfer_workspace",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free shared Q8_0 transfer scratch workspace at destruction."
+    },
+    {
+      "id": "cuda.buf_ctx.dtor_free_host",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1490,
+      "symbol": "~ggml_backend_cuda_buffer_context",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free host-mapped pinned backend buffer at buffer destruction."
+    },
+    {
+      "id": "cuda.buf_ctx.dtor_free_dev",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1490,
+      "symbol": "~ggml_backend_cuda_buffer_context",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free device backend buffer at buffer destruction."
+    },
+    {
+      "id": "cuda.q8_transfer.ws_alloc",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 1640,
+      "symbol": "ggml_cuda_q8_transfer",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "One-time allocation of 4 MiB Q8_0 transfer workspace."
+    },
+    {
+      "id": "cuda.buft.host_mapped_alloc",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 2098,
+      "symbol": "ggml_backend_cuda_buffer_type_alloc_buffer",
+      "api": "cudaHostAlloc",
+      "op": "pin_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Allocate host-mapped pinned buffer."
+    },
+    {
+      "id": "cuda.buft.host_mapped_err_free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 2101,
+      "symbol": "ggml_backend_cuda_buffer_type_alloc_buffer",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "setup",
+        "fallback"
+      ],
+      "reason": "Cleanup host-mapped allocation if cudaHostGetDevicePointer fails."
+    },
+    {
+      "id": "cuda.host_buf.free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 2813,
+      "symbol": "ggml_backend_cuda_host_buffer_free_buffer",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "teardown",
+        "cold_growth"
+      ],
+      "reason": "Free pinned host buffer."
+    },
+    {
+      "id": "cuda.host_buf.malloc",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 2822,
+      "symbol": "ggml_cuda_host_malloc",
+      "api": "cudaMallocHost",
+      "op": "pin_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Allocate pinned host buffer."
+    },
+    {
+      "id": "cuda.dp_stats.alloc",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 4928,
+      "symbol": "ggml_cuda_dp_expert_stats_record",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "diag"
+      ],
+      "reason": "Diagnostic expert hit counter allocation."
+    },
+    {
+      "id": "cuda.dp_stats.free",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 4952,
+      "symbol": "ggml_cuda_dp_expert_stats_free",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "diag"
+      ],
+      "reason": "Free diagnostic expert hit counter at teardown."
+    },
+    {
+      "id": "cuda.graph.inner_instantiate",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 6276,
+      "symbol": "ggml_cuda_graph_instantiate",
+      "api": "cudaGraphInstantiate",
+      "op": "graph_instantiate",
+      "phases": [
+        "cold_capture"
+      ],
+      "reason": "Instantiate inner CUDA graph executable on first capture or miss."
+    },
+    {
+      "id": "cuda.graph.outer_instantiate",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 12500,
+      "symbol": "ggml_backend_cuda_capture_end",
+      "api": "cudaGraphInstantiate",
+      "op": "graph_instantiate",
+      "phases": [
+        "cold_capture"
+      ],
+      "reason": "Instantiate outer multi-rank CUDA graph executable when no compatible donor recycles (guarded)."
+    },
+    {
+      "id": "cuda.graph.outer_instantiate_oom_retry",
+      "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
+      "line": 12506,
+      "symbol": "ggml_backend_cuda_capture_end",
+      "api": "cudaGraphInstantiate",
+      "op": "graph_instantiate",
+      "phases": [
+        "cold_capture",
+        "fallback"
+      ],
+      "reason": "OOM retry instantiation after clearing outer donor pool (guarded)."
+    },
+    {
+      "id": "ar.host_map.alloc",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1183,
+      "symbol": "ggml_cuda_ar_host_mapping::alloc",
+      "api": "cudaHostAlloc",
+      "op": "pin_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "Allocate mapped pinned staging during AllReduce pipeline init (guarded)."
+    },
+    {
+      "id": "ar.host_map.alloc_err_free",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1191,
+      "symbol": "ggml_cuda_ar_host_mapping::alloc",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "setup",
+        "fallback"
+      ],
+      "reason": "Cleanup mapped pinned staging when cudaHostGetDevicePointer fails."
+    },
+    {
+      "id": "ar.host_map.free",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1200,
+      "symbol": "ggml_cuda_ar_host_mapping::free",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free mapped pinned staging at AllReduce teardown (guarded)."
+    },
+    {
+      "id": "ar.peer.vmm_unmap",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1730,
+      "symbol": "ggml_cuda_ar_peer_free",
+      "api": "cuMemUnmap",
+      "op": "vmm",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Unmap P2P VMM buffer during AllReduce teardown."
+    },
+    {
+      "id": "ar.peer.dev_free",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1735,
+      "symbol": "ggml_cuda_ar_peer_free",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free single-GPU AllReduce peer buffer during teardown."
+    },
+    {
+      "id": "ar.peer.dev_alloc",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1757,
+      "symbol": "ggml_cuda_ar_peer_alloc",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "Allocate single-GPU AllReduce peer buffer during pipeline init (guarded)."
+    },
+    {
+      "id": "ar.peer.vmm_create",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1776,
+      "symbol": "ggml_cuda_ar_peer_alloc",
+      "api": "cuMemCreate",
+      "op": "vmm",
+      "phases": [
+        "setup"
+      ],
+      "reason": "Create multi-GPU P2P VMM allocation during pipeline init (guarded)."
+    },
+    {
+      "id": "ar.peer.vmm_release_err",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1781,
+      "symbol": "ggml_cuda_ar_peer_alloc",
+      "api": "cuMemRelease",
+      "op": "vmm",
+      "phases": [
+        "setup",
+        "fallback"
+      ],
+      "reason": "Release VMM handle on address reservation failure during pipeline init."
+    },
+    {
+      "id": "ar.peer.vmm_map",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1784,
+      "symbol": "ggml_cuda_ar_peer_alloc",
+      "api": "cuMemMap",
+      "op": "vmm",
+      "phases": [
+        "setup"
+      ],
+      "reason": "Map multi-GPU P2P VMM allocation during pipeline init."
+    },
+    {
+      "id": "ar.peer.vmm_release",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1785,
+      "symbol": "ggml_cuda_ar_peer_alloc",
+      "api": "cuMemRelease",
+      "op": "vmm",
+      "phases": [
+        "setup"
+      ],
+      "reason": "Release VMM handle after successful mapping during pipeline init."
+    },
+    {
+      "id": "ar.init.counter_alloc",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2029,
+      "symbol": "ggml_cuda_ar_pipeline_init",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time per-device arrival counter allocation in pipeline init."
+    },
+    {
+      "id": "ar.init.dev_tmp_alloc",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2099,
+      "symbol": "ggml_cuda_ar_pipeline_init",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time per-device copy-engine receive buffer allocation in pipeline init."
+    },
+    {
+      "id": "ar.init.pace_dev_alloc",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2147,
+      "symbol": "ggml_cuda_ar_pipeline_init",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time single-GPU pacing counter array allocation in pipeline init."
+    },
+    {
+      "id": "ar.init.ce_wire_alloc",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2205,
+      "symbol": "ggml_cuda_ar_pipeline_init",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time copy-engine wire buffer allocation in pipeline init."
+    },
+    {
+      "id": "ar.free.counter_free",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2333,
+      "symbol": "ggml_cuda_ar_pipeline_free",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free per-device arrival counters during pipeline teardown."
+    },
+    {
+      "id": "ar.free.pace_dev_free",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 2372,
+      "symbol": "ggml_cuda_ar_pipeline_free",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free single-GPU pacing counter array during pipeline teardown."
+    },
+    {
+      "id": "batch_copy.stage.scratch_alloc",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 148,
+      "symbol": "ggml_cuda_batch_stage_for",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time per-device batch-copy scratch allocation for sync transfer helper."
+    },
+    {
+      "id": "batch_copy.stage.copies_alloc",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 149,
+      "symbol": "ggml_cuda_batch_stage_for",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time per-device batch-copy descriptor allocation for sync transfer helper."
+    },
+    {
+      "id": "batch_copy.stage.err_free",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 152,
+      "symbol": "ggml_cuda_batch_stage_for",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "setup",
+        "fallback"
+      ],
+      "reason": "Cleanup batch-copy scratch if descriptor allocation fails."
+    },
+    {
+      "id": "batch_copy.async.pin_grow",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 642,
+      "symbol": "ggml_cuda_set_tensor_n_async",
+      "api": "cudaMallocHost",
+      "op": "pin_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Grow async batch-copy pinned ring slot when capacity exceeded."
+    },
+    {
+      "id": "batch_copy.async.pin_grow_free",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 649,
+      "symbol": "ggml_cuda_set_tensor_n_async",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Free previous async batch-copy pinned ring slot after growth."
+    },
+    {
+      "id": "batch_copy.async.dev_grow",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 657,
+      "symbol": "ggml_cuda_set_tensor_n_async",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Grow async batch-copy device scatter buffer when capacity exceeded."
+    },
+    {
+      "id": "batch_copy.async.dev_grow_free",
+      "file": "ggml/src/ggml-cuda/batch-copy.cu",
+      "line": 665,
+      "symbol": "ggml_cuda_set_tensor_n_async",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Free previous async batch-copy device scatter buffer after growth."
+    },
+    {
+      "id": "common.outer_exec.dtor_destroy",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 1711,
+      "symbol": "~ggml_cuda_outer_exec",
+      "api": "cudaGraphExecDestroy",
+      "op": "graph_exec_destroy",
+      "phases": [
+        "teardown",
+        "cold_capture"
+      ],
+      "reason": "Destroy retired outer CUDA graph executable at donor/context destruction."
+    },
+    {
+      "id": "common.retired_inner_exec.destroy",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 1738,
+      "symbol": "ggml_cuda_retired_inner_exec::destroy_handles",
+      "api": "cudaGraphExecDestroy",
+      "op": "graph_exec_destroy",
+      "phases": [
+        "cold_capture",
+        "teardown"
+      ],
+      "reason": "Release an old executable after the stream completes a graph that was replaced or reset."
+    },
+    {
+      "id": "common.inner_graph.dtor_destroy",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 1761,
+      "symbol": "~ggml_cuda_graph",
+      "api": "cudaGraphExecDestroy",
+      "op": "graph_exec_destroy",
+      "phases": [
+        "teardown",
+        "cold_capture"
+      ],
+      "reason": "Destroy inner CUDA graph executable at eviction or context destruction."
+    },
+    {
+      "id": "common.pq2_counters.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2054,
+      "symbol": "ggml_cuda_pq2_tile_counters::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time device counter buffer allocation before first capture."
+    },
+    {
+      "id": "common.pq2_counters.free",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2061,
+      "symbol": "ggml_cuda_pq2_tile_counters::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Release pq2 tile counters at context teardown."
+    },
+    {
+      "id": "common.hc_tickets.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2078,
+      "symbol": "ggml_cuda_hc_front_tickets::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time device ticket buffer allocation before first capture."
+    },
+    {
+      "id": "common.hc_tickets.free",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2085,
+      "symbol": "ggml_cuda_hc_front_tickets::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Release hc front tickets at context teardown."
+    },
+    {
+      "id": "common.route_stats.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2099,
+      "symbol": "ggml_cuda_route_stats::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "diag"
+      ],
+      "reason": "One-time diagnostic route stats buffer allocation."
+    },
+    {
+      "id": "common.mmq_log.head_alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2158,
+      "symbol": "ggml_cuda_mmq_route_log::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "diag"
+      ],
+      "reason": "One-time diagnostic mmq_route_log head allocation."
+    },
+    {
+      "id": "common.mmq_log.records_alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2160,
+      "symbol": "ggml_cuda_mmq_route_log::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "diag"
+      ],
+      "reason": "One-time diagnostic mmq_route_log records allocation."
+    },
+    {
+      "id": "common.mmq_log.hist_alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2163,
+      "symbol": "ggml_cuda_mmq_route_log::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "diag"
+      ],
+      "reason": "One-time diagnostic mmq_route_log histogram allocation."
+    },
+    {
+      "id": "common.l2_stop.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2192,
+      "symbol": "ggml_cuda_l2_issue_stop::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time L2 issuer atomic stop word allocation before capture."
+    },
+    {
+      "id": "common.l2_stop.free",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2199,
+      "symbol": "ggml_cuda_l2_issue_stop::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Release L2 issuer stop word at context teardown."
+    },
+    {
+      "id": "common.arrival_counters.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2222,
+      "symbol": "ggml_cuda_arrival_counters::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time device arrival counters allocation before capture."
+    },
+    {
+      "id": "common.arrival_counters.free",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2232,
+      "symbol": "ggml_cuda_arrival_counters::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Release device arrival counters at context teardown."
+    },
+    {
+      "id": "common.fattn_kv_live.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2428,
+      "symbol": "ggml_cuda_fattn_kv_live_context::fill",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup",
+        "cold_growth"
+      ],
+      "reason": "Grow cached KV live-row index buffer for new batch capacity."
+    },
+    {
+      "id": "common.fattn_kv_live.free_stale",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2438,
+      "symbol": "ggml_cuda_fattn_kv_live_context::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown",
+        "cold_growth"
+      ],
+      "reason": "Free retired KV live-row index buffers at release."
+    },
+    {
+      "id": "common.fattn_kv_live.free_cur",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2442,
+      "symbol": "ggml_cuda_fattn_kv_live_context::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free active KV live-row index buffer at context teardown."
+    },
+    {
+      "id": "common.ssm_conv_slots.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2542,
+      "symbol": "ggml_cuda_ssm_conv_ab_slots::ensure",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time SSM conv A/B slot buffer allocation before capture."
+    },
+    {
+      "id": "common.ssm_conv_slots.free",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 2549,
+      "symbol": "ggml_cuda_ssm_conv_ab_slots::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Release SSM conv A/B slot buffer at context teardown."
+    },
+    {
+      "id": "common.async_batch_stage.free_host",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 3191,
+      "symbol": "ggml_cuda_async_batch_stage::release",
+      "api": "cudaFreeHost",
+      "op": "pin_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free async batch-copy pinned host ring slots at context teardown."
+    },
+    {
+      "id": "common.async_batch_stage.free_dev",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 3197,
+      "symbol": "ggml_cuda_async_batch_stage::release",
+      "api": "cudaFree",
+      "op": "dev_free",
+      "phases": [
+        "teardown"
+      ],
+      "reason": "Free async batch-copy device scatter buffer at context teardown."
+    },
+    {
+      "id": "common.cublas_ws.alloc",
+      "file": "ggml/src/ggml-cuda/common.cuh",
+      "line": 3253,
+      "symbol": "ggml_backend_cuda_context::cublas_handle",
+      "api": "cudaMalloc",
+      "op": "dev_alloc",
+      "phases": [
+        "setup"
+      ],
+      "reason": "One-time per-stream cuBLAS workspace allocation on first handle creation."
+    }
+  ]
 }
