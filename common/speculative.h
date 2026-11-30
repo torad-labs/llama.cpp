@@ -55,6 +55,77 @@ private:
     void observe(int32_t n_max, float cost, const int * accepted, size_t count, float service_cut);
 };
 
+// Adaptive batch-level DSpark draft depth controller over a discrete rung ladder.
+struct common_dspark_depth {
+    static constexpr int history = 5;
+    static constexpr int32_t moe_banks_max_rows = 256;
+    static constexpr int32_t ctx_bucket_tokens = 32768;
+    static constexpr int32_t long_ctx_threshold = 131072;
+    static constexpr int32_t warmup_period = 8;
+    static constexpr int32_t steady_period = 16;
+    static constexpr uint64_t timing_ttl = 6 * steady_period;
+    static constexpr uint64_t rung_yield_ttl = 8 * steady_period;
+    static constexpr float ema_keep = 15.0f / 16.0f;
+    static constexpr double hysteresis = 0.05;
+    static constexpr double cold_drop_hysteresis = 0.10;
+    static constexpr double cold_cost_per_token = 0.06;
+    static constexpr double upward_tail_min_p = 0.30;
+
+    std::vector<int32_t> rungs;
+    std::vector<float> hits;
+    std::vector<float> trials;
+    std::vector<float> round_hits;
+    std::vector<float> round_trials;
+    int32_t round_accept_seqs = 0;
+
+    // per-rung decayed delivered tokens (captures non-causal trimmed-block acceptance differences across rungs)
+    std::vector<double> rung_delivered;
+    std::vector<double> rung_weight;
+    std::vector<uint64_t> last_rung_round;
+    std::vector<int32_t> rung_untimed_rounds;
+    double round_delivered_sum = 0.0;
+    int32_t round_delivered_seqs = 0;
+    int round_delivered_rung = -1;
+
+    std::vector<std::array<double, history>> samples;
+    std::vector<int> n_samples;
+    std::vector<int> next_sample;
+    std::vector<uint64_t> last_sample_round;
+    std::vector<std::pair<size_t, int>> seen_shapes;
+
+    int cur_rung = 0;
+    int probe_dir = -1;
+    uint64_t round_serial = 0;
+    int32_t rounds_in_regime = 0;
+    int32_t rounds_since_probe = 0;
+    size_t timing_n_active = 0;
+    int32_t timing_ctx_bucket = -1;
+
+    std::vector<llama_seq_id> active_members;
+    std::vector<int32_t> active_accepted;
+    int active_rung = -1;
+    int32_t active_drafted = 0;
+    double active_start = 0.0;
+    bool active_verified_pure = false;
+    int active_verify_count = 0;
+
+    void reset(int32_t n_max, int32_t n_min);
+    bool enabled() const { return !rungs.empty(); }
+    void invalidate_round();
+    void flush_ema();
+    int32_t begin_round(const std::vector<llama_seq_id> & members, llama_pos max_pos, int32_t slot_n_max,
+            double now, int32_t n_generating = 0);
+    void observe_verify(const std::vector<llama_seq_id> & row_seqs, bool has_embd);
+    void observe_accept(llama_seq_id seq_id, int32_t n_drafted, int32_t n_checked, int32_t n_accepted,
+            bool is_replay = false, bool is_other = false);
+    void observe_accept_verified(llama_seq_id seq_id, int32_t drafted, int32_t checked,
+            int32_t verified_rows, int32_t verify_passes, int32_t n_accepted, bool is_other = false);
+    double expected_tokens(int32_t d) const;
+    double rung_expected_tokens(int rung) const;
+    double median_time(int rung) const;
+    bool round_complete() const;
+};
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -183,6 +254,12 @@ struct common_speculative_draft_params {
     // proposes each token as that chain would draw it from the head's candidates (common_sampler_sample_coupled), with
     // the noise the target then draws the position with; otherwise the head's top token
     struct common_sampler * smpl = nullptr;
+
+    // tokens the request may still emit (-1 when unlimited), so adaptive drafters ignore unverified tail rows
+    int32_t n_remaining = -1;
+
+    // total generating slots in this step (including non-drafting slots), for batch row budgeting
+    int32_t n_generating = 0;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -202,6 +279,9 @@ bool common_speculative_flush(common_speculative * spec);
 
 // true when the drafter already populated ctx_dft at pos0 during draft step 0 and wants it kept
 bool common_speculative_keep_draft_step0(const common_speculative * spec, llama_seq_id seq_id, llama_pos pos0);
+
+// true when an Inkling DSpark adaptive depth controller is active
+bool common_speculative_dspark_adaptive(const common_speculative * spec);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);

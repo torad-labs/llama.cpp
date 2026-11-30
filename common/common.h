@@ -379,6 +379,9 @@ struct common_params_speculative_draft {
     // cost of a draft token past the first, as a share of a one-token round's time (0 = off: always n_max)
     float mtp_adaptive = 0.0f;
 
+    // true: Inkling DSpark adapts batch draft depth across discrete rungs from live acceptance and round time
+    bool dspark_adaptive = false;
+
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
     common_params_model mparams;

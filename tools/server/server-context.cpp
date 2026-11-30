@@ -1863,6 +1863,12 @@ private:
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
+        const bool spec_dspark = std::find(params_base.speculative.types.begin(),
+                                           params_base.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != params_base.speculative.types.end();
+        const bool spec_dflash = std::find(params_base.speculative.types.begin(),
+                                           params_base.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
         // the MTP head's options are read only where it drafts: without draft-mtp no draft context is built and the
@@ -1872,6 +1878,10 @@ private:
                           draft_opts.mtp_window != common_params_speculative_draft{}.mtp_window || draft_opts.mtp_adaptive > 0.0f)) {
             SRV_ERR("%s", "--spec-draft-mtp-vocab, --spec-draft-mtp-swa, --spec-draft-mtp-decode-only, --spec-draft-mtp-window and "
                           "--spec-draft-mtp-adaptive need the MTP head drafting (--spec-type draft-mtp)\n");
+            return false;
+        }
+        if (!spec_dspark && !spec_dflash && draft_opts.dspark_adaptive && !(has_draft && params_base.speculative.types.empty())) {
+            SRV_ERR("%s", "--spec-draft-dspark-adaptive needs DSpark drafting (--spec-type draft-dspark)\n");
             return false;
         }
 
@@ -2267,7 +2277,7 @@ private:
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
+                if (params_base.speculative.has_synth() || params_base.speculative.draft.dspark_adaptive) {
                     return false;
                 }
             }
@@ -2287,6 +2297,11 @@ private:
 
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
+            return false;
+        }
+        if (params_base.speculative.draft.dspark_adaptive && params_base.speculative.draft.n_max > 0 &&
+                !common_speculative_dspark_adaptive(spec.get())) {
+            SRV_ERR("%s", "--spec-draft-dspark-adaptive requires an active Inkling DSpark draft context\n");
             return false;
         }
 
@@ -5977,7 +5992,7 @@ private:
 
     int32_t prepare_batch_view(int32_t off, int32_t n_max) {
         int32_t end = std::min(batch.size(), off + n_max);
-        if (params_base.n_prompt_chunk > 0) {
+        if (params_base.n_prompt_chunk > 0 || (spec && common_speculative_dspark_adaptive(spec.get()) && !batch.tokens[off].is_prompt)) {
             const bool is_prompt = batch.tokens[off].is_prompt;
             for (int32_t i = off + 1; i < end; ++i) {
                 if (batch.tokens[i].is_prompt != is_prompt) {
@@ -6537,7 +6552,10 @@ private:
         const int32_t n_generating = std::count_if(slots.begin(), slots.end(), [](const server_slot & slot) {
             return slot.state == SLOT_STATE_GENERATING;
         });
-        const int32_t n_draft_per_slot = std::max(0, batch.n_tokens_alloc / std::max(1, n_generating) - 1);
+        const int32_t batch_row_cap = spec && common_speculative_dspark_adaptive(spec.get())
+            ? std::min<int32_t>(batch.n_tokens_alloc, common_dspark_depth::moe_banks_max_rows)
+            : batch.n_tokens_alloc;
+        const int32_t n_draft_per_slot = std::max(0, batch_row_cap / std::max(1, n_generating) - 1);
 
         // determine which slots are generating and drafting
         const auto add_generator = [&](server_slot & slot) {
@@ -6608,6 +6626,8 @@ private:
                         draft_params          = {};
                         draft_params.drafting = true;
                         draft_params.n_max    = n_draft_max;
+                        draft_params.n_remaining = slot.n_remaining();
+                        draft_params.n_generating = n_generating;
                         draft_params.pos0     = slot.prompt.tokens.pos_next();
                         draft_params.id_last  = slot.sampled;
                         draft_params.prompt   = &spec_prompt;
