@@ -232,6 +232,10 @@ struct llama_context {
     // counts the graph runs and state restores: a plan made at another count has moved cells
     uint64_t state_epoch = 0;
 
+    // Events recorded after the work queued on the backends whose devices hold the copies' tensors: a copy of state_async waits for
+    // these in place of synchronize(). Rows on the CPU device are written by the time decode returns. false: a backend has no events
+    bool state_fence(const std::vector<llama_state_async::copy> & copies, std::vector<ggml_backend_event_t> & events);
+
     // a copy one of the two started still runs. seq_id == -1: any copy; a staged one has llama_state_async::staged_key
     bool state_async_pending(llama_seq_id seq_id) const;
     void state_async_wait(llama_seq_id seq_id) const;
@@ -740,6 +744,9 @@ private:
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
+
+    // state_fence's, one per backend. They outlive state_async, whose thread waits for them
+    std::map<ggml_backend_t, ggml_backend_event_ptr> state_events;
 
     // made by the first state_seq_get_data_async or state_seq_set_data_async. It is declared after the memory and the backends, so its thread ends before they are freed
     std::unique_ptr<llama_state_async> state_async;

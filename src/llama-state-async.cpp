@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 
 static size_t llama_state_async_chunk() {
@@ -48,10 +49,12 @@ static bool llama_state_plan_split_rows(const llama_state_async::copy & c, std::
             }, &plan);
 }
 
-void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows) {
+void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows,
+        const std::vector<ggml_backend_event_t> & after) {
     job next;
     next.seq_id    = seq_id;
     next.to_device = to_device;
+    next.after     = after;
     // copies with no list of device copies: one batched call here, which a split buffer makes as few copies per device
     std::vector<ggml_tensor *> tensors;
     std::vector<size_t>        offsets;
@@ -77,6 +80,9 @@ void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & co
         ptrs.push_back(c.ptr);
     }
     if (!tensors.empty()) {
+        for (auto * ev : after) {
+            ggml_backend_event_synchronize(ev);
+        }
         uint8_t * base = *std::min_element(ptrs.begin(), ptrs.end());
         std::vector<size_t> data_offsets(ptrs.size());
         for (size_t i = 0; i < ptrs.size(); ++i) {
@@ -616,6 +622,10 @@ void llama_state_async::run() {
         jobs.pop_front();
         lock.unlock();
 
+        for (auto * ev : cur.after) {
+            ggml_backend_event_synchronize(ev);
+        }
+
         if (cur.packed_split || (batched && llama_state_spans_devices(cur.copies))) {
             llama_state_dispatch_lanes(lanes, cur.copies, limit, cur.to_device);
         } else {
@@ -756,9 +766,10 @@ private:
 };
 
 // A sequence state written to host memory as llama_io_write_host of llama-context.cpp writes it. The tensor writes are kept as a list and not copied.
+// settle: completes the work queued on the devices, once, before the first read of write_tensor_now on this thread.
 class llama_io_write_listed : public llama_io_write_i {
 public:
-    llama_io_write_listed(uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+    llama_io_write_listed(uint8_t * p, size_t len, std::function<void()> settle) : settle(std::move(settle)), ptr(p), buf_size(len) {}
 
     void write(const void * src, size_t size) override {
         memcpy(take(size), src, size);
@@ -769,12 +780,18 @@ public:
     }
 
     void write_tensor_now(ggml_tensor * tensor, size_t offset, size_t size) override {
+        if (size > 0 && settle) {
+            settle();
+            settle = nullptr;
+        }
         llama_state_list_now({tensor, take(size), size, offset}, now);
     }
 
     void capture_rows() {
         llama_state_capture_rows(now);
     }
+
+    bool is_settled() const { return !settle; }
 
     size_t n_bytes() override {
         return size_written;
@@ -797,6 +814,7 @@ private:
     }
 
     std::vector<llama_state_async::copy> now;
+    std::function<void()> settle;
     uint8_t * ptr;
     size_t buf_size     = 0;
     size_t size_written = 0;
@@ -838,6 +856,7 @@ private:
     void add(ggml_tensor * tensor, size_t offset, size_t size, bool now) {
         plan.parts.push_back({ tensor, offset, plan.n_bytes, size, now });
         plan.n_bytes += size;
+        plan.now = plan.now || (now && size > 0);
     }
 
     llama_state_seq_plan & plan;
@@ -884,6 +903,11 @@ size_t llama_context::state_seq_get_data_plan(const llama_state_seq_plan & plan,
         return 0;
     }
 
+    // the rows read on this thread are complete first
+    if (async && plan.now) {
+        synchronize();
+    }
+
     std::vector<llama_state_async::copy> copies;
     std::vector<llama_state_async::copy> now;
     copies.reserve(plan.parts.size());
@@ -920,12 +944,46 @@ size_t llama_context::state_seq_get_data_plan(const llama_state_seq_plan & plan,
     }
 
     llama_state_capture_rows(now);
+    std::vector<ggml_backend_event_t> after;
+    if (!plan.now && !state_fence(copies, after)) {
+        synchronize();
+    }
     if (!state_async) {
         state_async = std::make_unique<llama_state_async>();
     }
-    state_async->submit(plan.seq_id, copies, /*to_device =*/ false, !(plan.flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    state_async->submit(plan.seq_id, copies, /*to_device =*/ false, !(plan.flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), after);
     state_seq_copies = copies.size();
     return plan.n_bytes;
+}
+
+bool llama_context::state_fence(const std::vector<llama_state_async::copy> & copies, std::vector<ggml_backend_event_t> & events) {
+    events.clear();
+    std::vector<ggml_backend_dev_t> devs;
+    for (const auto & c : copies) {
+        const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(llama_state_copy_buffer(c)));
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        if (std::find(devs.begin(), devs.end(), dev) == devs.end()) {
+            devs.push_back(dev);
+        }
+    }
+    for (const auto dev : devs) {
+        ggml_backend_t backend = dev ? backend_from_dev(dev) : nullptr;
+        if (backend == nullptr) {
+            return false;
+        }
+        auto & ev = state_events[backend];
+        if (!ev) {
+            ev.reset(ggml_backend_event_new(dev));
+            if (!ev) {
+                return false;
+            }
+        }
+        ggml_backend_event_record(ev.get(), backend);
+        events.push_back(ev.get());
+    }
+    return true;
 }
 
 size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
@@ -938,7 +996,7 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
         synchronize();
     }
 
-    llama_io_write_listed io(dst, size);
+    llama_io_write_listed io(dst, size, [this]() { synchronize(); });
     state_seq_copies = 0;
     try {
         io.write(&io_magic, sizeof(io_magic));
@@ -952,10 +1010,14 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
         return 0;
     }
 
+    std::vector<ggml_backend_event_t> after;
+    if (!io.is_settled() && !state_fence(io.copies, after)) {
+        synchronize();
+    }
     if (!state_async) {
         state_async = std::make_unique<llama_state_async>();
     }
-    state_async->submit(seq_id, io.copies, /*to_device =*/ false, !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+    state_async->submit(seq_id, io.copies, /*to_device =*/ false, !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), after);
     state_seq_copies = io.copies.size();
     return io.n_bytes();
 }
@@ -1008,6 +1070,7 @@ size_t llama_context::state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * d
 
     // the state copied at once, from the plan when there is one
     const auto copy_now = [&]() {
+        synchronize();
         return plan ? state_seq_get_data_plan(*plan, dst, size, /*async =*/ false) : state_seq_get_data(seq_id, dst, size, flags);
     };
 
@@ -1047,7 +1110,7 @@ size_t llama_context::state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * d
             auto * hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get());
             llama_kv_cache * kv_swa = hybrid_iswa ? hybrid_iswa->get_mem_attn()->get_swa() : nullptr;
             llama_kv_cache::stage_plan swa_plan;
-            llama_io_write_listed io(dst, size);
+            llama_io_write_listed io(dst, size, [this]() { synchronize(); });
             try {
                 if (kv_swa != nullptr) {
                     if (!kv_swa->stage_copy(seq_id, (uint32_t) row,
@@ -1060,9 +1123,6 @@ size_t llama_context::state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * d
                 std::vector<ggml_tensor *> stages;
                 mem->stage_tensors(row, states, stages);
                 rs_stage(states, stages, (int32_t) src, row);
-                // the thread that copies reads the spare row by calls of its own, which do not wait for this
-                // thread's: the copy to the spare row is done before it starts
-                synchronize();
 
                 io.write(&io_magic, sizeof(io_magic));
                 io.write(&seq_id,   sizeof(seq_id));
@@ -1078,10 +1138,16 @@ size_t llama_context::state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * d
                 return 0;
             }
 
+            // the thread that copies reads the spare row by calls of its own, which do not wait for this thread's:
+            // it waits for the copies to the spare row, queued on the backends of its devices
+            std::vector<ggml_backend_event_t> after;
+            if (!io.is_settled() && !state_fence(io.copies, after)) {
+                synchronize();
+            }
             if (!state_async) {
                 state_async = std::make_unique<llama_state_async>();
             }
-            state_async->submit(llama_state_async::staged_key(row), io.copies, /*to_device =*/ false, /*split_rows =*/ kv_swa != nullptr);
+            state_async->submit(llama_state_async::staged_key(row), io.copies, /*to_device =*/ false, /*split_rows =*/ kv_swa != nullptr, after);
             state_seq_copies = io.copies.size();
             return io.n_bytes();
         }
@@ -1130,9 +1196,9 @@ void llama_context::state_async_wait(const llama_batch & batch) const {
 // interface implementation
 //
 
+// The async saves wait for the work queued on the devices only where they read rows on this thread: the copies on the
+// context's thread wait for it (llama_context::state_fence). A restore's placement can write rows on this thread.
 size_t llama_state_seq_get_data_async(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    ctx->synchronize();
-
     return ctx->state_seq_get_data_async(seq_id, dst, size, flags);
 }
 
@@ -1143,8 +1209,6 @@ size_t llama_state_seq_set_data_async(llama_context * ctx, const uint8_t * src, 
 }
 
 size_t llama_state_seq_get_data_staged(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags, int32_t * row) {
-    ctx->synchronize();
-
     int32_t taken = -1;
     const size_t res = ctx->state_seq_get_data_staged(seq_id, dst, size, flags, taken);
     if (row != nullptr) {
@@ -1168,14 +1232,14 @@ size_t llama_state_seq_plan_size(const llama_state_seq_plan * plan) {
 }
 
 size_t llama_state_seq_get_data_plan(llama_context * ctx, const llama_state_seq_plan * plan, uint8_t * dst, size_t size, bool async) {
-    ctx->synchronize();
+    if (!async) {
+        ctx->synchronize();
+    }
 
     return ctx->state_seq_get_data_plan(*plan, dst, size, async);
 }
 
 size_t llama_state_seq_get_data_plan_staged(llama_context * ctx, const llama_state_seq_plan * plan, uint8_t * dst, size_t size, int32_t * row) {
-    ctx->synchronize();
-
     int32_t taken = -1;
     const size_t res = ctx->state_seq_get_data_staged(plan->seq_id, dst, size, plan->flags, taken, plan);
     if (row != nullptr) {
