@@ -68,6 +68,7 @@
 
 #include "llama-archs-gguf.h"
 #include "../ggml/src/ggml-attn-mask.h"
+#include "../src/llama-context.h"
 #include "../src/llama-ext.h"
 #include "../src/llama-kv-runs.h"
 #include "../src/llama-memory-hybrid-iswa.h"
@@ -86,6 +87,12 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+
+struct llama_context_graph_fixture {
+    static void reserve_no_slots(llama_context & ctx) {
+        ctx.graph_slots_max = 0;
+    }
+};
 
 namespace {
 
@@ -639,14 +646,14 @@ int test_graph_ledger(size_t seed) {
     std::vector<float> logits;
     decode(ctx.get(), {{1, 0, 0}}, logits);
     decode(ctx.get(), {{2, 1, 0}}, logits);
-    decode(ctx.get(), span(get_tokens(512, 128, seed), 2, 0), logits, std::vector<size_t>{});
-    decode(ctx.get(), {{3, 514, 0}}, logits);
-    decode(ctx.get(), {{4, 515, 0}}, logits);
+    decode(ctx.get(), span(get_tokens(256, 128, seed), 2, 0), logits, std::vector<size_t>{});
+    decode(ctx.get(), {{3, 258, 0}}, logits);
+    decode(ctx.get(), {{4, 259, 0}}, logits);
     ctx.reset();
 
-    setenv("LLAMA_GRAPH_SLOTS", "0", 1);
     ctx.reset(llama_init_from_model(model.get(), params));
     GGML_ASSERT(ctx);
+    llama_context_graph_fixture::reserve_no_slots(*ctx);
     decode(ctx.get(), {{5, 0, 0}}, logits);
     decode(ctx.get(), {{6, 1, 0}}, logits);
     const graph_ledger_snapshot after;
@@ -659,10 +666,10 @@ int test_graph_ledger(size_t seed) {
     bool ok = true;
     ok &= check("graph.kept.reason.inkling_target.verify_1.no_shape", 2, 2);
     ok &= check("graph.kept.reason.inkling_target.verify_1.kv_extent_base", 1, 1);
-    ok &= check("graph.kept.reason.inkling_target.prompt_single.ineligible", 1, 512);
+    ok &= check("graph.kept.reason.inkling_target.prompt_single.ineligible", 1, 256);
     ok &= check("graph.build.route.inkling_target.verify_1.kept_slot", 2, 2);
     ok &= check("graph.build.route.inkling_target.verify_1.main_no_slot", 1, 1);
-    ok &= check("graph.build.route.inkling_target.prompt_single.main_ineligible", 1, 512);
+    ok &= check("graph.build.route.inkling_target.prompt_single.main_ineligible", 1, 256);
     return ok ? 0 : 1;
 }
 
