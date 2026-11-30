@@ -1,0 +1,4 @@
+size=64MiB dir=D2H alone: 57.29 57.28 57.29 57.30 | together: 48.96 48.99 52.08 52.06 sum=202.09 GB/s
+size=64MiB dir=H2D alone: 57.51 57.51 57.55 57.52 | together: 52.93 53.31 53.88 54.00 sum=214.12 GB/s
+size=512MiB dir=D2H alone: 57.32 57.33 57.33 57.33 | together: 48.72 48.76 51.99 51.98 sum=201.45 GB/s
+size=512MiB dir=H2D alone: 57.63 57.63 57.64 57.63 | together: 53.33 53.60 53.92 54.10 sum=214.95 GB/s

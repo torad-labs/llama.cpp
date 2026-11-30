@@ -1,0 +1,2 @@
+  1 sessions:   89.2 tok/s a session (low 89.2, high 89.2), 2.37 tokens a step, 26.6 ms a step, 148/741 drafts accepted, 89 tok/s in all, 1/1 sessions reached 256 tokens
+ 23 sessions:   16.3 tok/s a session (low 12.9, high 21.0), 2.11 tokens a step, 129.0 ms a step, 3094/19378 drafts accepted, 380 tok/s in all, 23/23 sessions reached 256 tokens

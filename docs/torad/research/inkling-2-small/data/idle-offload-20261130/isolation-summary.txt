@@ -1,0 +1,6 @@
+isolation: session 45 turn 3 (4.5 s): 4 of 4 own words back, 0 of another session's, read 731 tokens and took 24067 from the cache
+isolation: 184 turns of 46 sessions in 1670 s, 46 requests dropped part-way, 0 errors
+isolation: turns with ANOTHER session's code word: 0; turns that lost a word of their own: 126
+isolation: session 39 turn 2 (3.6 s): 3 of 3 own words back, 0 of another session's, read 719 tokens and took 13072 from the cache
+isolation: 120 turns of 40 sessions in 969 s, 38 requests dropped part-way, 0 errors
+isolation: turns with ANOTHER session's code word: 0; turns that lost a word of their own: 39

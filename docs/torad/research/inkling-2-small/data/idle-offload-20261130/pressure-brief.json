@@ -1,0 +1,80 @@
+{
+ "turns": 44,
+ "ok": 42,
+ "http_503": 46,
+ "decoding_failed": [],
+ "ttft_s": {
+  "cold": {
+   "n": 38,
+   "p50": 689.9327447414398,
+   "p90": 1087.6950149536133,
+   "max": 1154.6705951690674,
+   "history_p50": 0
+  },
+  "restored": {
+   "n": 3,
+   "p50": 193.06851935386658,
+   "p90": 198.45298981666565,
+   "max": 198.45298981666565,
+   "history_p50": 22576
+  },
+  "resident": {
+   "n": 1,
+   "p50": 16.78820037841797,
+   "p90": 16.78820037841797,
+   "max": 16.78820037841797,
+   "history_p50": 22021
+  },
+  "reread": {
+   "n": 0,
+   "p50": null,
+   "p90": null,
+   "max": null,
+   "history_p50": null
+  }
+ },
+ "gaps_s": {
+  "in_transfer": {
+   "n": 114,
+   "p50": 0.40326619148254395,
+   "p90": 0.5264725685119629,
+   "p99": 0.7470231056213379,
+   "max": 0.747053861618042
+  },
+  "outside": {
+   "n": 24273,
+   "p50": 2.47955322265625e-05,
+   "p90": 0.4079780578613281,
+   "p99": 0.5396847724914551,
+   "max": 0.8277575969696045
+  },
+  "over_1s_in": 0,
+  "over_1s_out": 0
+ },
+ "offloads": {
+  "n": 17,
+  "GBps_p50": 2.313677395085251,
+  "ms_p50": 428.48,
+  "bytes_per_token_p50": 26966.474004753418
+ },
+ "restores": {
+  "n": 3,
+  "GBps_p50": 2.1696319423335795,
+  "ms_p50": 456.14,
+  "ms_max": 460.58
+ },
+ "other_errors": [
+  {
+   "conv": 12,
+   "turn": 0,
+   "status": 200,
+   "error": "{'code': 503, 'message': 'The shared KV pool is full. Retry the request.', 'type': 'pool_pressure_error', 'retry_after': 1}"
+  },
+  {
+   "conv": 18,
+   "turn": 0,
+   "status": 200,
+   "error": "{'code': 503, 'message': 'The shared KV pool is full. Retry the request.', 'type': 'pool_pressure_error', 'retry_after': 1}"
+  }
+ ]
+}
