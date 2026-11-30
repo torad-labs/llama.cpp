@@ -5797,6 +5797,13 @@ private:
     // An error ends a whole HTTP response. It may be sent only to a request that has streamed nothing and shares
     // its response with no other task: every task after a request's first (its later prompts, its n_cmpl children)
     // and any task with a generating sibling is held or ended by length instead.
+    // the waiter cannot start until the slot it waits for has run: a child of its parent's task, or a request
+    // taking a copy of another slot's prefix
+    static bool waits_for(const server_slot & waiter, const server_slot & slot) {
+        return waiter.task->id_parent == slot.task->id ||
+            (waiter.prefix_source.slot == slot.id && waiter.prefix_source.task == slot.task->id);
+    }
+
     bool can_fail(const server_slot & slot) const {
         return !has_streamed(slot) && !request_shares_a_response(slot);
     }
@@ -7301,9 +7308,21 @@ private:
                                 // ways would hold each for the other.
                                 const bool ahead = other.state != SLOT_STATE_STARTED ||
                                     other.task->id < slot.task->id;
-                                if (ahead) {
-                                    needed += std::max(0, other.task->n_tokens() - other.prompt.n_tokens()) + growth_reserve(other);
+                                if (!ahead) {
+                                    continue;
                                 }
+                                if (other.state == SLOT_STATE_WAIT_OTHER) {
+                                    // A waiter takes its prompt from the slot it waits for, by copy or by sharing
+                                    // its cells, so only its own generated tokens need room. One waiting for this
+                                    // slot is charged nothing at all: it cannot run until this slot does, and
+                                    // charging it here would hold the prompt that makes it runnable.
+                                    if (waits_for(other, slot)) {
+                                        continue;
+                                    }
+                                    needed += growth_reserve(other);
+                                    continue;
+                                }
+                                needed += std::max(0, other.task->n_tokens() - other.prompt.n_tokens()) + growth_reserve(other);
                             }
                             int64_t free = llama_memory_seq_free_cells(mem, slot.id);
                             while (free >= 0 && free < needed && try_clear_idle_slots()) {

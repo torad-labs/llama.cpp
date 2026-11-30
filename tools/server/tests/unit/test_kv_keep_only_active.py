@@ -624,6 +624,81 @@ def test_second_prompt_of_a_request_is_held_not_rejected():
     assert "llamacpp:requests_truncated_pool_pressure_total 0\n" in metrics
 
 
+# A request's choices (n_cmpl) and a prefix copy take their prompt from the slot they wait for, by copy or by
+# sharing its cells, so admission must not charge them for it, and must never charge a waiter against the very
+# prompt that makes it runnable: that would refuse a request the pool fits, or hold a parent against its own child.
+def test_choices_are_not_charged_for_the_prompt_they_share():
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    res = server.make_request("POST", "/completion", data={
+        "prompt": tokens[:320], "n_cmpl": 2, "n_predict": 24, "ignore_eos": True, "cache_prompt": False,
+    })
+    assert res.status_code == 200, res.body
+    choices = res.body if isinstance(res.body, list) else [res.body]
+    assert len(choices) == 2
+    assert all(c["timings"]["predicted_n"] == 24 for c in choices), choices
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+
+
+# The same, where the waiting choices belong to a request's later prompt: holding that prompt for its own waiting
+# child would never resolve, because the child cannot free anything until the prompt it waits for has run.
+def test_every_choice_of_every_prompt_of_a_request_finishes():
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_slots = 4
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    with requests.post(server.make_url("/completion"), stream=True, timeout=60, json={
+        "prompt": [tokens[:8], tokens[:320]], "n_cmpl": 2, "n_predict": 24, "stream": True,
+        "ignore_eos": True, "cache_prompt": False,
+    }) as response:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith(b"data: ")]
+        events = [ev for ev in events if ev is not None]
+    assert all("error" not in ev for ev in events), events[-1]
+    finals = [ev for ev in events if ev.get("stop")]
+    assert len(finals) == 4, [ev.get("index") for ev in finals]
+    assert all(ev["tokens_predicted"] == 24 for ev in finals), finals
+
+
+# A request copying another slot's prefix waits for that slot: charging the donor for the prefix the recipient is
+# waiting to copy would refuse a pair the pool fits.
+def test_prefix_copy_recipient_is_not_charged_for_the_donor_prefix(monkeypatch):
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    shared = tokens[:300]
+    first = server.make_request("POST", "/completion", data={
+        "prompt": shared + tokens[300:301], "n_predict": 24, "ignore_eos": True, "cache_prompt": True,
+    })
+    assert first.status_code == 200, first.body
+    second = server.make_request("POST", "/completion", data={
+        "prompt": shared + tokens[310:311], "n_predict": 24, "ignore_eos": True, "cache_prompt": True,
+    })
+    assert second.status_code == 200, second.body
+    assert first.body["timings"]["predicted_n"] == 24
+    assert second.body["timings"]["predicted_n"] == 24
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+
+
 # Sustained overload of a small pool: clients keep admitting long generations, more than the pool holds at once, and
 # retry each refusal. A request is refused only before its first token: none that has streamed text gets a
 # pool_pressure_error. With growth reserved at admission no generation is cut short either; with the legacy admission
