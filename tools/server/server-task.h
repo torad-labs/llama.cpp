@@ -920,8 +920,9 @@ private:
 
     std::list<server_prompt_cache_state>::const_iterator find_cached(
             const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
+    std::list<server_prompt_cache_state>::const_iterator snapshot_entry(const std::weak_ptr<const server_prompt_data> & snapshot) const;
     void insert_state(server_prompt_cache_state && state);
-    std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::iterator it, bool for_space = false);
+    std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::const_iterator it, bool for_space = false);
 
 public:
     // in bytes, 0 = no limit
@@ -934,7 +935,9 @@ public:
 
     size_t n_tokens() const;
     size_t n_entries() const { return states.size(); }
-    bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const;
+    const server_prompt_cache_state * find_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) const;
+    bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const { return find_snapshot(snapshot) != nullptr; }
+    int erase_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot);
 
     server_prompt_cache_stats stats;
 
@@ -957,7 +960,7 @@ public:
 
     // consume: the slot takes the whole snapshot, so the RAM copy goes; otherwise the slot will cut it to the shared
     // prefix and the copy stays recoverable for the conversation it belongs to
-    bool load(server_prompt & prompt, server_prompt_cache_state * selected, llama_context * ctx_tgt,
+    bool load(server_prompt & prompt, const server_prompt_cache_state * selected, llama_context * ctx_tgt,
             llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume = true);
 
     void update(const server_prompt_cache_state * protect = nullptr);

@@ -942,6 +942,40 @@ def _idle_offload_turn(prompt, slot=0, **options):
     return response.body
 
 
+def test_pressure_with_timer_off_preserves_parked_conversation(monkeypatch):
+    monkeypatch.delenv("LLAMA_ARG_SLOT_IDLE_OFFLOAD", raising=False)
+    server.no_cache_idle_slots = True
+    server.cache_ram = -1
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    for token, slot in ((13, 0), (23, 0), (33, 1)):
+        _idle_offload_turn([token] * 350, slot, n_predict=1)
+    resumed = _idle_offload_turn([13] * 350 + [42], 1, n_predict=1)
+    assert resumed["timings"]["cache_n"] == 350
+    assert resumed["timings"]["prompt_n"] == 1
+
+
+def test_pressure_prefers_unrelated_idle_slot_to_active_prefix_donor(monkeypatch):
+    monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
+    server.slot_idle_offload = 10
+    server.no_cache_idle_slots = True
+    server.n_slots = 3
+    server.n_ctx = 512
+    server.n_batch = server.n_ubatch = 128
+    server.start()
+    log = LogReader(server.log_path)
+    prefix = [33, 34, 35, 36] * 65
+    _idle_offload_turn(prefix + [13] * 70, 0, n_predict=1)
+    _idle_offload_turn([47] * 115, 1, n_predict=1)
+    branch = _idle_offload_turn(prefix + [23] * 150, -1, n_predict=1)
+    assert branch["id_slot"] == 2
+    assert branch["timings"]["cache_n"] == len(prefix)
+    events = log.wait_for("slot_offload slot=1")
+    assert re.findall(r"slot_offload slot=(\d+) .*reason=pressure", events) == ["1"]
+    assert _idle_offload_turn(prefix + [13] * 70 + [42], 0, n_predict=1)["timings"]["cache_n"] == 330
+
+
 def test_idle_offload_default_off():
     server.no_cache_idle_slots = True
     server.start()

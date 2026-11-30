@@ -1815,7 +1815,7 @@ void server_prompt_cache::insert_state(server_prompt_cache_state && state) {
 }
 
 std::list<server_prompt_cache_state>::iterator server_prompt_cache::erase_state(
-        std::list<server_prompt_cache_state>::iterator it, bool for_space) {
+        std::list<server_prompt_cache_state>::const_iterator it, bool for_space) {
     GGML_ASSERT(total_bytes >= it->cached_size && total_tokens >= (size_t) it->prompt.n_tokens());
     total_bytes -= it->cached_size;
     total_tokens -= it->prompt.n_tokens();
@@ -1832,9 +1832,25 @@ size_t server_prompt_cache::n_tokens() const {
     return total_tokens;
 }
 
-bool server_prompt_cache::contains(const std::weak_ptr<const server_prompt_data> & snapshot) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::snapshot_entry(
+        const std::weak_ptr<const server_prompt_data> & snapshot) const {
     const auto data = snapshot.lock();
-    return data && std::any_of(states.begin(), states.end(), [&](const auto & state) { return state.data == data; });
+    return data ? std::find_if(states.begin(), states.end(), [&](const auto & state) { return state.data == data; }) : states.end();
+}
+
+const server_prompt_cache_state * server_prompt_cache::find_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) const {
+    const auto it = snapshot_entry(snapshot);
+    return it != states.end() ? &*it : nullptr;
+}
+
+int server_prompt_cache::erase_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) {
+    const auto it = snapshot_entry(snapshot);
+    if (it == states.end()) {
+        return 0;
+    }
+    const int n_tokens = it->prompt.n_tokens();
+    erase_state(it);
+    return n_tokens;
 }
 
 const char * server_prompt_cache_reason_name(server_prompt_cache_reason reason) {
@@ -2214,7 +2230,7 @@ static bool state_restore_async() {
     return async;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, server_prompt_cache_state * selected,
+bool server_prompt_cache::load(server_prompt & prompt, const server_prompt_cache_state * selected,
         llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume) {
     reap(false, selected);
     if (!selected) {
