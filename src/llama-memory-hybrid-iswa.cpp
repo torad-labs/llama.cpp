@@ -208,8 +208,16 @@ void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id s
 }
 
 void llama_memory_hybrid_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    mem_attn->state_read(io, seq_id, flags);
-    mem_recr->state_read(io, seq_id, flags);
+    try {
+        mem_attn->state_read(io, seq_id, flags);
+        mem_recr->state_read(io, seq_id, flags);
+    } catch (...) {
+        // a failed restore leaves the sequence empty in both memories. The recurrent one can fail before it removed
+        // the sequence's old state (its cell count is read first), which a save would then write beside no attention.
+        mem_attn->state_clear(seq_id);
+        mem_recr->seq_rm(seq_id, -1, -1);
+        throw;
+    }
 }
 
 llama_memory_recurrent * llama_memory_hybrid_iswa::staged() {

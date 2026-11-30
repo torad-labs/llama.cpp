@@ -321,6 +321,11 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
             llama_test(test-llama-archs NAME test-inkling2-split-${inkling_case}
                 ARGS --inkling-split ${inkling_case} --inkling-split-device CUDA0,CUDA0 -s 1234)
         endforeach()
+        # a session's F16 hot ring saved and restored with the async calls, contiguous and scattered among seven others:
+        # each restore against the state it restored (32768 tokens times the calls, see bench_hot_state)
+        llama_test(test-llama-archs NAME test-inkling2-hot-state
+            ARGS --inkling-split hot-state --inkling-split-device CUDA0,CUDA0 -s 1234)
+        set_tests_properties(test-inkling2-hot-state PROPERTIES ENVIRONMENT "LLAMA_TEST_HOT_STATE_TOKENS=4096")
         # Inkling 2 under -sm data (sequence-parallel rows, the experts partitioned a rank) against that GPU alone: a
         # prefill of one sequence a rank, a decode step after it, and a chunk that ends mid-sequence, two and four ranks
         llama_test(test-llama-archs NAME test-inkling2-data-2ranks ARGS --inkling-data CUDA0,CUDA0 -s 1234)

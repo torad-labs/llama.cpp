@@ -333,6 +333,13 @@ private:
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
+    // the backend whose stream decodes into buffer, which is parent or, for a split tensor, one rank's buffer of parent:
+    // one of backends, or the simple backend of that rank of a meta backend among them
+    ggml_backend_t decode_stream(ggml_backend_buffer_t parent, ggml_backend_buffer_t buffer) const;
+
+    // state_async->queue_ordered on the streams that decode into the rows, synchronizing before a copy made on this thread
+    std::shared_ptr<llama_state_async::ordered> state_queue_ordered(const std::vector<llama_state_async::copy> & copies, bool to_device);
+
     // ctx_other's layer input buffer as one of our backends reads it: of a mirrored meta buffer, the copy on our device
     ggml_tensor * layer_inp_src() const;
 
