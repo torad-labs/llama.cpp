@@ -1,4 +1,6 @@
+import json
 import os
+import random
 import re
 import tempfile
 import threading
@@ -477,26 +479,27 @@ def test_pool_pressure_preserves_generators(stream, ctx_size):
     assert f"llamacpp:requests_rejected_pool_pressure_total {int(ctx_size == 512)}\n" in metrics
 
 
-@pytest.mark.parametrize("admitting", [True, False])
-def test_pool_pressure_open_stream_error(admitting):
+# With one row of growth reserved per request (the legacy admission), a prompt admitted next to a long generation
+# runs out of room while it is still prefilling, and is rejected in its open stream before any token.
+def test_pool_pressure_open_stream_error():
     server.no_cache_idle_slots = True
     server.n_ctx = 512
     server.n_threads = 1
     server.n_batch = 128
     server.n_ubatch = 128
-    server.prompt_step = 1 if admitting else None
+    server.prompt_step = 1
+    server.kv_unified_growth_reserve = 0
     server.start()
 
     tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
-    n_prompt, n_predict = (230, 270) if admitting else (120, 220)
     older = cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
-        "prompt": tokens[:n_prompt], "id_slot": 0, "stream": True, "ignore_eos": True, "n_predict": n_predict,
+        "prompt": tokens[:230], "id_slot": 0, "stream": True, "ignore_eos": True, "n_predict": 270,
     }))
     try:
         assert next(older)["stop"] is False
         newer = server.make_stream_request("POST", "/completion", data={
-            "prompt": tokens[-160:][::-1], "id_slot": 1, "stream": True, "return_progress": admitting,
-            "ignore_eos": True, "n_predict": 1 if admitting else 220,
+            "prompt": tokens[-160:][::-1], "id_slot": 1, "stream": True, "return_progress": True,
+            "ignore_eos": True, "n_predict": 1,
         })
         first = next(newer)
         assert "error" not in first
@@ -505,9 +508,146 @@ def test_pool_pressure_open_stream_error(admitting):
         assert 1 <= error["retry_after"] <= 5
         final = list(older)[-1]
         assert final["stop"] is True
-        assert final["tokens_predicted"] == n_predict
+        assert final["tokens_predicted"] == 270
     finally:
         older.close()
+
+
+# Two generations whose growth does not fit the pool together. With growth reserved at admission the second is
+# refused up front, before its stream opens. With the legacy admission it is admitted, both stall when the pool is
+# full, and the newer one, whose client has read text, is ended where the pool ran out rather than given an error.
+@pytest.mark.parametrize("reserve", [None, 0])
+def test_pool_pressure_never_errors_a_streamed_generation(reserve):
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 512
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.kv_unified_growth_reserve = reserve
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    older = cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+        "prompt": tokens[:120], "id_slot": 0, "stream": True, "ignore_eos": True, "n_predict": 220,
+    }))
+    try:
+        assert next(older)["stop"] is False
+        with requests.post(server.make_url("/completion"), stream=True, json={
+            "prompt": tokens[-160:][::-1], "id_slot": 1, "stream": True, "return_tokens": True,
+            "ignore_eos": True, "n_predict": 220,
+        }) as response:
+            if reserve is None:
+                assert response.status_code == 503
+                assert 1 <= int(response.headers["Retry-After"]) <= 5
+                assert response.json()["error"]["type"] == "pool_pressure_error"
+            else:
+                assert response.status_code == 200
+                events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith(b"data: ")]
+                assert all("error" not in ev for ev in events), events[-1]
+                final = events[-1]
+                assert final["stop"] is True
+                assert final["truncated"] is True
+                assert final["stop_type"] == "limit"
+                assert 0 < final["tokens_predicted"] < 220
+                assert sum(len(ev.get("tokens", [])) for ev in events) == final["tokens_predicted"]
+        final = list(older)[-1]
+        assert final["stop"] is True
+        assert final["tokens_predicted"] == 220
+    finally:
+        older.close()
+
+    metrics = server.make_request("GET", "/metrics").body
+    assert f"llamacpp:requests_rejected_pool_pressure_total {int(reserve is None)}\n" in metrics
+    assert f"llamacpp:requests_truncated_pool_pressure_total {int(reserve == 0)}\n" in metrics
+
+
+# Sustained overload of a small pool: clients keep admitting long generations, more than the pool holds at once, and
+# retry each refusal. A request is refused only before its first token: none that has streamed text gets a
+# pool_pressure_error. With growth reserved at admission no generation is cut short either; with the legacy admission
+# a stalled pool ends its newest stream where the pool ran out.
+@pytest.mark.parametrize("reserve", [None, 0])
+def test_sustained_overload_never_errors_a_streamed_generation(reserve):
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = 1024
+    server.n_slots = 4
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.kv_unified_growth_reserve = reserve
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 9}).body["tokens"]
+    assert len(tokens) >= 400
+    cut_after_tokens = []
+    finals = []
+    refusals = []
+    errors = []
+
+    def client(seed):
+        rng = random.Random(seed)
+        for _ in range(4):
+            n_prompt = rng.randrange(60, 200)
+            start = rng.randrange(0, len(tokens) - n_prompt)
+            n_predict = rng.randrange(150, 400)
+            body = {
+                "prompt": tokens[start:start + n_prompt], "n_predict": n_predict, "stream": True,
+                "ignore_eos": True, "cache_prompt": False, "return_tokens": True,
+            }
+            while True:
+                with requests.post(server.make_url("/completion"), json=body, stream=True, timeout=DEFAULT_REQUEST_TIMEOUT) as response:
+                    if response.status_code == 503:
+                        refusals.append(response.json()["error"]["type"])
+                        time.sleep(0.05)
+                        continue
+                    if response.status_code != 200:
+                        errors.append((response.status_code, response.text))
+                        return
+                    n_streamed = 0
+                    final = None
+                    error = None
+                    for line in response.iter_lines():
+                        if not line.startswith(b"data: "):
+                            continue
+                        ev = json.loads(line[6:])
+                        if "error" in ev:
+                            error = ev["error"]
+                            break
+                        n_streamed += len(ev.get("tokens", []))
+                        if ev.get("stop"):
+                            final = ev
+                if error is not None:
+                    if n_streamed > 0:
+                        cut_after_tokens.append((n_streamed, error))
+                        return
+                    refusals.append(error["type"])
+                    time.sleep(0.05)
+                    continue
+                if final is None:
+                    errors.append("stream ended without a final event")
+                    return
+                finals.append((n_predict, final["tokens_predicted"], final.get("truncated"), n_streamed))
+                break
+
+    threads = [threading.Thread(target=client, args=(seed,)) for seed in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert cut_after_tokens == []
+    assert errors == []
+    assert len(finals) == 24
+    assert set(refusals) <= {"pool_pressure_error"}
+    assert all(n_streamed == predicted for _, predicted, _, n_streamed in finals)
+    metrics = server.make_request("GET", "/metrics").body
+    rejected = int(re.search(r"llamacpp:requests_rejected_pool_pressure_total (\d+)", metrics).group(1))
+    truncated = int(re.search(r"llamacpp:requests_truncated_pool_pressure_total (\d+)", metrics).group(1))
+    assert rejected == len(refusals) > 0, "the pool was never under pressure"
+    assert truncated == sum(1 for _, _, cut, _ in finals if cut)
+    if reserve is None:
+        assert truncated == 0
+        assert all(predicted == n_predict for n_predict, predicted, _, _ in finals)
 
 
 # A conversation parked in RAM stays recoverable whatever takes its slot next: restoring it for a few shared tokens

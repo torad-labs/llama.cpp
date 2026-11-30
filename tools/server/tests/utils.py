@@ -147,6 +147,7 @@ class ServerProcess:
     mcp_servers_json: str | None = None
     cors_origins: str | None = None
     prompt_step: int | None = None
+    kv_unified_growth_reserve: int | None = None
     prompt_step_ms: int | None = None
     llama_cache: str | None = None
 
@@ -221,6 +222,8 @@ class ServerProcess:
             server_args.extend(["--ubatch-size", self.n_ubatch])
         if self.prompt_step is not None:
             server_args.extend(["--prompt-step", self.prompt_step])
+        if self.kv_unified_growth_reserve is not None:
+            server_args.extend(["--kv-unified-growth-reserve", self.kv_unified_growth_reserve])
         if self.prompt_step_ms is not None:
             server_args.extend(["--prompt-step-ms", self.prompt_step_ms])
         if self.n_threads:

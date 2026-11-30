@@ -823,6 +823,7 @@ struct server_metrics {
 
     uint64_t n_tokens_max = 0;
     uint64_t requests_rejected_pool_pressure_total = 0;
+    uint64_t requests_truncated_pool_pressure_total = 0;
 
     uint64_t n_decode     = 0;
     uint64_t n_busy_slots = 0;

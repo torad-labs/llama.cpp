@@ -5776,6 +5776,25 @@ private:
         }
     }
 
+    // the client has read generated text: an error now would cut a stream it cannot simply retry
+    static bool has_streamed(const server_slot & slot) {
+        return slot.task->params.stream && slot.stats.n_gen > 0;
+    }
+
+    // Cells a request may still take for its generated tokens, held back from admissions on a unified pool
+    // [--kv-unified-growth-reserve]: the rest of n_predict, or of the slot's context, at most the reserve.
+    int64_t growth_reserve(const server_slot & slot) const {
+        if (!slot.task->need_sampling()) {
+            return 0;
+        }
+        int64_t rem = slot.n_ctx - std::max<int64_t>(slot.task->n_tokens(), slot.prompt.n_tokens());
+        if (slot.n_remaining() >= 0) {
+            rem = std::min<int64_t>(rem, slot.n_remaining());
+        }
+        return std::max<int64_t>(1, std::min<int64_t>(rem, params_base.kv_unified_growth_reserve));
+    }
+
+    // the newest admitting slot, or the newest stalled generator: one that has streamed no text before one that has
     server_slot * newest_slot(bool admitting) {
         server_slot * newest = nullptr;
         for (auto & slot : slots) {
@@ -5785,7 +5804,8 @@ private:
             if (admitting ? slot.state == SLOT_STATE_GENERATING : !pool_stalled_tasks.count(slot.task->id)) {
                 continue;
             }
-            if (!newest || std::tie(slot.stats.t_launched, slot.task->id) > std::tie(newest->stats.t_launched, newest->task->id)) {
+            if (!newest || std::make_tuple(!has_streamed(slot), slot.stats.t_launched, slot.task->id) >
+                    std::make_tuple(!has_streamed(*newest), newest->stats.t_launched, newest->task->id)) {
                 newest = &slot;
             }
         }
@@ -6375,8 +6395,22 @@ private:
                     prompt_cache->reap_one();
                     wake_deferred_from_prompt_cache();
                 } else if (auto * victim = newest_slot(false)) {
-                    SLT_ERR(*victim, "%s", "shared KV pool made no progress after retry; rejecting newest generator\n");
-                    reject_pool_pressure(*victim);
+                    if (has_streamed(*victim)) {
+                        // every stalled request has streamed text: end the newest where the pool ran out, as at the
+                        // end of its context, and let the idle purge take its cells on the retry
+                        SLT_WRN(*victim, "shared KV pool made no progress after retry; ending newest stream at the pool's capacity, n_gen = %d\n",
+                                (int) victim->stats.n_gen);
+                        ++metrics.requests_truncated_pool_pressure_total;
+                        victim->truncated      = true;
+                        victim->stop           = STOP_TYPE_LIMIT;
+                        victim->has_next_token = false;
+                        victim->print_timings();
+                        send_final_response(*victim);
+                        victim->release();
+                    } else {
+                        SLT_ERR(*victim, "%s", "shared KV pool made no progress after retry; rejecting newest generator\n");
+                        reject_pool_pressure(*victim);
+                    }
                     pool_stalled_tasks.clear();
                 }
             }
@@ -6566,7 +6600,7 @@ private:
                 return;
             }
 
-            if (slot.audio_stream && slot.inp_embd.empty() && !slot_audio_step(slot)) {
+            if (slot.audio_stream && !slot_audio_step(slot)) {
                 return; // waiting for audio, or the stream ended
             }
 
@@ -7224,9 +7258,17 @@ private:
                     if (starting) {
                         if (params_base.kv_unified) {
                             const auto mem = llama_get_memory(ctx_tgt);
-                            // Reserve one row per generator without making room for draft guesses.
-                            const int64_t needed = int64_t(slot.task->n_tokens() - slot.prompt.n_tokens()) +
-                                (batch.size() - n_generated) + n_generating + slot.task->need_sampling();
+                            // Keep room for the rest of every admitted prompt and for each admitted request's growth
+                            // [--kv-unified-growth-reserve], so that no admission takes the cells a running stream needs.
+                            // Draft guesses get no room of their own.
+                            int64_t needed = int64_t(slot.task->n_tokens() - slot.prompt.n_tokens()) +
+                                (batch.size() - n_generated) + growth_reserve(slot);
+                            for (const auto & other : slots) {
+                                if (&other != &slot && (other.state == SLOT_STATE_PROCESSING_PROMPT ||
+                                        other.state == SLOT_STATE_DONE_PROMPT || other.state == SLOT_STATE_GENERATING)) {
+                                    needed += std::max(0, other.task->n_tokens() - other.prompt.n_tokens()) + growth_reserve(other);
+                                }
+                            }
                             int64_t free = llama_memory_seq_free_cells(mem, slot.id);
                             while (free >= 0 && free < needed && try_clear_idle_slots()) {
                                 free = llama_memory_seq_free_cells(mem, slot.id);

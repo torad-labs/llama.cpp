@@ -1623,6 +1623,10 @@ std::string server_task_result_metrics::to_metrics() {
             "Requests rejected because the shared KV pool could not fit them",
             (double) metrics.requests_rejected_pool_pressure_total
         }, {
+            "requests_truncated_pool_pressure_total",
+            "Streamed generations ended at the shared KV pool's capacity because no request could make progress",
+            (double) metrics.requests_truncated_pool_pressure_total
+        }, {
             "slot_restores_total",
             "Completed slot restores from the host prompt cache",
             (double) prompt_cache_stats.restores
