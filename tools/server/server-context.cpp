@@ -10,6 +10,7 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-step-loop.h"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -1573,6 +1574,20 @@ private:
     server_prompt_scheduler prompt_scheduler;
     server_prompt_budget prompt_budget;
 
+    // Reactive step-loop coordinator driving update_slots() at depth 0.
+    server_fsm::ReactiveStepLoop step_loop{ [] {
+        server_fsm::StepLoopConfig cfg;
+        cfg.lookahead_depth       = 0;
+        cfg.max_events_per_tick   = 4096;
+        cfg.max_batch_members     = 4096;
+        cfg.preserve_idle_victims = false;
+        return cfg;
+    }() };
+    server_fsm::u64 step_loop_epoch      = 0;
+    server_fsm::u64 step_loop_req_seq    = 1;
+    server_fsm::u64 step_loop_step_gen   = 1;
+    server_fsm::u64 step_loop_read_grant = 1;
+
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -1622,7 +1637,37 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    void init_step_loop_epoch() {
+        step_loop_epoch++;
+        step_loop.init_epoch(step_loop_epoch, (server_fsm::u32) slots.size());
+        struct noop_port final : server_fsm::StepPort {
+            void poll_ready_now(server_fsm::EventMailbox &) override {}
+            bool dispatch_non_submit(const server_fsm::Command &, const server_fsm::ValueArena &, server_fsm::EventMailbox &) override { return true; }
+            bool submit_port_writable() const override { return false; }
+            void try_submit(const server_fsm::TrySubmit &, const server_fsm::ValueArena &, server_fsm::EventMailbox &) override {}
+        } port;
+        (void) step_loop.tick(port, (server_fsm::u64) ggml_time_us());
+    }
+
+    void close_step_loop_epoch() {
+        if (step_loop_epoch == 0) {
+            return;
+        }
+        step_loop.post(server_fsm::Shutdown{});
+        step_loop.post(server_fsm::EpochClosed{ step_loop_epoch });
+        struct close_port final : server_fsm::StepPort {
+            void poll_ready_now(server_fsm::EventMailbox &) override {}
+            bool dispatch_non_submit(const server_fsm::Command &, const server_fsm::ValueArena &, server_fsm::EventMailbox &) override { return true; }
+            bool submit_port_writable() const override { return false; }
+            void try_submit(const server_fsm::TrySubmit &, const server_fsm::ValueArena &, server_fsm::EventMailbox &) override {}
+        } port;
+        (void) step_loop.tick(port, (server_fsm::u64) ggml_time_us());
+        step_loop.gc_quiescent();
+    }
+
     void destroy() {
+        close_step_loop_epoch();
+
         // a restore or a save that still copies uses a snapshot of the cache and the contexts freed here
         if (prompt_cache) {
             prompt_cache->reap(/*wait =*/ true);
@@ -2383,6 +2428,8 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+        init_step_loop_epoch();
 
         if (!is_resume) {
             if (!init()) {
@@ -5525,6 +5572,284 @@ private:
         return false;
     }
 
+    enum class reactive_view_result {
+        ok,
+        retry,
+        failed,
+    };
+
+    // Execute one prepared batch view [off, off + n_tokens) through ReactiveStepLoop at depth 0:
+    // poll -> reduce -> dispatch -> submit(First) -> Issued -> Products/NoHost -> Judge -> ReleaseRead + Resolve -> Retired.
+    reactive_view_result run_reactive_batch_view(int32_t & n_batch, int32_t off, int32_t n_tokens, uint64_t trace_id) {
+        if (step_loop.state().lane.service != server_fsm::ServiceState::running ||
+                step_loop.state().slots.size() != slots.size()) {
+            init_step_loop_epoch();
+        }
+
+        // Collect unique participating slots and host-output requirement for this view.
+        std::vector<int32_t> view_slots;
+        bool has_output = false;
+        for (int32_t i = off; i < off + n_tokens; ++i) {
+            const int32_t sid = batch.tokens[i].id_slot;
+            has_output |= batch.tokens[i].output;
+            if (sid >= 0 && sid < (int32_t) slots.size() &&
+                    std::find(view_slots.begin(), view_slots.end(), sid) == view_slots.end()) {
+                view_slots.push_back(sid);
+            }
+        }
+        if (view_slots.empty() && !slots.empty()) {
+            view_slots.push_back(0);
+        }
+
+        std::vector<server_fsm::u64> view_req_ids;
+        view_req_ids.reserve(view_slots.size());
+        for (int32_t sid : view_slots) {
+            server_fsm::Arrive req;
+            req.request       = step_loop_req_seq++;
+            req.arrival_seq   = req.request;
+            req.named_slot    = sid;
+            req.prompt_tokens = n_tokens;
+            req.max_predict   = 1;
+            req.needs_host    = has_output;
+            req.host_kind     = server_fsm::HostKind::full_logits;
+            req.capability    = server_fsm::CapabilityKind::hot_full_logits;
+            view_req_ids.push_back(req.request);
+            step_loop.post(req);
+        }
+
+        struct view_port final : server_fsm::StepPort {
+            server_context_impl & self;
+            int32_t &             n_batch;
+            int32_t               off;
+            int32_t               n_tokens;
+            uint64_t              trace_id;
+            bool                  has_output;
+            bool                  submitted       = false;
+            bool                  retry           = false;
+            bool                  post_done       = false;
+            bool                  read_released   = false;
+            bool                  retired_posted  = false;
+            bool                  decode_failed   = false;
+            bool                  post_failed     = false;
+            std::string           error_msg;
+            std::vector<server_fsm::StepMember> submitted_members;
+            server_fsm::Turn      active_turn;
+
+            view_port(server_context_impl & s, int32_t & nb, int32_t o, int32_t nt, uint64_t tid, bool ho)
+                : self(s), n_batch(nb), off(o), n_tokens(nt), trace_id(tid), has_output(ho) {}
+
+            void poll_ready_now(server_fsm::EventMailbox &) override {
+                if (self.prompt_cache) {
+                    self.prompt_cache->reap(false);
+                    self.wake_deferred_from_prompt_cache();
+                }
+            }
+
+            bool submit_port_writable() const override {
+                return !submitted;
+            }
+
+            void try_submit(const server_fsm::TrySubmit & submit, const server_fsm::ValueArena & arena, server_fsm::EventMailbox & inbox) override {
+                submitted = true;
+                const auto * first = std::get_if<server_fsm::First>(&submit.one);
+                if (!first) {
+                    return;
+                }
+                active_turn = first->intent.turn;
+                if (const auto * members = arena.get(first->intent.members)) {
+                    submitted_members = *members;
+                }
+
+                bool ok = false;
+                try {
+                    scoped_timer t(self.t_decode, self.n_decode);
+                    common_decode_trace::range trace_dec([&] {
+                        return "stage=decode iteration=" + std::to_string(trace_id) +
+                                " rows=" + std::to_string(n_tokens);
+                    });
+                    // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+
+                    self.batch.render(off, n_tokens);
+                    ok = self.decode(n_batch, off, trace_id);
+#ifdef DEBUG_TIMINGS
+                    llama_synchronize(self.ctx_tgt);
+#endif
+                } catch (const std::exception & e) {
+                    decode_failed = true;
+                    error_msg     = e.what();
+                    const server_fsm::StepId sid{ active_turn.epoch, self.step_loop_step_gen++ };
+                    inbox.post(server_fsm::Issued{ active_turn, sid });
+                    inbox.post(server_fsm::GpuFault{ active_turn, sid, server_fsm::Fault{ 1, -1, 0 } });
+                    inbox.post(server_fsm::Retired{ active_turn, {}, server_fsm::Fault{ 1, -1, 0 } });
+                    retired_posted = true;
+                    return;
+                }
+
+                if (!ok) {
+                    retry = true;
+                    inbox.post(server_fsm::Denied{ active_turn, server_fsm::Busy{}, {} });
+                    return;
+                }
+
+                const server_fsm::StepId sid{ active_turn.epoch, self.step_loop_step_gen++ };
+                inbox.post(server_fsm::Issued{ active_turn, sid });
+
+                if (has_output) {
+                    std::vector<server_fsm::RowMap> maps;
+                    maps.reserve(submitted_members.size());
+                    for (server_fsm::u32 i = 0; i < (server_fsm::u32) submitted_members.size(); ++i) {
+                        const auto & m = submitted_members[i];
+                        maps.push_back(server_fsm::RowMap{
+                            active_turn, sid, m.slot, m.request, 0, i, 1, 0, 0, server_fsm::HostKind::full_logits
+                        });
+                    }
+                    const server_fsm::Read reader{ sid, self.step_loop_read_grant++ };
+                    inbox.post(server_fsm::Products{
+                        active_turn,
+                        sid,
+                        server_fsm::HostRows{ server_fsm::HostKind::full_logits, reader },
+                        self.step_loop.arena().put_row_maps(std::move(maps))
+                    });
+                } else {
+                    inbox.post(server_fsm::StepComputeComplete{ sid, true });
+                }
+            }
+
+            bool dispatch_non_submit(const server_fsm::Command & cmd, const server_fsm::ValueArena & arena, server_fsm::EventMailbox & inbox) override {
+                std::visit([&](const auto & eff) {
+                    using T = std::decay_t<decltype(eff)>;
+                    if constexpr (std::is_same_v<T, server_fsm::Judge>) {
+                        try {
+                            scoped_timer t(self.t_post_decode, self.n_post_decode);
+                            common_decode_trace::range trace_post([&] {
+                                return "stage=post_decode iteration=" + std::to_string(trace_id) +
+                                        " rows=" + std::to_string(n_tokens);
+                            });
+                            self.post_decode(n_tokens, off, trace_id);
+                            post_done = true;
+                        } catch (const std::exception & e) {
+                            post_failed = true;
+                            error_msg   = e.what();
+                            inbox.post(server_fsm::Judged{ eff.turn, eff.from, eff.access, server_fsm::Fault{ 2, -1, 0 } });
+                            inbox.post(server_fsm::Retired{ eff.turn, {}, server_fsm::Fault{ 2, -1, 0 } });
+                            retired_posted = true;
+                            return;
+                        }
+
+                        std::vector<server_fsm::Verdict> verdicts;
+                        if (const auto * jobs = arena.get(eff.jobs)) {
+                            verdicts.reserve(jobs->size());
+                            for (const auto & j : *jobs) {
+                                server_fsm::Verdict v;
+                                v.member              = j.member;
+                                v.next_sampler_txn_id = j.sampler_txn_id + 1;
+                                v.n_accepted_total    = 1;
+                                v.hit_eog             = true;
+                                verdicts.push_back(v);
+                            }
+                        }
+                        inbox.post(server_fsm::Judged{
+                            eff.turn,
+                            eff.from,
+                            eff.access,
+                            self.step_loop.arena().put_verdicts(std::move(verdicts))
+                        });
+                    } else if constexpr (std::is_same_v<T, server_fsm::ReleaseRead>) {
+                        read_released = true;
+                    } else if constexpr (std::is_same_v<T, server_fsm::Resolve>) {
+                        if (!post_done && !decode_failed && !post_failed) {
+                            try {
+                                scoped_timer t(self.t_post_decode, self.n_post_decode);
+                                common_decode_trace::range trace_post([&] {
+                                    return "stage=post_decode iteration=" + std::to_string(trace_id) +
+                                            " rows=" + std::to_string(n_tokens);
+                                });
+                                self.post_decode(n_tokens, off, trace_id);
+                                post_done = true;
+                            } catch (const std::exception & e) {
+                                post_failed = true;
+                                error_msg   = e.what();
+                                inbox.post(server_fsm::Retired{ eff.turn, {}, server_fsm::Fault{ 2, -1, 0 } });
+                                retired_posted = true;
+                                return;
+                            }
+                        }
+                        if (!retired_posted) {
+                            std::vector<server_fsm::MemberEnd> ends;
+                            ends.reserve(submitted_members.size());
+                            for (const auto & m : submitted_members) {
+                                server_fsm::StepAccepted sa;
+                                sa.member          = server_fsm::MemberTag{ m.slot, m.request, eff.turn.step, m.view_rev, m.request_rev };
+                                sa.after.rev       = m.view_rev + 1;
+                                sa.terminal        = true;
+                                sa.terminal_reason = server_fsm::RequestEnd::finished;
+                                ends.emplace_back(sa);
+                            }
+                            inbox.post(server_fsm::Retired{
+                                eff.turn,
+                                self.step_loop.arena().put_member_ends(std::move(ends)),
+                                std::nullopt
+                            });
+                            retired_posted = true;
+                        }
+                    } else if constexpr (std::is_same_v<T, server_fsm::Maintenance>) {
+                        if (const auto * rel = std::get_if<server_fsm::ReleaseSlot>(&eff.op)) {
+                            server_fsm::Slot fresh = rel->release.dst;
+                            fresh.lease_gen++;
+                            server_fsm::CommittedView clean;
+                            clean.rev = rel->certified_rev + 1;
+                            if (rel->why == server_fsm::CloseCause::cancel) {
+                                inbox.post(server_fsm::SlotCancelled{ server_fsm::ReleasedAck{ rel->release, fresh, clean } });
+                            } else {
+                                inbox.post(server_fsm::SlotReleased{ server_fsm::ReleasedAck{ rel->release, fresh, clean } });
+                            }
+                        }
+                    } else if constexpr (
+                            std::is_same_v<T, server_fsm::Emit> ||
+                            std::is_same_v<T, server_fsm::Supply> ||
+                            std::is_same_v<T, server_fsm::TrySubmit>) {
+                        // Emit payloads are delivered by post_decode() in depth-0 compatibility mode.
+                    }
+                }, cmd.effect);
+                return true;
+            }
+        } port(*this, n_batch, off, n_tokens, trace_id, has_output);
+
+        bool retry_cancel_posted = false;
+        for (int guard = 0; guard < 32; ++guard) {
+            const auto outcome = step_loop.tick(port, (server_fsm::u64) ggml_time_us());
+            if (port.retry && !retry_cancel_posted && !step_loop.state().active_turn.active()) {
+                retry_cancel_posted = true;
+                for (server_fsm::u64 rid : view_req_ids) {
+                    step_loop.post(server_fsm::Cancel{ rid });
+                }
+                continue;
+            }
+            if (outcome == server_fsm::TickOutcome::parked_idle || outcome == server_fsm::TickOutcome::shutdown_done) {
+                break;
+            }
+        }
+
+        GGML_ASSERT(!step_loop.state().active_turn.active());
+        GGML_ASSERT(step_loop.state().active_reads.empty());
+        step_loop.gc_quiescent();
+
+        if (port.decode_failed) {
+            SRV_ERR("decode() failed: %s\n", port.error_msg.c_str());
+            abort_all_slots("decode() failed: " + port.error_msg);
+            return reactive_view_result::failed;
+        }
+        if (port.post_failed) {
+            SRV_ERR("post_decode() failed: %s\n", port.error_msg.c_str());
+            abort_all_slots("post_decode() failed: " + port.error_msg);
+            return reactive_view_result::failed;
+        }
+        if (port.retry) {
+            return reactive_view_result::retry;
+        }
+        return reactive_view_result::ok;
+    }
+
     void update_slots() {
         // One server iteration may contain prompt work, retries or several sequence cycles.
         // Do not call it a decode cycle until its recorded phases and rows establish that.
@@ -5670,47 +5995,21 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = prepare_batch_view(off, n_batch);
-            try {
-                scoped_timer t(t_decode, n_decode);
-                common_decode_trace::range trace_dec([&] {
-                    return "stage=decode iteration=" + std::to_string(trace_id) +
-                            " rows=" + std::to_string(n_tokens);
-                });
-                // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
-
-                batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off, trace_id);
-#ifdef DEBUG_TIMINGS
-                llama_synchronize(ctx_tgt);
-#endif
-
-                if (ok) {
+            const auto res = run_reactive_batch_view(n_batch, off, n_tokens, trace_id);
+            switch (res) {
+                case reactive_view_result::ok:
                     // move the head of the batch forward with the number of tokens we just processed
                     off_next = off + n_tokens;
 
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
-                } else {
+                    break;
+                case reactive_view_result::retry:
                     // try again with the updated n_batch
                     continue;
-                }
-            } catch (const std::exception & e) {
-                SRV_ERR("decode() failed: %s\n", e.what());
-                abort_all_slots("decode() failed: " + std::string(e.what()));
-                break; // stop any further processing
-            }
-
-            try {
-                scoped_timer t(t_post_decode, n_post_decode);
-                common_decode_trace::range trace_post([&] {
-                    return "stage=post_decode iteration=" + std::to_string(trace_id) +
-                            " rows=" + std::to_string(n_tokens);
-                });
-                post_decode(n_tokens, off, trace_id);
-            } catch (const std::exception & e) {
-                SRV_ERR("post_decode() failed: %s\n", e.what());
-                abort_all_slots("post_decode() failed: " + std::string(e.what()));
-                break; // stop any further processing
+                case reactive_view_result::failed:
+                    off_next = batch.size();
+                    break;
             }
         }
     }
