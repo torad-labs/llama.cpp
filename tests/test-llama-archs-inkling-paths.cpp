@@ -700,7 +700,7 @@ int test_graph_variants(size_t seed) {
         const auto rows = span(get_tokens(8, 128, seed + seq), 0, seq);
         verify.insert(verify.end(), rows.begin(), rows.end());
     }
-    const auto prefix = span(get_tokens(700, 128, seed + n_verify), 0, n_verify);
+    const auto prefix = span(get_tokens(400, 128, seed + n_verify), 0, n_verify);
     const graph_ledger_snapshot before;
     std::vector<float> first[2];
     bool ok = true;
