@@ -17,6 +17,7 @@ restore logged by the server overlaps it; the two sets are counted apart. A 503 
 A request that streamed tokens and then failed is counted as a failure of a decoding request.
 """
 import argparse
+from contextlib import nullcontext
 import http.client
 import json
 import math
@@ -36,12 +37,14 @@ LINE = re.compile(r"(slot_offload|cache_restore) .*?slot=(-?\d+) tokens=(\d+) by
 
 
 def filler(rng, n_tokens):
+    if n_tokens <= 0:
+        return ""
     out, n = [], 0
     while n < n_tokens:
-        k = rng.randrange(8, 22)
-        s = " ".join(rng.choice(WORDS) for _ in range(k))
+        k = min(rng.randrange(8, 22), max(1, n_tokens - n))
+        s = " ".join(rng.choices(WORDS, k=k))
         out.append(s[0].upper() + s[1:] + ".")
-        n += k
+        n += k + 1
     return " ".join(out)
 
 
@@ -116,20 +119,35 @@ def chat(url, body, timeout):
     return {"status": 200, "error": err, "t_send": t_send, "chunks": chunks, "timings": timings, "text": "".join(text)}
 
 
-def conversation(i, args, url, system, results, t_end, lock):
-    rng = random.Random(args.seed * 7919 + i)
-    size = int(math.exp(rng.uniform(math.log(args.prompt_min), math.log(args.prompt_max))))
+def sampling_params(args, seed_offset=0):
+    return {
+        "temperature": getattr(args, "temperature", 1.0),
+        "top_p": getattr(args, "top_p", 1.0),
+        "top_k": getattr(args, "top_k", 0),
+        "min_p": getattr(args, "min_p", 0.0),
+        "seed": getattr(args, "seed", 42) + seed_offset,
+    }
+
+
+def conversation(i, args, url, system, results, t_end, lock, gate=None):
+    rng = random.Random(getattr(args, "seed", 42) * 7919 + i)
+    if args.prompt_min == args.prompt_max:
+        size = args.prompt_min
+    else:
+        size = int(round(math.exp(rng.uniform(math.log(args.prompt_min), math.log(args.prompt_max)))))
+        size = max(args.prompt_min, min(args.prompt_max, size))
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": f"Conversation {i}. Read this archive, then answer briefly. " + filler(rng, size)
                  + " Summarise the archive in three sentences."}]
     time.sleep(rng.uniform(0, args.start_spread))
     turn, total = 0, 0
     while time.time() < t_end:
-        body = {"model": "default", "messages": messages, "max_tokens": args.max_tokens, "temperature": 0, "stream": True,
-                "timings_per_token": False}
+        body = {"model": "default", "messages": messages, "max_tokens": args.max_tokens,
+                **sampling_params(args, i * 1000 + turn), "stream": True, "timings_per_token": False}
         tries, r = 0, None
         while True:
-            r = chat(url, body, args.timeout)
+            with (gate if gate is not None else nullcontext()):
+                r = chat(url, body, args.timeout)
             if r["status"] == 503 and tries < args.retries:
                 tries += 1
                 time.sleep(float(r.get("retry_after") or 1))
@@ -215,10 +233,13 @@ def summarise(results, events, args):
     return out
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8103")
-    ap.add_argument("--conversations", type=int, default=80)
+    ap.add_argument("--sessions", type=int, default=None,
+                    help="max concurrent active sessions (e.g. 1, 8, 23); sets --conversations when omitted")
+    ap.add_argument("--conversations", type=int, default=None,
+                    help="total virtual conversations (default: --sessions if given, else 80)")
     ap.add_argument("--seconds", type=float, default=900, help="no new turn starts after this")
     ap.add_argument("--system", type=int, default=2000, help="tokens of the shared system prompt")
     ap.add_argument("--prompt-min", type=int, default=2000)
@@ -228,21 +249,42 @@ def main():
     ap.add_argument("--gap-max", type=float, default=200)
     ap.add_argument("--start-spread", type=float, default=120)
     ap.add_argument("--max-tokens", type=int, default=192)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--top-k", type=int, default=0)
+    ap.add_argument("--min-p", type=float, default=0.0)
     ap.add_argument("--retries", type=int, default=20)
     ap.add_argument("--timeout", type=float, default=1800)
-    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--log", help="server log to read offload and restore lines from")
     ap.add_argument("--out", default="")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.sessions is not None and args.sessions < 1:
+        ap.error("--sessions must be at least 1")
+    if args.conversations is None:
+        args.conversations = args.sessions if args.sessions is not None else 80
+    if (args.conversations < 1 or args.prompt_min < 1 or args.prompt_max < args.prompt_min or
+            args.system < 0 or args.grow < 0 or args.max_tokens < 1 or
+            args.gap_min < 0 or args.gap_max < args.gap_min or args.start_spread < 0 or
+            args.seconds <= 0 or args.timeout <= 0 or
+            args.temperature < 0 or not 0.0 < args.top_p <= 1.0 or args.top_k < 0 or not 0.0 <= args.min_p <= 1.0):
+        ap.error("invalid conversation, prompt length, timing, or sampling parameter")
+    return args
+
+
+def main():
+    args = parse_args()
 
     url = urllib.parse.urlparse(args.url)
-    system = "You are a careful assistant working through archives. " + filler(random.Random(99), args.system)
+    sys_body = filler(random.Random(99), args.system)
+    system = "You are a careful assistant working through archives." + (" " + sys_body if sys_body else "")
     tail = Tail(args.log) if args.log else None
     if tail:
         tail.start()
     results, lock = [], threading.Lock()
+    gate = threading.Semaphore(args.sessions) if (args.sessions is not None and args.conversations > args.sessions) else None
     t_end = time.time() + args.seconds
-    threads = [threading.Thread(target=conversation, args=(i, args, url, system, results, t_end, lock), daemon=True)
+    threads = [threading.Thread(target=conversation, args=(i, args, url, system, results, t_end, lock, gate), daemon=True)
                for i in range(args.conversations)]
     for t in threads:
         t.start()

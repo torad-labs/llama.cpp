@@ -206,12 +206,20 @@ def chat(args, folder):
 
 
 def balanced(args, folder):
-    gate = threading.Barrier(SLOTS)
+    sessions = getattr(args, "sessions", SLOTS)
+    temperature = getattr(args, "temperature", 1.0)
+    top_p = getattr(args, "top_p", 1.0)
+    top_k = getattr(args, "top_k", 0)
+    min_p = getattr(args, "min_p", 0.0)
+    seed = getattr(args, "seed", 42)
+    gate = threading.Barrier(sessions)
+
     def client(slot):
         # Identical lengths, distinct first tokens and fixed slots make repeated routes comparable.
         vocab = args.vocab
         prompt = [vocab[slot % len(vocab)]] + [vocab[(slot + n * 7) % len(vocab)] for n in range(127)]
-        body = dict(prompt=prompt, id_slot=slot, temperature=0, cache_prompt=False, ignore_eos=True,
+        body = dict(prompt=prompt, id_slot=slot, temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+                    seed=seed + slot, cache_prompt=False, ignore_eos=True,
                     n_predict=args.balanced_tokens, stream=True, return_tokens=True)
         gate.wait(timeout=30)
         start = time.monotonic()
@@ -225,13 +233,16 @@ def balanced(args, folder):
         return row
 
     start = time.monotonic()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=SLOTS) as pool:
-        rows = list(pool.map(client, range(SLOTS)))
-    seconds = time.monotonic() - start
+    with concurrent.futures.ThreadPoolExecutor(max_workers=sessions) as pool:
+        rows = list(pool.map(client, range(sessions)))
+    seconds = max(time.monotonic() - start, 1e-9)
     common = glm_measure.common_decode_window(rows)
     return {"passed": common["available"] and all(x["tokens"] > 0 for x in common["streams"]),
-            "sessions": SLOTS, "common_decode": common, "wall_tokens_per_second": SLOTS * args.balanced_tokens / seconds,
-            "median_ttft_ms": statistics.median(x["ttft_ms"] for x in rows), "max_ttft_ms": max(x["ttft_ms"] for x in rows),
+            "sessions": sessions, "temperature": temperature, "top_p": top_p, "top_k": top_k,
+            "min_p": min_p, "seed": seed, "common_decode": common,
+            "wall_tokens_per_second": sessions * args.balanced_tokens / seconds,
+            "median_ttft_ms": statistics.median(x["ttft_ms"] for x in rows),
+            "max_ttft_ms": max(x["ttft_ms"] for x in rows),
             "tokens_by_slot": [x["token_ids"] for x in rows]}
 
 
@@ -272,12 +283,16 @@ def workload(args, folder, phase):
     if phase == "balanced":
         return balanced(args, folder)
     if phase == "long":
-        options = SimpleNamespace(**vars(args), sessions=SLOTS, peer_prompt=128, warm_chunks=16, check_restore=False)
+        sessions = getattr(args, "sessions", SLOTS)
+        peer_prompt = getattr(args, "peer_prompt", 128)
+        options = SimpleNamespace(**{**vars(args), "sessions": sessions, "peer_prompt": peer_prompt,
+                                     "warm_chunks": 16, "check_restore": False})
         result = mixed_prefill.measure(options, archive_prompt(args))
         answer = result["reader_text"].upper()
         found = re.search(FACTS[0] + r"\b.{0,80}?\b" + FACTS[1], answer, re.S)
-        result.update(retrieval_correct=bool(found), passed=bool(found) and result["peers_spanning_reader"] == SLOTS - 1
-                      and all(p["tokens_during_reader"] > 0 for p in result["peers"]))
+        peers_ok = (result["peers_spanning_reader"] == sessions - 1
+                    and all(p["tokens_during_reader"] > 0 for p in result["peers"]))
+        result.update(retrieval_correct=bool(found), passed=bool(found) and peers_ok)
         return result
     # Keep the exact prefix, four-slot displacement order and tokenizer vocabulary of the standalone probe.
     vocab = tokenize(args.url, " red blue green sky water cloud earth rain")
@@ -382,6 +397,8 @@ def launch_plan(args, route):
         options.append("--sort-expert-rows" if args.sort_expert_rows else "--no-sort-expert-rows")
     if args.mean_mask_decode is not None:
         options.append("--mean-mask-decode" if args.mean_mask_decode else "--no-mean-mask-decode")
+    if getattr(args, "draft_sampling", None) is not None:
+        options += ["--draft-sampling", args.draft_sampling]
     if args.text_only:
         options += ["--text-only"]
     argv, settings = serve.make_plan(serve.arguments(options))
@@ -421,8 +438,10 @@ def identity(args, plan):
             "model_manifest_sha256": glm_measure.artifact_digest(args.sha256_manifest) if args.sha256_manifest else None,
             "git_head": head.lower(), "working_source_bundle_sha256": source_digest.lower() if source_digest else None,
             "launch": {r: launch_plan(args, r) for r in ROUTES},
-            "workload": {k: getattr(args, k) for k in ("reader_tokens", "reader_output_tokens", "peer_tokens",
-                                                        "balanced_tokens", "chat_budget", "logprob_tolerance")}}
+            "workload": {k: getattr(args, k) for k in ("sessions", "reader_tokens", "reader_output_tokens",
+                                                       "peer_prompt", "peer_tokens", "balanced_tokens",
+                                                       "chat_budget", "temperature", "top_p", "top_k",
+                                                       "min_p", "seed", "draft_sampling", "logprob_tolerance")}}
 
 
 def check_hashes(args, ident):
@@ -439,25 +458,53 @@ def check_hashes(args, ident):
             raise ValueError("missing or mismatched GGUF checksum: " + str(path))
 
 
-def compare(records):
+def compare(records, temperature=None):
     rows = {}
     for route, phases in records.items():
         metrics = {}
+        validity = {}
         if "balanced" in phases:
-            metrics["balanced_decode_tps"] = phases["balanced"]["common_decode"]["tokens_per_second"]
+            b = phases["balanced"]
+            metrics["balanced_decode_tps"] = b["common_decode"]["tokens_per_second"]
+            if b.get("wall_tokens_per_second") is not None:
+                metrics["balanced_wall_tps"] = b["wall_tokens_per_second"]
+            if b.get("median_ttft_ms") is not None:
+                metrics["balanced_median_ttft_ms"] = b["median_ttft_ms"]
+            if b.get("max_ttft_ms") is not None:
+                metrics["balanced_max_ttft_ms"] = b["max_ttft_ms"]
+            slots = b.get("tokens_by_slot") or []
+            validity["balanced"] = {
+                "passed": bool(b.get("passed", True)),
+                "sessions": b.get("sessions", len(slots)),
+                "all_streams_non_empty": bool(slots) and all(len(t) > 0 for t in slots),
+            }
         if "long" in phases:
             q = phases["long"]
-            metrics.update(reader_ttft_ms=q["reader_ttft_ms"], peer_aggregate_tps=q["reader_aggregate_peer_tokens_per_second"],
+            metrics.update(reader_ttft_ms=q["reader_ttft_ms"],
+                           peer_aggregate_tps=q["reader_aggregate_peer_tokens_per_second"],
                            peer_p95_gap_ms=q["overlapping_delivery_gaps"]["p95_ms"])
-        rows[route] = {"metrics": metrics}
+            validity["long"] = {
+                "passed": bool(q.get("passed", True)),
+                "retrieval_correct": bool(q.get("retrieval_correct", False)),
+                "sessions": q.get("sessions"),
+            }
+        rows[route] = {"metrics": metrics, "structural_validity": validity}
     for route, row in rows.items():
         row["ratio_to_host"] = {k: v / rows["host"]["metrics"][k] for k, v in row["metrics"].items()
                                 if v is not None and rows.get("host", {}).get("metrics", {}).get(k)}
         if "balanced" in records[route] and "balanced" in records.get("host", {}):
-            baseline = records["host"]["balanced"]["tokens_by_slot"]
-            candidate = records[route]["balanced"]["tokens_by_slot"]
-            row["first_different_decode_position_by_slot"] = [
-                next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), None) for a, b in zip(baseline, candidate)]
+            if temperature is not None:
+                eff_temp = float(temperature)
+            else:
+                eff_temp = max(float(records["host"]["balanced"].get("temperature", 0.0)),
+                               float(records[route]["balanced"].get("temperature", 0.0)))
+            if eff_temp > 0:
+                row["greedy_token_comparison_skipped"] = True
+            else:
+                baseline = records["host"]["balanced"]["tokens_by_slot"]
+                candidate = records[route]["balanced"]["tokens_by_slot"]
+                row["first_different_decode_position_by_slot"] = [
+                    next((i for i, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), None) for a, b in zip(baseline, candidate)]
         if "restore" in records[route] and "restore" in records.get("host", {}):
             baseline, candidate = records["host"]["restore"], records[route]["restore"]
             arms = {}
@@ -495,7 +542,11 @@ def supervise(args):
     plans = {r: launch_plan(args, r) for r in args.routes}
     args.alias = plans[args.routes[0]]["argv"][plans[args.routes[0]]["argv"].index("--alias") + 1]
     if args.dry_run:
-        print(json.dumps({"routes": plans, "phases": args.phases, "sessions": SLOTS, "cold_reader": READER,
+        print(json.dumps({"routes": plans, "phases": args.phases, "sessions": args.sessions,
+                          "cold_reader": args.reader_tokens, "peer_prompt": args.peer_prompt,
+                          "sampling": {"temperature": args.temperature, "top_p": args.top_p,
+                                       "top_k": args.top_k, "min_p": args.min_p, "seed": args.seed},
+                          "draft_sampling": args.draft_sampling,
                           "reader_outputs": args.reader_output_tokens, "deadline_seconds": args.seconds}, indent=2))
         return 0
     out = args.out.resolve()
@@ -552,8 +603,10 @@ def supervise(args):
                     work = folder / phase
                     work.mkdir()
                     save(work / "arguments.json", {k: v for k, v in vars(args).items()
-                         if k in ("port", "alias", "reader_tokens", "reader_output_tokens", "peer_tokens", "balanced_tokens",
-                                  "chat_budget", "timeout", "logprob_tolerance", "restore_reference_dir")})
+                         if k in ("port", "alias", "sessions", "reader_tokens", "reader_output_tokens",
+                                  "peer_prompt", "peer_tokens", "balanced_tokens", "chat_budget",
+                                  "temperature", "top_p", "top_k", "min_p", "seed",
+                                  "timeout", "logprob_tolerance", "restore_reference_dir")})
                     print(f"{route} {phase}: {work}", flush=True)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -573,8 +626,8 @@ def supervise(args):
                         with (folder / "server.log").open("rb") as serverlog:
                             serverlog.seek(offset)
                             stage_log = serverlog.read().decode(errors="replace")
-                        writes = [l for l in stage_log.splitlines() if f"cache_save reason=saved slot=0 tokens={READER} bytes=" in l]
-                        loads = [l for l in stage_log.splitlines() if f"cache_restore reason=restored slot=1 tokens={READER} bytes=" in l]
+                        writes = [l for l in stage_log.splitlines() if f"cache_save reason=saved slot=0 tokens={args.reader_tokens} bytes=" in l]
+                        loads = [l for l in stage_log.splitlines() if f"cache_restore reason=restored slot=1 tokens={args.reader_tokens} bytes=" in l]
                         result["ram_transfer_log"] = {"saves": writes, "restores": loads}
                         result["passed"] &= bool(writes and loads)
                         save(result_file, result)
@@ -583,7 +636,7 @@ def supervise(args):
                     ref = out / route / (phase + ".done.json")
                     save(ref, str(result_file.relative_to(out)))
                     records[route][phase] = result
-                    save(out / "comparison.json", compare(records))
+                    save(out / "comparison.json", compare(records, temperature=args.temperature))
                     backup(out, args.backup_dir)
             finally:
                 glm_measure.terminate(proc)
@@ -591,12 +644,7 @@ def supervise(args):
     return 0
 
 
-def main():
-    if sys.argv[1:2] == ["_worker"]:
-        phase, folder = sys.argv[2], Path(sys.argv[3])
-        args = SimpleNamespace(**json.loads((folder / "arguments.json").read_text()))
-        save(folder / "result.json", workload(args, folder, phase))
-        return 0
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True, help="fresh result folder on persistent storage")
     p.add_argument("--backup-dir", type=Path, help="copy reports and logs into this second mounted directory after each stage")
@@ -620,6 +668,7 @@ def main():
     p.add_argument("--bucket-prefill-kv", action=argparse.BooleanOptionalAction, help="override global F16 prefill buckets on selected routes")
     p.add_argument("--stable-prefill", action=argparse.BooleanOptionalAction, help="override FP32 relative-attention prefill on selected routes")
     p.add_argument("--sort-expert-rows", action=argparse.BooleanOptionalAction, help="override 23-row expert sorting on selected routes")
+    p.add_argument("--draft-sampling", choices=["greedy", "probabilistic"], help="draft sampling mode forwarded to serve.py")
     p.add_argument("--sha256-manifest", type=Path, help="verify every GGUF against sha256sum entries relative to this manifest")
     p.add_argument("--source-head", help="full Git revision used for an exported checkout without .git")
     p.add_argument("--source-bundle", type=Path, help="hash the deployed source archive or source checksum manifest")
@@ -634,19 +683,39 @@ def main():
     p.add_argument("--seconds", type=int, default=14400, help="wall time for preflight and all routes, followed by cleanup")
     p.add_argument("--startup-timeout", type=int, default=900)
     p.add_argument("--timeout", type=int, default=3600, help="maximum idle HTTP seconds, also bounded by total wall time")
-    p.set_defaults(reader_tokens=READER)
+    p.add_argument("--sessions", type=int, default=SLOTS, help=f"concurrent clients for balanced and long phases, 1..{SLOTS} (default: {SLOTS})")
+    p.add_argument("--reader-tokens", type=int, default=READER, help=f"cold reader input tokens for long and restore phases (default: {READER})")
     p.add_argument("--reader-output-tokens", type=int, default=64, help="64 for retrieval; 32768 also fills the 294912-token slot")
+    p.add_argument("--peer-prompt", type=int, default=128, help="input tokens per peer client in long phase (default: 128)")
     p.add_argument("--peer-tokens", type=int, default=32768)
     p.add_argument("--balanced-tokens", type=int, default=128)
     p.add_argument("--chat-budget", type=int, default=2048)
+    p.add_argument("--temperature", type=float, default=1.0, help="sampling temperature for balanced and long phases (default: 1.0; 0 for greedy)")
+    p.add_argument("--top-p", type=float, default=1.0, help="top-p for balanced and long phases (default: 1.0)")
+    p.add_argument("--top-k", type=int, default=0, help="top-k for balanced and long phases (default: 0)")
+    p.add_argument("--min-p", type=float, default=0.0, help="min-p for balanced and long phases (default: 0.0)")
+    p.add_argument("--seed", type=int, default=42, help="base RNG seed for balanced and long phases (default: 42)")
     p.add_argument("--restore-reference-dir", help="shared local directory for a temporary same-slot reference snapshot (about 8.5 GiB at 262144 tokens)")
     p.add_argument("--logprob-tolerance", type=float, default=1e-4, help="maximum restored vs resident top-32 logprob difference")
-    args = p.parse_args()
-    if (not 1 <= args.reader_output_tokens <= serve.CODING_SLOT_CONTEXT - READER or
+    args = p.parse_args(argv)
+    if (not 1 <= args.sessions <= SLOTS or not 1 <= args.reader_tokens < serve.CODING_SLOT_CONTEXT or
+            not 1 <= args.reader_output_tokens <= serve.CODING_SLOT_CONTEXT - args.reader_tokens or
+            not 1 <= args.peer_prompt < serve.CODING_SLOT_CONTEXT or
             min(args.seconds, args.startup_timeout, args.timeout, args.chat_budget) < 1 or
             args.peer_tokens <= 16 or args.balanced_tokens < 2 or args.cache_ram is not None and (args.cache_ram == 0 or args.cache_ram < -1) or
+            args.temperature < 0 or not 0.0 < args.top_p <= 1.0 or args.top_k < 0 or not 0.0 <= args.min_p <= 1.0 or
             not 0 <= args.logprob_tolerance < float("inf")):
-        p.error("invalid token, timeout, cache or logprob limit")
+        p.error("invalid token, session, sampling, timeout, cache or logprob limit")
+    return args
+
+
+def main():
+    if sys.argv[1:2] == ["_worker"]:
+        phase, folder = sys.argv[2], Path(sys.argv[3])
+        args = SimpleNamespace(**json.loads((folder / "arguments.json").read_text()))
+        save(folder / "result.json", workload(args, folder, phase))
+        return 0
+    args = parse_args()
     if args.restore_reference_dir:
         args.restore_reference_dir = str(Path(args.restore_reference_dir).resolve())
         if not args.dry_run:

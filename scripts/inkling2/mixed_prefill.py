@@ -21,9 +21,19 @@ def post(url, route, body, timeout):
     return urllib.request.urlopen(request, timeout=timeout)
 
 
-def stream(args, prompt, predict, on_delivery, capture_text=False):
+def sampling_params(args, seed_offset=0):
+    return {
+        "temperature": getattr(args, "temperature", 1.0),
+        "top_p": getattr(args, "top_p", 1.0),
+        "top_k": getattr(args, "top_k", 0),
+        "min_p": getattr(args, "min_p", 0.0),
+        "seed": getattr(args, "seed", 42) + seed_offset,
+    }
+
+
+def stream(args, prompt, predict, on_delivery, capture_text=False, seed_offset=0):
     body = {"prompt": prompt, "n_predict": predict, "stream": True, "return_tokens": True,
-            "cache_prompt": False, "ignore_eos": True, "temperature": 0}
+            "cache_prompt": False, "ignore_eos": True, **sampling_params(args, seed_offset)}
     text = []
     with post(args.url, "/completion", body, args.timeout) as response:
         for line in response:
@@ -150,45 +160,57 @@ def measure(args, reader_prompt=None):
             return stop.is_set()
 
         try:
-            stream(args, random.Random(2 + index).choices(vocab, k=args.peer_prompt), args.peer_tokens, record)
+            stream(args, random.Random(2 + index).choices(vocab, k=args.peer_prompt), args.peer_tokens,
+                   record, seed_offset=1 + index)
         finally:
             ready.put((index, "finished"))
         return arrivals
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.sessions - 1) as pool:
-        peers = [pool.submit(peer, i) for i in range(args.sessions - 1)]
-        first = []
-        try:
-            for phase in ("first", "warm"):
-                for _ in peers:
-                    index, state = ready.get(timeout=args.timeout)
-                    if state != phase:
-                        peers[index].result()
-                        raise RuntimeError(f"peer {index} finished during warmup, increase --peer-tokens")
-                if phase == "first":
-                    baseline_start = time.monotonic()
-                    all_streaming.set()
-            start = time.monotonic()
-            start_epoch = time.time()
+    first = []
+    baseline_start = None
 
-            def reader_first(now, _count):
-                if not first:
-                    first.append(now)
-                    stop.set()
-                return False
-
-            completion = stream(args, reader_prompt, args.reader_output_tokens, reader_first, capture_text)
-            if not first:
-                raise RuntimeError("reader produced no token")
-            timing = completion["timings"]
-            if completion["truncated"] or timing["prompt_n"] != len(reader_prompt) or timing["cache_n"] != 0:
-                raise RuntimeError(f"cold reader expected {len(reader_prompt)} tokens, evaluated {timing['prompt_n']}, "
-                                   f"cached {timing['cache_n']}, truncated {completion['truncated']}")
-            if timing["predicted_n"] != args.reader_output_tokens:
-                raise RuntimeError(f"reader generated {timing['predicted_n']} of {args.reader_output_tokens} requested tokens")
-        finally:
+    def reader_first(now, _count):
+        if not first:
+            first.append(now)
             stop.set()
-        rows = [p.result() for p in peers]
+        return False
+
+    def run_reader():
+        completion = stream(args, reader_prompt, args.reader_output_tokens, reader_first, capture_text)
+        if not first:
+            raise RuntimeError("reader produced no token")
+        timing = completion["timings"]
+        if completion["truncated"] or timing["prompt_n"] != len(reader_prompt) or timing["cache_n"] != 0:
+            raise RuntimeError(f"cold reader expected {len(reader_prompt)} tokens, evaluated {timing['prompt_n']}, "
+                               f"cached {timing['cache_n']}, truncated {completion['truncated']}")
+        if timing["predicted_n"] != args.reader_output_tokens:
+            raise RuntimeError(f"reader generated {timing['predicted_n']} of {args.reader_output_tokens} requested tokens")
+        return completion, timing
+
+    if args.sessions == 1:
+        start = time.monotonic()
+        start_epoch = time.time()
+        completion, timing = run_reader()
+        rows = []
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.sessions - 1) as pool:
+            peers = [pool.submit(peer, i) for i in range(args.sessions - 1)]
+            try:
+                for phase in ("first", "warm"):
+                    for _ in peers:
+                        index, state = ready.get(timeout=args.timeout)
+                        if state != phase:
+                            peers[index].result()
+                            raise RuntimeError(f"peer {index} finished during warmup, increase --peer-tokens")
+                    if phase == "first":
+                        baseline_start = time.monotonic()
+                        all_streaming.set()
+                start = time.monotonic()
+                start_epoch = time.time()
+                completion, timing = run_reader()
+            finally:
+                stop.set()
+            rows = [p.result() for p in peers]
 
     end = first[0]
     sessions = []
@@ -197,7 +219,7 @@ def measure(args, reader_prompt=None):
     for row in rows:
         warm = [(t, n) for t, n in row if baseline_start <= t <= start]
         before = [b - a for (a, _), (b, _) in zip(warm, warm[1:])]
-        warm_rates.append(sum(n for _, n in warm) / (start - baseline_start))
+        warm_rates.append(sum(n for _, n in warm) / max(start - baseline_start, 1e-9))
         intervals = [(a, b) for (a, _), (b, _) in zip(row, row[1:]) if a < end and b > start]
         during = [b - a for a, b in intervals]
         observed = gaps(during)
@@ -208,16 +230,16 @@ def measure(args, reader_prompt=None):
         delivered = sum(n for t, n in row if start < t <= end)
         sessions.append({"spans_reader": row[0][0] <= start and row[-1][0] >= end,
                          "tokens_during_reader": delivered, "before": gaps(before), "overlapping": observed})
-    seconds = end - start
-    result = {"sessions": args.sessions, "reader_input_tokens": len(reader_prompt),
+    seconds = max(end - start, 1e-9)
+    result = {"sessions": args.sessions, "sampling": sampling_params(args), "reader_input_tokens": len(reader_prompt),
             "reader_evaluated_tokens": timing["prompt_n"], "reader_cached_tokens": timing["cache_n"],
             "reader_generated_tokens": timing["predicted_n"],
-            "reader_ttft_ms": seconds * 1000,
+            "reader_ttft_ms": (end - start) * 1000,
             "reader_start_monotonic_s": start, "reader_start_epoch_s": start_epoch,
             "peers_spanning_reader": sum(p["spans_reader"] for p in sessions),
-            "warm_median_peer_tokens_per_second": statistics.median(warm_rates),
-            "reader_median_peer_tokens_per_second": statistics.median(p["tokens_during_reader"] / seconds for p in sessions),
-            "reader_aggregate_peer_tokens_per_second": sum(p["tokens_during_reader"] for p in sessions) / seconds,
+            "warm_median_peer_tokens_per_second": statistics.median(warm_rates) if warm_rates else None,
+            "reader_median_peer_tokens_per_second": statistics.median(p["tokens_during_reader"] / seconds for p in sessions) if sessions else None,
+            "reader_aggregate_peer_tokens_per_second": (sum(p["tokens_during_reader"] for p in sessions) / seconds) if sessions else None,
             "overlapping_delivery_gaps": gaps(overlap_gaps), "peers": sessions}
     if capture_text:
         result["reader_text"] = completion["delivered_text"]
@@ -237,14 +259,20 @@ def main():
     parser.add_argument("--peer-prompt", type=int, default=128)
     parser.add_argument("--peer-tokens", type=int, default=4096, help="maximum tokens per stream")
     parser.add_argument("--warm-chunks", type=int, default=16)
+    parser.add_argument("--temperature", type=float, default=1.0, help="sampling temperature for streaming clients (default: 1.0)")
+    parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--top-k", type=int, default=0)
+    parser.add_argument("--min-p", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--check-restore", action="store_true",
                         help="also compare RAM takeover, resident continuation and cold prefill on four slots")
     parser.add_argument("--restore-reference-dir", help="same directory as the local server's --slot-save-path for a temporary reference snapshot")
     parser.add_argument("--timeout", type=float, default=600)
     args = parser.parse_args()
-    if (args.sessions < 2 or min(args.reader_tokens, args.reader_output_tokens, args.peer_prompt, args.peer_tokens) < 1 or
-            not 2 <= args.warm_chunks < args.peer_tokens or args.timeout <= 0):
-        parser.error("use at least two sessions, positive lengths and timeout, and 2 <= warm-chunks < peer-tokens")
+    if (args.sessions < 1 or min(args.reader_tokens, args.reader_output_tokens, args.peer_prompt, args.peer_tokens) < 1 or
+            (args.sessions > 1 and not 2 <= args.warm_chunks < args.peer_tokens) or args.timeout <= 0 or
+            args.temperature < 0 or not 0.0 < args.top_p <= 1.0 or args.top_k < 0 or not 0.0 <= args.min_p <= 1.0):
+        parser.error("use at least one session, positive lengths and timeout, valid sampling params, and 2 <= warm-chunks < peer-tokens when sessions > 1")
     if args.check_restore and args.sessions < 4:
         parser.error("--check-restore needs at least four slots")
     result = measure(args)

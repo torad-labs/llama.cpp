@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Parallel long-context multi-turn decode benchmark for llama-server.
+
+Supports both:
+  - Shared repo prefix + unique per-session code (--shared-k 240 --unique-k 4):
+    Prefills session 0 first so the shared repo KV prefix is cached once, then
+    waves all N sessions concurrently (exercising --prefix-copy across all N
+    slots + unique per-session KV) before running Turn 1 concurrent decode at
+    full context across all N slots.
+  - Pure unique context (--shared-k 0 --unique-k 250):
+    Zero prefix sharing; every session prefills 100% unique code tokens.
+  - Multi-point sweeps over --levels (e.g. 1,8,23) and --contexts (e.g. 64,128,240).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import re
+import statistics
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+CODE_BLOCK = (
+    "def process_shard_batch(records, shard_id, epoch, threshold=0.85):\n"
+    "    totals = {'accepted': 0, 'rejected': 0, 'checksum': 0}\n"
+    "    for idx, rec in enumerate(records):\n"
+    "        score = (rec['weight'] * ((idx + shard_id + epoch) % 97)) / 100.0\n"
+    "        if score >= threshold:\n"
+    "            totals['accepted'] += 1\n"
+    "            totals['checksum'] ^= (rec['id'] * 2654435761) & 0xFFFFFFFF\n"
+    "        else:\n"
+    "            totals['rejected'] += 1\n"
+    "    return totals\n\n"
+)
+
+SPEC_METRIC_NAMES = ("draft_tokens", "accepted_tokens", "drafts")
+SPEC_PER_POS_RE = re.compile(
+    r'^llamacpp:spec_decode_num_accepted_tokens_per_pos_total\{[^}]*position="(\d+)"[^}]*\}\s+(\S+)$',
+    re.MULTILINE,
+)
+
+
+def pct(vals: list[float], p: float) -> float:
+    if not vals:
+        return 0.0
+    ordered = sorted(vals)
+    idx = min(len(ordered) - 1, max(0, int(math.ceil(p / 100.0 * len(ordered))) - 1))
+    return ordered[idx]
+
+
+def parse_int_list(spec: str, name: str, minimum: int = 1) -> list[int]:
+    values = []
+    for raw in spec.split(","):
+        token = raw.strip()
+        if not token:
+            raise ValueError(f"{name} has an empty entry")
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise ValueError(f"{name} entry {token!r} is not an integer") from exc
+        if value < minimum:
+            raise ValueError(f"{name} entry {value} must be >= {minimum}")
+        values.append(value)
+    if not values:
+        raise ValueError(f"{name} must contain at least one value")
+    return values
+
+
+def build_sweep_plan(concurrency: int, shared_k: int, unique_k: int,
+                     levels: str | None = None, contexts: str | None = None) -> list[dict]:
+    level_list = parse_int_list(levels, "--levels", minimum=1) if levels else [concurrency]
+    if contexts:
+        ctx_list = parse_int_list(contexts, "--contexts", minimum=1)
+        ctx_pairs = []
+        for ctx_k in ctx_list:
+            if shared_k == 0:
+                ctx_pairs.append((0, ctx_k))
+            elif ctx_k > unique_k:
+                ctx_pairs.append((ctx_k - unique_k, unique_k))
+            else:
+                ctx_pairs.append((0, ctx_k))
+    else:
+        ctx_pairs = [(shared_k, unique_k)]
+
+    plan = []
+    for pt_shared, pt_unique in ctx_pairs:
+        for lvl in level_list:
+            plan.append({
+                "concurrency": lvl,
+                "context_k": pt_shared + pt_unique,
+                "shared_k": pt_shared,
+                "unique_k": pt_unique,
+            })
+    return plan
+
+
+def make_code_blob(tag: str, approx_tokens: int) -> str:
+    if approx_tokens <= 0:
+        return ""
+    # Calibrated on Inkling 2 tokenizer: ~2.45 chars/token for this Python block.
+    target_chars = int(approx_tokens * 2.45)
+    parts = [f"# Repository module snapshot ({tag})\n"]
+    cur = len(parts[0])
+    block_id = 0
+    while cur < target_chars:
+        chunk = (
+            f"# File src/{tag}/module_{block_id:04d}.py (rev {block_id})\n"
+            + CODE_BLOCK.replace("process_shard_batch", f"process_{tag}_{block_id}")
+        )
+        parts.append(chunk)
+        cur += len(chunk)
+        block_id += 1
+    return "".join(parts)
+
+
+def parse_spec_metrics(metrics_text: str) -> dict | None:
+    values = {}
+    for name in SPEC_METRIC_NAMES:
+        m = re.search(rf"^llamacpp:spec_decode_num_{name}_total\s+(\S+)$", metrics_text, re.MULTILINE)
+        if m is None:
+            return None
+        values[name] = float(m.group(1))
+    per_pos = {int(pos): float(val) for pos, val in SPEC_PER_POS_RE.findall(metrics_text)}
+    values["accepted_per_pos"] = per_pos
+    return values
+
+
+def scrape_spec_metrics(url: str, timeout: float = 15.0) -> dict | None:
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/metrics", timeout=timeout) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+    except (OSError, urllib.error.URLError):
+        return None
+    return parse_spec_metrics(body)
+
+
+def diff_spec_metrics(before: dict | None, after: dict | None) -> dict | None:
+    if before is None or after is None:
+        return None
+    draft_tokens = max(0.0, after["draft_tokens"] - before["draft_tokens"])
+    accepted_tokens = max(0.0, after["accepted_tokens"] - before["accepted_tokens"])
+    drafts = max(0.0, after["drafts"] - before["drafts"])
+    before_pos = before.get("accepted_per_pos") or {}
+    after_pos = after.get("accepted_per_pos") or {}
+    per_pos = {
+        str(pos): round(max(0.0, after_pos[pos] - before_pos.get(pos, 0.0)), 1)
+        for pos in sorted(after_pos)
+    }
+    return {
+        "draft_tokens": round(draft_tokens, 1),
+        "accepted_tokens": round(accepted_tokens, 1),
+        "drafts": round(drafts, 1),
+        "accept_rate": round(accepted_tokens / draft_tokens, 4) if draft_tokens > 0 else None,
+        "accept_len": round(1.0 + accepted_tokens / drafts, 4) if drafts > 0 else None,
+        "accepted_per_pos": per_pos,
+    }
+
+
+def build_chat_payload(model: str, messages: list[dict], max_tokens: int,
+                       temperature: float = 1.0, top_p: float = 1.0,
+                       top_k: int = 0, min_p: float = 0.0, seed: int = 42) -> dict:
+    return {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": top_k,
+        "min_p": min_p,
+        "seed": seed,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+
+def build_assistant_turn(result: dict) -> dict:
+    """Reconstruct the full Turn 0 assistant message so Turn 1 preserves KV prefix caching."""
+    content = result.get("assistant_text") or ""
+    reasoning = result.get("assistant_reasoning") or ""
+    if reasoning:
+        return {"role": "assistant", "content": content, "reasoning_content": reasoning}
+    return {"role": "assistant", "content": content or "Understood."}
+
+
+def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
+                temperature: float = 1.0, top_p: float = 1.0, top_k: int = 0,
+                min_p: float = 0.0, seed: int = 42) -> dict:
+    body = json.dumps(build_chat_payload(
+        model, messages, max_tokens,
+        temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, seed=seed,
+    )).encode("utf-8")
+    req = urllib.request.Request(
+        url.rstrip("/") + "/v1/chat/completions",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    t_first = None
+    chunk_ts = []
+    content_chunks = []
+    reasoning_chunks = []
+    usage = {}
+    timings = {}
+    with urllib.request.urlopen(req, timeout=1800) as resp:
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            payload = line[6:]
+            if payload == "[DONE]":
+                break
+            obj = json.loads(payload)
+            if "usage" in obj and obj["usage"]:
+                usage = obj["usage"]
+            if "timings" in obj and obj["timings"]:
+                timings = obj["timings"]
+            choices = obj.get("choices") or []
+            if choices:
+                delta = choices[0].get("delta") or {}
+                content_piece = delta.get("content") or ""
+                reasoning_piece = delta.get("reasoning_content") or ""
+                if content_piece or reasoning_piece:
+                    now = time.monotonic()
+                    if t_first is None:
+                        t_first = now
+                    chunk_ts.append(now)
+                    if content_piece:
+                        content_chunks.append(content_piece)
+                    if reasoning_piece:
+                        reasoning_chunks.append(reasoning_piece)
+    t1 = time.monotonic()
+    assistant_text = "".join(content_chunks)
+    assistant_reasoning = "".join(reasoning_chunks)
+    itls_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
+    pred_n = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
+    prompt_n = int(timings.get("prompt_n") or 0)
+    cache_n = int(timings.get("cache_n") or 0)
+    pred_ms = float(timings.get("predicted_ms") or 0.0)
+    prompt_ms = float(timings.get("prompt_ms") or 0.0)
+    ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
+    decode_s = (t1 - t_first) if t_first is not None else max(t1 - t0, 1e-6)
+    stream_tok_s = pred_n / decode_s if (pred_n > 0 and decode_s > 0) else 0.0
+    display_text = assistant_text or assistant_reasoning
+    return {
+        "wall_s": round(t1 - t0, 3),
+        "ttft_ms": round(ttft_ms, 1),
+        "prompt_n": prompt_n,
+        "cache_n": cache_n,
+        "total_ctx_n": prompt_n + cache_n,
+        "predicted_n": pred_n,
+        "prompt_ms": round(prompt_ms, 1),
+        "predicted_ms": round(pred_ms, 1),
+        "stream_tok_s": round(stream_tok_s, 2),
+        "itl_p50_ms": round(pct(itls_ms, 50), 2),
+        "itl_p95_ms": round(pct(itls_ms, 95), 2),
+        "itl_p99_ms": round(pct(itls_ms, 99), 2),
+        "max_gap_ms": round(max(itls_ms), 2) if itls_ms else 0.0,
+        "assistant_text": assistant_text,
+        "assistant_reasoning": assistant_reasoning,
+        "text_tail": display_text[-80:],
+        "_itls_ms": itls_ms,
+    }
+
+
+def run_wave(url: str, model: str, convs: list[list[dict]], max_tokens: int,
+             temperature: float = 1.0, top_p: float = 1.0, top_k: int = 0,
+             min_p: float = 0.0, seed: int = 42, seed_stride: int = 100) -> tuple[float, list[dict]]:
+    t0 = time.monotonic()
+    results = [None] * len(convs)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(convs)) as ex:
+        futs = {
+            ex.submit(
+                stream_chat, url, model, msgs, max_tokens,
+                temperature, top_p, top_k, min_p, seed + i * seed_stride,
+            ): i
+            for i, msgs in enumerate(convs)
+        }
+        for fut in concurrent.futures.as_completed(futs):
+            i = futs[fut]
+            results[i] = fut.result()
+    wall = time.monotonic() - t0
+    return wall, results
+
+
+def strip_private(rows: list[dict]) -> list[dict]:
+    return [{k: v for k, v in row.items() if not k.startswith("_")} for row in rows]
+
+
+def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") -> dict:
+    shared_tag = f"shared_repo{tag_suffix}"
+    shared_blob = make_code_blob(shared_tag, shared_k * 1024)
+    print(f"Preparing {n} sessions: shared~{shared_k}K + unique~{unique_k}K...", flush=True)
+
+    convs = []
+    sess_tags = []
+    for i in range(n):
+        sess_tag = f"sess{tag_suffix}_{i:02d}"
+        sess_tags.append(sess_tag)
+        uniq_blob = make_code_blob(sess_tag, unique_k * 1024)
+        user_msg = (
+            shared_blob
+            + "\n"
+            + uniq_blob
+            + f"\nSummarize the main function pattern in {sess_tag} in one short sentence."
+        )
+        convs.append([
+            {"role": "system", "content": "You are a concise code reviewer analyzing a Python codebase."},
+            {"role": "user", "content": user_msg},
+        ])
+
+    r0 = [None] * n
+    m0_before = scrape_spec_metrics(args.url)
+    t0_start = time.monotonic()
+    if shared_k > 0 and n > 1:
+        print(f"=== Turn 0a: seed shared ~{shared_k}K prefix on session 0 ===", flush=True)
+        r0[0] = stream_chat(
+            args.url, args.model, convs[0], args.turn0_tokens,
+            temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+            min_p=args.min_p, seed=args.seed,
+        )
+        print(f"Seed sess0: wall={r0[0]['wall_s']}s ctx={r0[0]['total_ctx_n']} prompt={r0[0]['prompt_n']} cache={r0[0]['cache_n']} stream={r0[0]['stream_tok_s']} tok/s", flush=True)
+        print(f"=== Turn 0b: wave remaining {n - 1} sessions (prefix-copy + unique ~{unique_k}K) ===", flush=True)
+        _, rest = run_wave(
+            args.url, args.model, convs[1:], args.turn0_tokens,
+            temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+            min_p=args.min_p, seed=args.seed + 100,
+        )
+        for idx, res in enumerate(rest, start=1):
+            r0[idx] = res
+    else:
+        print(f"=== Turn 0: cold prefill c={n} (total ~{shared_k + unique_k}K, shared ~{shared_k}K + unique ~{unique_k}K) ===", flush=True)
+        _, r0 = run_wave(
+            args.url, args.model, convs, args.turn0_tokens,
+            temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+            min_p=args.min_p, seed=args.seed,
+        )
+    w0 = time.monotonic() - t0_start
+    m0_after = scrape_spec_metrics(args.url)
+
+    tot_p0 = sum(x["prompt_n"] for x in r0)
+    tot_c0 = sum(x["cache_n"] for x in r0)
+    tot_g0 = sum(x["predicted_n"] for x in r0)
+    med_ctx0 = int(statistics.median(x["total_ctx_n"] for x in r0))
+    itls0 = [v for x in r0 for v in x["_itls_ms"]]
+    print(f"Turn 0 total: wall={w0:.2f}s med_ctx={med_ctx0} prompt_tok={tot_p0} cache_tok={tot_c0} prefill_agg={tot_p0/max(w0, 1e-6):.1f} tok/s", flush=True)
+
+    for i in range(n):
+        convs[i].append(build_assistant_turn(r0[i]))
+        convs[i].append({
+            "role": "user",
+            "content": (
+                f"Now write a short Python unit test for process_{sess_tags[i]}_0 checking both accepted and rejected "
+                f"branches and verifying the checksum calculation step by step."
+            ),
+        })
+
+    print(f"=== Turn 1: concurrent decode at ~{med_ctx0//1024}K context ({args.turn1_tokens} tok, c={n}) ===", flush=True)
+    m1_before = scrape_spec_metrics(args.url)
+    w1, r1 = run_wave(
+        args.url, args.model, convs, args.turn1_tokens,
+        temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+        min_p=args.min_p, seed=args.seed + 1,
+    )
+    m1_after = scrape_spec_metrics(args.url)
+
+    tot_g1 = sum(x["predicted_n"] for x in r1)
+    tot_p1 = sum(x["prompt_n"] for x in r1)
+    tot_c1 = sum(x["cache_n"] for x in r1)
+    med_ctx1 = int(statistics.median(x["total_ctx_n"] for x in r1))
+    med_ttft1 = statistics.median(x["ttft_ms"] for x in r1)
+    med_stream1 = statistics.median(x["stream_tok_s"] for x in r1)
+    itls1 = [v for x in r1 for v in x["_itls_ms"]]
+    agg_e2e1 = tot_g1 / w1 if w1 > 0 else 0.0
+    decode_window = max(w1 - med_ttft1 / 1000.0, 1e-3)
+    agg_decode1 = tot_g1 / decode_window
+    return {
+        "concurrency": n,
+        "context_k": shared_k + unique_k,
+        "shared_k": shared_k,
+        "unique_k": unique_k,
+        "sampling": {
+            "temperature": args.temperature,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
+            "min_p": args.min_p,
+            "seed": args.seed,
+        },
+        "turn0": {
+            "wall_s": round(w0, 2),
+            "median_ctx_tokens": med_ctx0,
+            "total_prompt_tokens": tot_p0,
+            "total_cache_tokens": tot_c0,
+            "total_predicted_tokens": tot_g0,
+            "agg_prefill_tok_s": round(tot_p0 / w0, 1) if w0 > 0 else 0.0,
+            "itl_p50_ms": round(pct(itls0, 50), 2),
+            "itl_p95_ms": round(pct(itls0, 95), 2),
+            "itl_p99_ms": round(pct(itls0, 99), 2),
+            "spec_decode": diff_spec_metrics(m0_before, m0_after),
+        },
+        "turn1": {
+            "wall_s": round(w1, 2),
+            "median_ctx_tokens": med_ctx1,
+            "total_prompt_tokens": tot_p1,
+            "total_cache_tokens": tot_c1,
+            "cache_hit_pct": round(100.0 * tot_c1 / max(1, tot_c1 + tot_p1), 2),
+            "total_predicted_tokens": tot_g1,
+            "e2e_decode_tok_s": round(agg_e2e1, 2),
+            "agg_decode_excl_ttft_tok_s": round(agg_decode1, 2),
+            "median_per_stream_tok_s": round(med_stream1, 2),
+            "median_ttft_ms": round(med_ttft1, 1),
+            "itl_p50_ms": round(pct(itls1, 50), 2),
+            "itl_p95_ms": round(pct(itls1, 95), 2),
+            "itl_p99_ms": round(pct(itls1, 99), 2),
+            "spec_decode": diff_spec_metrics(m1_before, m1_after),
+        },
+        "turn0_sessions": strip_private(r0),
+        "turn1_sessions": strip_private(r1),
+    }
+
+
+def parse_args(argv: list[str] | None = None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--url", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--concurrency", type=int, default=23)
+    ap.add_argument("--levels", default=None, help="Comma-separated concurrency levels to sweep (e.g. 1,8,23)")
+    ap.add_argument("--contexts", default=None, help="Comma-separated context sizes in K tokens to sweep (e.g. 64,128,240)")
+    ap.add_argument("--shared-k", type=int, default=240, help="Approx shared repo prefix tokens (x1024)")
+    ap.add_argument("--unique-k", type=int, default=4, help="Approx unique per-session tokens (x1024)")
+    ap.add_argument("--turn0-tokens", type=int, default=16)
+    ap.add_argument("--turn1-tokens", type=int, default=128)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--top-k", type=int, default=0)
+    ap.add_argument("--min-p", type=float, default=0.0)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args(argv)
+    if (args.concurrency < 1 or args.shared_k < 0 or args.unique_k < 0 or
+            (args.contexts is None and args.shared_k + args.unique_k < 1) or
+            args.turn0_tokens < 1 or args.turn1_tokens < 1 or
+            args.temperature < 0 or not 0.0 < args.top_p <= 1.0 or
+            args.top_k < 0 or not 0.0 <= args.min_p <= 1.0):
+        ap.error("invalid concurrency, context, token, or sampling parameter")
+    try:
+        args.plan = build_sweep_plan(args.concurrency, args.shared_k, args.unique_k, args.levels, args.contexts)
+    except ValueError as exc:
+        ap.error(str(exc))
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    is_sweep = args.levels is not None or args.contexts is not None
+    runs = []
+    for idx, pt in enumerate(args.plan):
+        tag_suffix = f"_r{idx}" if is_sweep else ""
+        summary = run_point(args, pt["concurrency"], pt["shared_k"], pt["unique_k"], tag_suffix=tag_suffix)
+        runs.append(summary)
+        print(json.dumps(summary["turn1"], indent=2), flush=True)
+
+    output = (
+        {
+            "sampling": runs[0]["sampling"],
+            "levels": sorted({pt["concurrency"] for pt in args.plan}),
+            "contexts": sorted({pt["context_k"] for pt in args.plan}),
+            "runs": runs,
+        }
+        if is_sweep
+        else runs[0]
+    )
+    Path(args.out).write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
