@@ -107,7 +107,6 @@ def render(diff, out=sys.stdout):
     table("Rows a stage carried", [n for n in group("stage.") if n.endswith(".rows")])
     table("Decode phases on the host, microseconds", [n for n in group("decode.") if "rows" not in n and "seqs" not in n])
     table("Step shapes: rows and sequences", [n for n in group("decode.") if "rows" in n or "seqs" in n])
-    table("Kept graphs turned down, by reason (rows of the step refused)", group("graph.kept.reject"))
     table("Graphs built where none kept was reused, by cause (rows of the step)", group("graph.kept.miss"))
     totals("Graph lookup misses by lane, shape and reason", "graph.kept.reason.")
     totals("Graph builds by lane, shape and route", "graph.build.route.")
@@ -138,7 +137,7 @@ def render(diff, out=sys.stdout):
         for name, slot in sorted(gauges):
             print(f"  {name:60} {slot['g']:10} {slot['max']:10}", file=out)
 
-    shown = ("stage.", "decode.", "graph.kept.reject", "graph.kept.miss", "graph.kept.reason.", "graph.build.route.", "kv.delta.", "meta.", "cuda.eval.", "cuda.graph.", "cuda.outer.", "cuda.span_us", "spec.feed.")
+    shown = ("stage.", "decode.", "graph.kept.miss", "graph.kept.reason.", "graph.build.route.", "kv.delta.", "meta.", "cuda.eval.", "cuda.graph.", "cuda.outer.", "cuda.span_us", "spec.feed.")
     table("Everything else", [name for name in slots if not name.startswith(shown)])
 
 
