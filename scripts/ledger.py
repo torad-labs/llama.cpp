@@ -105,6 +105,7 @@ def render(diff, out=sys.stdout):
     table("Graph evaluations a device, microseconds on the host", [n for n in group("cuda.eval.") if n.split("[")[0].endswith("_us")])
     table("Graph evaluations run kernel by kernel, by reason", group("cuda.eval.direct."))
     table("Device graph events (nodes)", [n for n in group("cuda.graph.") if "held" not in n] + group("cuda.outer."))
+    table("Draft feed routing (times: calls, sequences or settles; a step: rows or spans)", group("spec.feed."))
 
     spans = [name for name in group("cuda.span_us")]
     if spans and diff["timed_steps"]:
@@ -122,7 +123,7 @@ def render(diff, out=sys.stdout):
         for name, slot in sorted(gauges):
             print(f"  {name:60} {slot['g']:10} {slot['max']:10}", file=out)
 
-    shown = ("stage.", "decode.", "graph.kept.reject", "graph.kept.miss", "meta.", "cuda.eval.", "cuda.graph.", "cuda.outer.", "cuda.span_us")
+    shown = ("stage.", "decode.", "graph.kept.reject", "graph.kept.miss", "meta.", "cuda.eval.", "cuda.graph.", "cuda.outer.", "cuda.span_us", "spec.feed.")
     table("Everything else", [name for name in slots if not name.startswith(shown)])
 
 
