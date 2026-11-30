@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -282,14 +283,16 @@ def arguments(argv=None):
 GRAPH_OPTIONS = ("--keep-graphs", "--kept-graphs")
 GRAPH_ENV = ("LLAMA_GRAPH_SLOTS", "GGML_META_CAPTURE_GRAPHS")
 ENGINE_GRAPHS, ENGINE_META_GRAPHS = 32, 46  # the engine's defaults when neither variable is set
-MAX_GRAPHS = 1024  # the engine's range for LLAMA_GRAPH_SLOTS (tunables.toml)
+MAX_GRAPHS = 1024  # the engine's cap for LLAMA_GRAPH_SLOTS and GGML_META_CAPTURE_GRAPHS (tunables.toml)
 
 
 def saved_int(name, value, low, high):
-    """A saved setting as an integer in low..high, or None with a warning."""
-    try:
+    """A saved setting as an integer in low..high, or None with a warning. Only an int or a string of digits counts."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
         number = int(value)
-    except (TypeError, ValueError):
+    else:
         number = None
     if number is None or not low <= number <= high:
         print(f"serve.py: ignoring saved {name}={value!r}: not an integer in {low}..{high}", file=sys.stderr)
@@ -308,7 +311,7 @@ def graph_count(cli, tuned, profile):
     if "LLAMA_GRAPH_SLOTS" in tuned and (count := saved_int("LLAMA_GRAPH_SLOTS", tuned["LLAMA_GRAPH_SLOTS"], 0, MAX_GRAPHS)) is not None:
         meta = tuned.get("GGML_META_CAPTURE_GRAPHS")
         # the meta count the search measured beside this count
-        return count, saved_int("GGML_META_CAPTURE_GRAPHS", meta, 2, MAX_GRAPHS) if meta is not None and count > 0 else None
+        return count, saved_int("GGML_META_CAPTURE_GRAPHS", meta, 2, sys.maxsize) if meta is not None and count > 0 else None
     return profile.get("keep_graphs", ENGINE_GRAPHS), None
 
 
@@ -497,7 +500,7 @@ def make_plan(args):
         env.pop("LLAMA_INKLING2_KV_MIXED_HOT", None)
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
-        meta_graphs = args.meta_graphs or args.keep_graphs + prompt_headroom + args.checkpoint_rows
+        meta_graphs = min(args.meta_graphs or args.keep_graphs + prompt_headroom + args.checkpoint_rows, MAX_GRAPHS)
         if args.keep_graphs != ENGINE_GRAPHS:
             env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
         if meta_graphs != ENGINE_META_GRAPHS:

@@ -340,6 +340,14 @@ class OptionTest(unittest.TestCase):
                 tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
                 with mock.patch("sys.stderr"):
                     self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+            for bad in (-0.5, "-0.5", 2.0, True):
+                tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": 1024}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("1024", "1024"))
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "1000", "GGML_META_CAPTURE_GRAPHS": "2000"}}))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("1000", "1024"))
             tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "257"}}))
             self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("257", "271"))
             self.assertEqual(counts(plan("--tuned", str(tuned), "--keep-graphs", "16")[1]), ("16", "30"))
