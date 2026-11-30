@@ -194,6 +194,7 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 void common_speculative_end(common_speculative * spec, llama_seq_id seq_id);
 
 // process the batch and update the internal state of the speculative context
+// Negative seq_id entries are skipped without shifting the other target feature indices.
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
 // flush any deferred draft-context catch-up work after verification acceptance is known

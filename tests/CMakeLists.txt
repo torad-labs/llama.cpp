@@ -431,6 +431,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         set(inkling_kvmix_test test-inkling-kvmix-${inkling_path_name})
         llama_test(test-llama-kv-mixed NAME ${inkling_kvmix_test} ARGS ${inkling_path_device})
         set_tests_properties(${inkling_kvmix_test} PROPERTIES ENVIRONMENT "LLAMA_INKLING2_KV_MIXED=1")
+        foreach(inkling_kv q4_0 q8_0 e4m3)
+            set(roundtrip_name test-inkling-kvmix-hot-roundtrip-${inkling_path_name})
+            set(roundtrip_feature kv-mixed)
+            if (NOT inkling_kv STREQUAL "q4_0")
+                string(APPEND roundtrip_name "-${inkling_kv}")
+                string(APPEND roundtrip_feature "-${inkling_kv}")
+            endif()
+            llama_test(test-llama-archs NAME ${roundtrip_name}
+                ARGS --inkling-path ${roundtrip_feature}/hot-roundtrip --inkling-path-device ${inkling_path_device} -s 1234)
+            set_tests_properties(${roundtrip_name} PROPERTIES ENVIRONMENT
+                "GGML_CUDA_FATTN_REL_DECODE_Q4=1;GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=1;GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=3")
+        endforeach()
         # Doc 18 section 3.5 end-to-end: pre-store F16 hot ring on q4_0 global KV (all-near matches F16 < 1e-4;
         # mixed near/far matches CPU across prefill, kv_runs shared+private, drafted verify, and restore)
         foreach(inkling_case unified decode)
@@ -560,7 +572,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     )
     set_tests_properties(test-recurrent-state-async-glm5next-moe-gathered PROPERTIES
         FIXTURES_REQUIRED generate-models
-        ENVIRONMENT "LLAMA_GRAPH_ANY_SEQS=1"
+        ENVIRONMENT "LLAMA_GRAPH_ANY_SEQS=1;LLAMA_RS_FIXED_ROWS=0"
     )
     # a recurrent state copied through a spare row on the devices (LLAMA_RS_STAGE_ROWS); gathered: a decode takes the
     # first rows for its sequences, so the copied sequence's row moves

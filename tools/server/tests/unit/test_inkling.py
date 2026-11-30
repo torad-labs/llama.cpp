@@ -7,6 +7,7 @@ import random
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import requests
 
 import inkling_fixture as fx
 from utils import *
@@ -74,6 +75,30 @@ def assert_in_order(prompt, *parts):
         found = prompt.find(part, pos)
         assert found >= 0, f"{part!r} is not in the prompt after position {pos}: {prompt!r}"
         pos = found + len(part)
+
+
+def test_inkling_unified_stream_opens_during_prefill(files):
+    s = ServerProcess()
+    s.model_hf_repo = s.model_hf_file = None
+    s.model_file = files["model"]
+    s.kv_unified = s.server_metrics = True
+    s.n_slots = 4
+    s.n_ctx = 4096
+    s.override_kv = "inkling2.context_length=int:4096"
+    s.n_batch = s.n_ubatch = 4
+    s.n_threads = 1
+    s.start()
+
+    prompt = [5, 17, 42, 9, 77, 3, 61, 28] * 114
+    with requests.post(s.make_url("/completion"), stream=True, timeout=DEFAULT_REQUEST_TIMEOUT, json={
+        "prompt": prompt, "n_predict": 1, "stream": True,
+    }) as response:
+        assert response.status_code == 200
+        metrics = s.make_request("GET", "/metrics").body
+        assert isinstance(metrics, str)
+        processed = next(line.split()[1] for line in metrics.splitlines() if line.startswith("llamacpp:prompt_tokens_total "))
+        assert float(processed) < len(prompt)
+        assert any(line.startswith(b"data: ") for line in response.iter_lines())
 
 
 def test_inkling_text_turns_and_system_prompt(server):

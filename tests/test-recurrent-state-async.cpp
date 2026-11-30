@@ -69,19 +69,16 @@ struct decoder {
         return ok;
     }
 
-    // what llama_decode answers for one more token of each of the sequences; nothing is counted as decoded
-    int32_t probe(const std::vector<int> & seqs) {
-        llama_batch batch = llama_batch_init((int) seqs.size(), 0, 1);
+    // Evaluate one more token of each sequence without advancing the caller's positions.
+    int32_t probe(const std::vector<int> & seqs, bool * completed = nullptr) {
+        auto * batch = llama_batch_ext_init(ctx);
         for (const int s : seqs) {
-            batch.token   [batch.n_tokens] = token_at(vocab, s, pos[s]);
-            batch.pos     [batch.n_tokens] = pos[s];
-            batch.n_seq_id[batch.n_tokens] = 1;
-            batch.seq_id  [batch.n_tokens][0] = s;
-            batch.logits  [batch.n_tokens] = 1;
-            batch.n_tokens++;
+            const auto idx = llama_batch_ext_add_token(batch, s, token_at(vocab, s, pos[s]));
+            llama_batch_ext_set_pos(batch, idx, &pos[s]);
+            llama_batch_ext_set_output_logits(batch, idx, true);
         }
-        const int32_t ret = llama_decode(ctx, batch);
-        llama_batch_free(batch);
+        const int32_t ret = llama_process_with_status(ctx, LLAMA_PROCESS_TYPE_DECODE, batch, completed);
+        llama_batch_ext_free(batch);
         return ret;
     }
 };
@@ -236,6 +233,7 @@ static bool check_dropped(llama_model * model) {
     llama_memory_recurrent * recr = recurrent_of(mem);
     decoder dec = { ctx, llama_model_get_vocab(model) };
     bool ok = false;
+    bool completed = true;
 
     std::vector<uint8_t> ref_3, buf;
     llama_batch_allocr balloc(model->hparams.n_pos_per_embd());
@@ -272,8 +270,8 @@ static bool check_dropped(llama_model * model) {
     }
 
     // the decode that finds the move owed refuses the sequence that kept its row, before it asks anything else
-    if (dec.probe({ 0 }) != -4) {
-        fprintf(stderr, "%s: FAIL, a decode of a sequence placed for a decode that was never made did not answer -4\n", what);
+    if (dec.probe({ 0 }, &completed) != -4 || completed) {
+        fprintf(stderr, "%s: FAIL, a lost sequence did not answer -4 before evaluating\n", what);
         goto done;
     }
     if (!llama_memory_seq_lost(mem, 0) || !llama_memory_seq_lost(mem, 1) || !llama_memory_seq_lost(mem, 2) ||
@@ -345,6 +343,91 @@ static bool check_dropped(llama_model * model) {
 done:
     llama_free(ctx);
     return ok;
+}
+
+static bool check_completed_loss(llama_model * model) {
+    struct fault {
+        llama_memory_recurrent * mem = nullptr;
+        bool armed = false;
+        bool inject = false;
+    } loss;
+
+    auto params = llama_context_default_params();
+    params.n_ctx = params.n_batch = params.n_ubatch = 512;
+    params.n_seq_max = 2;
+    params.n_rs_seq = 2;
+    params.kv_unified = true;
+    params.cb_eval_user_data = &loss;
+    params.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        auto & f = *static_cast<fault *>(data);
+        if (!f.armed || strcmp(t->name, "result_output") != 0) {
+            return false;
+        }
+        if (!ask) {
+            if (f.inject) {
+                // Simulate an owed move of the first sequence after the graph has computed its logits.
+                f.mem->owed_seqs = 1;
+                f.mem->relocate_pending = true;
+            }
+            f.armed = false;
+        }
+        return true;
+    };
+
+    std::vector<float> reference[2];
+    for (const bool inject : { false, true }) {
+        auto * ctx = llama_init_from_model(model, params);
+        if (!ctx) {
+            return false;
+        }
+
+        auto * mem = llama_get_memory(ctx);
+        loss.mem = recurrent_of(mem);
+        if (!loss.mem || !loss.mem->relocate) {
+            llama_free(ctx);
+            return true;
+        }
+
+        decoder dec = { ctx, llama_model_get_vocab(model) };
+        const int n_vocab = llama_vocab_n_tokens(dec.vocab);
+        auto check_logits = [&](int phase, int row) {
+            const float * logits = llama_get_logits_ith(ctx, row);
+            if (!logits) {
+                return false;
+            }
+            if (!inject) {
+                reference[phase].assign(logits, logits + n_vocab);
+                return true;
+            }
+            if (memcmp(logits, reference[phase].data(), n_vocab * sizeof(float)) != 0) {
+                fprintf(stderr, "FAIL: survivor logits differ from the reference at step %d\n", phase);
+                return false;
+            }
+            return true;
+        };
+
+        bool ok = dec.run({ 0, 1 }, 12);
+        loss.armed = ok;
+        loss.inject = inject;
+        bool completed = false;
+        const int ret = ok ? dec.probe({ 0, 1 }, &completed) : -1;
+        ok = ret == (inject ? -4 : 0) && completed && !loss.armed &&
+            llama_memory_seq_lost(mem, 0) == inject && !llama_memory_seq_lost(mem, 1) &&
+            llama_memory_seq_pos_max(mem, 1) == dec.pos[1] && check_logits(0, 1);
+
+        if (ok) {
+            ok = llama_memory_seq_rm(mem, 0, -1, -1);
+        }
+        ++dec.pos[1];
+        ok = ok && dec.probe({ 1 }) == 0 && check_logits(1, 0);
+        loss.armed = false;
+        llama_free(ctx);
+        if (!ok) {
+            fprintf(stderr, "FAIL: completed loss ret=%d completed=%d, survivor did not match reference\n", ret, completed);
+            return false;
+        }
+    }
+    return true;
 }
 
 // A step of two sequences, then two other sequences restored from their saved states, then the step's two saved: the
@@ -470,6 +553,7 @@ int main(int argc, char ** argv) {
         n_fail += check(model, n_rs_seq) ? 0 : 1;
     }
     n_fail += check_dropped(model) ? 0 : 1;
+    n_fail += check_completed_loss(model) ? 0 : 1;
     for (const bool restore_first : { false, true }) {
         n_fail += check_saved_after_restores(model, restore_first) ? 0 : 1;
     }

@@ -21,6 +21,14 @@ struct server_prompt_cache_test_access {
     static void erase_front(server_prompt_cache & cache) { cache.erase_state(cache.states.begin()); }
     static void insert(server_prompt_cache & cache, server_prompt_cache_state && state) { cache.insert_state(std::move(state)); }
     static const std::list<server_prompt_cache_state> & states(const server_prompt_cache & cache) { return cache.states; }
+    static bool publish(server_prompt_cache & cache, llama_token token, uint64_t pin_id,
+            const server_prompt_cache_state * protect = nullptr) {
+        server_prompt_cache_state state;
+        state.prompt.tokens.push_back(token);
+        state.data->main.resize(100);
+        state.pin_id = pin_id;
+        return cache.publish(std::move(state), protect, -1, 0, 0) == server_prompt_cache_result::saved;
+    }
     static server_prompt_cache_refusal refusal(const server_prompt_cache & cache, server_prompt_cache_result result) {
         return { &cache, cache.revision, cache.limit_size, cache.limit_tokens, result };
     }
@@ -48,6 +56,97 @@ static bool test_update_eviction_accounting() {
         }
     }
     return true;
+}
+
+static bool test_prompt_cache_lru() {
+    server_prompt_cache cache(0, 0);
+    server_prompt_cache_test_access::insert(cache, 1);
+    server_prompt_cache_test_access::insert(cache, 2);
+    server_prompt_cache_test_access::insert(cache, 3);
+
+    server_prompt empty;
+    server_tokens incoming;
+    incoming.push_back(1);
+    incoming.push_back(4);
+    auto * hit = cache.find_best(empty, incoming, -1, 0);
+    if (!hit || hit->prompt.tokens.get_tokens().front() != 1 ||
+            hit != &server_prompt_cache_test_access::back(cache)) {
+        fprintf(stderr, "FAIL: a selected snapshot did not become most recent\n");
+        return false;
+    }
+
+    cache.limit_size = 200;
+    cache.update();
+    if (server_prompt_cache_test_access::front(cache).prompt.tokens.get_tokens().front() != 3 ||
+            server_prompt_cache_test_access::back(cache).prompt.tokens.get_tokens().front() != 1 ||
+            cache.size() != 200 || cache.stats.evictions != 1) {
+        fprintf(stderr, "FAIL: room was not made by evicting exactly the least recently used snapshot\n");
+        return false;
+    }
+    server_prompt_cache_test_access::erase_front(cache);
+    return cache.stats.evictions == 1;
+}
+
+static bool test_prefix_pins_survive_ordinary_evictions() {
+    using access = server_prompt_cache_test_access;
+    for (const bool bytes : {true, false}) {
+        server_prompt_cache cache(0, 0, 2);
+        cache.limit_size = bytes ? 400 : 0;
+        cache.limit_tokens = bytes ? 0 : 4;
+        if (!access::publish(cache, 1, 11) || !access::publish(cache, 2, 22)) {
+            return false;
+        }
+        auto pin_claim = cache.claim_snapshot(cache.find_pin(11)->data);
+        if (cache.erase_snapshot_claim(pin_claim) != 1 || !cache.find_pin(11)) {
+            fprintf(stderr, "FAIL: erasing a parked slot's claim removed its pin\n");
+            return false;
+        }
+        if (!access::publish(cache, 1, 0)) {
+            return false;
+        }
+        auto ordinary_claim = cache.claim_snapshot(access::back(cache).data);
+        if (!ordinary_claim || !access::publish(cache, 3, 0) || !access::publish(cache, 4, 0)) {
+            return false;
+        }
+        if (cache.n_pins() != 2 || cache.pin_bytes() != 200 || cache.size() != 400 ||
+                cache.n_tokens() != 4 || cache.stats.evictions != 1 || !cache.find_pin(11) || !cache.find_pin(22) ||
+                cache.erase_snapshot_claim(ordinary_claim) != 0) {
+            fprintf(stderr, "FAIL: ordinary saves replaced a pin or bypassed the cache budget\n");
+            return false;
+        }
+        const auto * protect = &access::front(cache);
+        if (!access::publish(cache, 5, 33, protect) || cache.n_pins() != 2 ||
+                !cache.find_pin(11) || cache.find_pin(22) || !cache.find_pin(33) ||
+                cache.stats.evictions != 1 || !cache.drop_pin(33) || cache.pin_bytes() != 100) {
+            fprintf(stderr, "FAIL: pin limit did not replace the oldest unprotected pin\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_cache_charges_shared_checkpoint_once() {
+    using access = server_prompt_cache_test_access;
+    auto checkpoint = std::make_shared<common_prompt_checkpoint>();
+    checkpoint->data_tgt.resize(80);
+    server_prompt_cache cache(0, 0, 2);
+    cache.limit_size = 280;
+    for (llama_token token : {1, 2}) {
+        server_prompt_cache_state state;
+        state.prompt.tokens.push_back(token);
+        state.prompt.checkpoints.push_back(checkpoint);
+        state.data->main.resize(100);
+        state.pin_id = token == 1 ? 11 : 0;
+        access::insert(cache, std::move(state));
+    }
+    cache.update();
+    if (cache.size() != 280 || cache.pin_bytes() != 180 || cache.n_entries() != 2 ||
+            !cache.drop_pin(11) || cache.size() != 180 || cache.pin_bytes() != 0) {
+        fprintf(stderr, "FAIL: shared checkpoint bytes must stay charged until the last cache owner leaves\n");
+        return false;
+    }
+    access::erase_front(cache);
+    return cache.size() == 0;
 }
 
 static bool test_idle_refusal_invalidation() {
@@ -263,6 +362,9 @@ int main() {
     if (!test_idle_refusal_invalidation()) { return 6; }
     if (!test_store_open()) { return 7; }
     if (!test_is_cached_checkpoints()) { return 8; }
+    if (!test_prompt_cache_lru()) { return 9; }
+    if (!test_prefix_pins_survive_ordinary_evictions()) { return 10; }
+    if (!test_cache_charges_shared_checkpoint_once()) { return 11; }
 
     server_slot_stats stats;
     // Nine delivered decode tokens over three verification rounds. The first

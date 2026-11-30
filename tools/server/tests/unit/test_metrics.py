@@ -30,6 +30,9 @@ def parse_metrics(text: str) -> dict:
             types[name] = kind
         elif line.startswith("llamacpp:") and "{" not in line:
             name, value = line.split(" ", 1)
+            base, suffix = name.rsplit("_", 1)
+            if suffix in ("sum", "count") and types.get(base) == "histogram":
+                continue
             assert name in types, f"{name} has no # TYPE line"
             out[name] = (types[name], float(value))
     return out
@@ -225,3 +228,54 @@ def test_metrics_embedding_prompt_is_counted():
     assert metrics["llamacpp:prompt_tokens_total"][1] > 0
     assert metrics["llamacpp:n_decode_total"][1] > 0
     assert metrics["llamacpp:tokens_predicted_total"][1] == 0
+
+
+def test_metrics_offload_and_restore():
+    server.slot_idle_offload = 1
+    server.kv_unified = True
+    server.no_cache_idle_slots = True
+    server.n_slots = 1
+    server.start()
+    prompt = "A small grey cat slept in the sun all day."
+
+    def complete(text):
+        response = server.make_request("POST", "/completion", data={
+            "prompt": text, "n_predict": 1, "cache_prompt": True,
+        })
+        assert response.status_code == 200
+        return response.body["timings"]
+
+    def value(text, name):
+        line = next(line for line in text.splitlines() if line.startswith(f"llamacpp:{name} "))
+        return float(line.split()[-1])
+
+    timings = complete(prompt)
+    time.sleep(1.2)
+    parked = fetch_metrics(server)
+    for name, expected in {
+        "slots_resident": 0, "slots_idle": 1, "slots_offloaded": 1,
+        'slot_offloads_total{reason="idle"}': 1, 'slot_offloads_total{reason="pressure"}': 0,
+        "prompt_cache_hits_total": 0, "prompt_cache_misses_total": 1, "prompt_cache_entries": 1,
+        "slot_restores_total": 0, "prompt_cache_evictions_total": 0,
+        "prompt_tokens_prefilled_total": timings["prompt_n"], "prompt_tokens_restored_total": 0,
+    }.items():
+        assert value(parked, name) == expected
+    n_bytes = value(parked, "prompt_cache_bytes")
+    assert n_bytes > 0
+
+    timing = complete(prompt + " Then it woke up.")
+    restored = fetch_metrics(server)
+    for name, expected in {
+        "slots_resident": 1, "slots_offloaded": 0, "prompt_cache_entries": 0, "prompt_cache_bytes": 0,
+        "prompt_cache_hits_total": 1, "prompt_cache_misses_total": 1,
+        "slot_restores_total": 1, "slot_restored_bytes_total": n_bytes,
+        "slot_restore_seconds_count": 1, 'slot_restore_seconds_bucket{le="+Inf"}': 1,
+        "prompt_tokens_restored_total": timing["cache_n"],
+        "prompt_tokens_prefilled_total": timing["prompt_n"] + timings["prompt_n"],
+    }.items():
+        assert value(restored, name) == expected
+    assert "# TYPE llamacpp:slot_restore_seconds histogram" in restored
+    assert value(restored, "slot_restore_seconds_sum") >= 0
+    buckets = [float(line.split()[-1]) for line in restored.splitlines()
+               if line.startswith("llamacpp:slot_restore_seconds_bucket")]
+    assert len(buckets) > 2 and buckets == sorted(buckets)

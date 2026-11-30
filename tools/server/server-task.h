@@ -34,6 +34,9 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_PREFIX_PIN_CREATE,
+    SERVER_TASK_TYPE_PREFIX_PIN_LIST,
+    SERVER_TASK_TYPE_PREFIX_PIN_DROP,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -169,6 +172,7 @@ struct task_result_state {
 };
 
 struct server_task {
+    uint64_t prefix_pin_id = 0;
     int id = -1; // to be filled by server_queue
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
@@ -627,6 +631,14 @@ struct server_task_result_metrics : server_task_result {
     // these are immediate stats, not accumulated (server_metrics is cumulative)
     int n_processing_slots = 0;
     int n_tasks_deferred = 0;
+    int n_slots_resident = 0;
+    int n_slots_idle = 0;
+    int n_slots_offloaded = 0;
+    size_t prompt_cache_bytes = 0;
+    size_t prompt_cache_entries = 0;
+    size_t prompt_cache_pins = 0;
+    size_t prompt_cache_pin_bytes = 0;
+    server_prompt_cache_stats prompt_cache_stats;
 
     server_metrics metrics;
 
@@ -638,6 +650,12 @@ struct server_task_result_metrics : server_task_result {
         double value; // prometheus values are always float64
     };
     std::string to_metrics();
+};
+
+struct server_task_result_prefix_pin : server_task_result {
+    json data;
+
+    json to_json() override { return data; }
 };
 
 // used by /slots API
@@ -796,13 +814,28 @@ struct server_prompt_data {
     }
 };
 
+enum class server_prompt_cache_reason { exchange, idle, pressure, pin };
+
+const char * server_prompt_cache_reason_name(server_prompt_cache_reason reason);
+
+// Claims keep only the identity alive, never the bytes of a budget eviction.
+struct server_prompt_cache_claim {
+    std::weak_ptr<const server_prompt_data> snapshot;
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     // shared with a restore that still copies from it (server_prompt_cache::restoring)
     std::shared_ptr<server_prompt_data> data = std::make_shared<server_prompt_data>();
+    std::shared_ptr<const server_prompt_cache_claim> claim;
     // The beginning of the restorable memory, including recurrent/SWA state.
     llama_pos pos_min = 0;
     size_t cached_size = 0;
+    server_prompt_cache_reason reason = server_prompt_cache_reason::exchange;
+
+    bool has_other_claims(const server_prompt_cache_claim * owner = nullptr) const {
+        return claim.use_count() > (owner && claim.get() == owner ? 2 : 1);
+    }
 
     size_t size() const {
         if (cached_size != 0) {
@@ -816,6 +849,11 @@ struct server_prompt_cache_state {
 
         return res;
     }
+
+    uint64_t pin_id = 0;
+    uint64_t pin_hits = 0;
+
+    json pin_json() const;
 
     void freeze_size() {
         cached_size = size();
@@ -835,6 +873,16 @@ enum class server_prompt_cache_result {
 
 const char * server_prompt_cache_result_name(server_prompt_cache_result result);
 
+struct server_prompt_cache_save {
+    int32_t id_slot = -1;
+    server_prompt_cache_reason reason = server_prompt_cache_reason::exchange;
+    server_prompt_cache_result result = server_prompt_cache_result::failed;
+    int n_tokens = 0;
+    size_t n_bytes = 0;
+    int64_t elapsed_us = 0;
+    std::weak_ptr<const server_prompt_data> snapshot;
+};
+
 struct server_prompt_cache_test_access;
 struct server_prompt_cache;
 
@@ -848,7 +896,7 @@ struct server_prompt_cache_refusal {
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, size_t pin_limit = 0) : pin_limit(pin_limit) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
@@ -857,9 +905,28 @@ private:
     friend struct server_prompt_cache_test_access;
 
     std::list<server_prompt_cache_state> states;
-    size_t total_bytes = 0;
+    struct checkpoint_budget {
+        size_t bytes = 0;
+        std::unordered_map<const common_prompt_checkpoint *, size_t> refs;
+
+        void add(size_t payload, const server_prompt & prompt);
+        void remove(size_t payload, const server_prompt & prompt);
+        bool fits(size_t limit, size_t payload, const server_prompt & prompt) const;
+    };
+
+    checkpoint_budget published_bytes;
+    checkpoint_budget reserved_bytes; // published snapshots and saves in flight
+    checkpoint_budget pinned_bytes;
     size_t total_tokens = 0;
     uint64_t revision = 0;
+    const size_t pin_limit;
+    uint64_t next_pin_id = 1;
+    size_t total_pins = 0;
+    size_t total_pin_tokens = 0;
+
+    using state_iterator = std::list<server_prompt_cache_state>::iterator;
+    state_iterator oldest_pin(const server_prompt_cache_state * protect);
+    void drop_pin(state_iterator it, const char * reason);
 
     // A snapshot a context still copies from (LLAMA_STATE_RESTORE_ASYNC): the copy reads its bytes, so they stay until reap() finds it done, also when the snapshot has left the cache.
     struct restoring_state {
@@ -867,7 +934,15 @@ private:
         const llama_context * ctx_dft;
         int32_t id_slot;
         std::shared_ptr<const server_prompt_data> data;
+        int64_t t_start;
+        int n_tokens;
+        size_t n_bytes;
+        size_t n_checkpoints;
+        size_t n_copies;
+        bool consumed;
+        server_prompt_cache_reason reason;
     };
+    void restore_done(const restoring_state & state, bool async);
     std::list<restoring_state> restoring;
 
     // A snapshot a context still copies to (LLAMA_STATE_SAVE_ASYNC): it joins the cache when reap() finds its copy done.
@@ -875,25 +950,24 @@ private:
         const llama_context * ctx_tgt;
         const llama_context * ctx_dft;
         int32_t id_slot;
-        uint64_t save_gen;
         int64_t t_start;
-        int64_t t_placed;
         size_t n_copies;
         server_prompt_cache_state state;
     };
     std::list<saving_state> saving;
-    uint64_t next_save_gen = 1;
-    std::vector<std::pair<int32_t, uint64_t>> saved_completions;
+    std::vector<server_prompt_cache_save> saved_completions;
     // A slot whose copied snapshot the limits took out of the cache again, with its tokens: the task that comes back for the slot gets that result, not another copy.
     std::map<int32_t, std::pair<size_t, server_prompt_cache_result>> saving_refused;
 
     // the state joins the cache and the limits are applied: saved, or no_space when they took it out again
     // n_copies: the tensor ranges its save copied (llama_state_seq_n_copies), for the log
     server_prompt_cache_result publish(server_prompt_cache_state && state, const server_prompt_cache_state * protect, int32_t id_slot,
-            size_t n_copies);
+            size_t n_copies, int64_t t_start);
 
+    std::list<server_prompt_cache_state>::const_iterator find_cached(
+            const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
     void insert_state(server_prompt_cache_state && state);
-    std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::iterator it);
+    state_iterator erase_state(state_iterator it, bool for_space = false, server_prompt * consume = nullptr);
 
 public:
     // in bytes, 0 = no limit
@@ -905,15 +979,30 @@ public:
     size_t size() const;
 
     size_t n_tokens() const;
+    size_t n_entries() const { return states.size(); }
+    const server_prompt_cache_state * find_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) const;
+    bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const { return find_snapshot(snapshot) != nullptr; }
+    std::shared_ptr<const server_prompt_cache_claim> claim_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot);
+    int erase_snapshot_claim(std::shared_ptr<const server_prompt_cache_claim> & claim);
+
+    size_t n_pins() const { return total_pins; }
+    size_t pin_bytes() const { return pinned_bytes.bytes; }
+    server_prompt_cache_state * find_pin(uint64_t id);
+    server_prompt_cache_state * find_pin(const server_prompt & prompt, bool touch = false);
+    void touch_pins(const server_prompt & prompt, size_t reused);
+    json list_pins() const;
+    bool drop_pin(uint64_t id);
+
+    server_prompt_cache_stats stats;
 
     server_prompt_cache_result save_idle(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft,
             common_speculative * spec, int32_t id_slot, server_prompt_cache_refusal & refusal);
 
-    // async: the caller can come back for the slot. With LLAMA_STATE_SAVE_ASYNC=1 the result is then saving, a thread of
-    // the context copies the state while the other slots decode, and take_saved() says when a copy is done.
+    // Timed offload always saves asynchronously. For exchanges, LLAMA_STATE_SAVE_ASYNC controls async saves.
     server_prompt_cache_result save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft,
             common_speculative * spec, int32_t id_slot, const server_prompt_cache_state * protect = nullptr,
-            bool allow_evict = true, bool async = false);
+            bool allow_evict = true, bool async = false,
+            server_prompt_cache_reason reason = server_prompt_cache_reason::exchange, server_prompt_cache_save * info = nullptr);
 
     static size_t reusable_prefix(const server_prompt & prompt, const server_tokens & tokens_new,
             llama_pos pos_min, int32_t n_swa, std::optional<size_t> lcp = std::nullopt);
@@ -923,10 +1012,10 @@ public:
             llama_pos pos_min, int32_t n_swa, std::optional<size_t> resident_reuse = std::nullopt,
             const std::vector<common_adapter_lora_info> * lora_new = nullptr);
 
-    // consume: the slot takes the whole snapshot, so the RAM copy goes; otherwise the slot will cut it to the shared
-    // prefix and the copy stays recoverable for the conversation it belongs to
-    bool load(server_prompt & prompt, server_prompt_cache_state * selected, llama_context * ctx_tgt,
-            llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume = true);
+    // Consume a full restore only when no other parked slot claims the snapshot.
+    bool load(server_prompt & prompt, const server_prompt_cache_state * selected, llama_context * ctx_tgt,
+            llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume = true,
+            const server_prompt_cache_claim * owner = nullptr);
 
     void update(const server_prompt_cache_state * protect = nullptr);
 
@@ -948,8 +1037,8 @@ public:
     // this slot's most recent async save was refused by cache limits and is ready to report
     bool has_save_refusal(int32_t id_slot, size_t n_tokens) const;
 
-    // completed (id_slot, save_gen) entries since the last call
-    std::vector<std::pair<int32_t, uint64_t>> take_saved_slots();
+    // Completed async saves since the last call, including refused publications.
+    std::vector<server_prompt_cache_save> take_saved_slots();
 
     // a save's copy was done since the last call: a task deferred for its slot can be taken up again
     bool take_saved() { return !take_saved_slots().empty(); }

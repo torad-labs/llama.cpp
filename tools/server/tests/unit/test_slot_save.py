@@ -3,6 +3,7 @@ from utils import *
 import base64
 import requests
 import struct
+from pathlib import Path
 
 # sequence state file: magic(4) version(4) payload_size(4), then payload_size llama_token words
 STATE_FILE_HEADER_SIZE = 12
@@ -208,6 +209,76 @@ def test_slot_erase():
     assert res.status_code == 200
     assert match_regex("(Whiskers|Flana)+", res.body["content"])
     assert res.body["timings"]["prompt_n"] == 21  # all tokens are processed
+
+
+def _turn_on_named_slot(prompt):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": 0, "n_predict": 1, "cache_prompt": True,
+    })
+    assert res.status_code == 200, res.body
+    return res.body
+
+
+def _park_named_slot():
+    server.slot_idle_offload = 1
+    server.server_metrics = True
+    server.kv_unified = True
+    server.no_cache_idle_slots = True
+    server.n_slots = 1
+    server.start()
+    _turn_on_named_slot([35] * 140)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        metrics = server.make_request("GET", "/metrics")
+        if "llamacpp:slots_offloaded 1\n" in metrics.body:
+            return
+        time.sleep(0.05)
+    pytest.fail("named slot was not offloaded")
+
+
+def test_slot_save_of_offloaded_state_restores_in_a_fresh_server():
+    _park_named_slot()
+    saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "offloaded.bin"})
+    assert saved.status_code == 200, saved.body
+    assert saved.body["n_saved"] == 140
+    assert "llamacpp:slots_offloaded 1\n" in server.make_request("GET", "/metrics").body
+
+    server.stop()
+    server.slot_idle_offload = None
+    server.start()
+    restored = server.make_request("POST", "/slots/0?action=restore", data={"filename": "offloaded.bin"})
+    assert restored.status_code == 200, restored.body
+    assert restored.body["n_restored"] == 140
+    resumed = _turn_on_named_slot([35] * 140 + [40])
+    assert resumed["timings"]["cache_n"] == 140
+    assert resumed["timings"]["prompt_n"] == 1
+
+
+def test_slot_erase_drops_offloaded_state():
+    _park_named_slot()
+    erased = server.make_request("POST", "/slots/0?action=erase")
+    assert erased.status_code == 200, erased.body
+    assert erased.body["n_erased"] == 140
+    assert "llamacpp:prompt_cache_entries 0\n" in server.make_request("GET", "/metrics").body
+    blank = server.make_request("POST", "/slots/0?action=save", data={"filename": "empty.bin"})
+    assert blank.status_code != 200
+    assert not (Path(server.slot_save_path) / "empty.bin").exists()
+    assert _turn_on_named_slot([35] * 140 + [40])["timings"]["cache_n"] == 0
+
+
+def test_slot_restore_replaces_only_on_success_when_offloaded():
+    _park_named_slot()
+    missing = server.make_request("POST", "/slots/0?action=restore", data={"filename": "missing.bin"})
+    assert missing.status_code != 200
+    assert "llamacpp:slots_offloaded 1\n" in server.make_request("GET", "/metrics").body
+
+    saved = server.make_request("POST", "/slots/0?action=save", data={"filename": "keep.bin"})
+    assert saved.status_code == 200, saved.body
+    restored = server.make_request("POST", "/slots/0?action=restore", data={"filename": "keep.bin"})
+    assert restored.status_code == 200, restored.body
+    assert restored.body["n_restored"] == 140
+    assert "llamacpp:prompt_cache_entries 0\n" in server.make_request("GET", "/metrics").body
+    assert _turn_on_named_slot([35] * 140 + [40])["timings"]["cache_n"] == 140
 
 
 def test_ram_cache_exchange_protects_incoming():

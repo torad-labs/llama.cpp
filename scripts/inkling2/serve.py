@@ -166,9 +166,13 @@ def arguments(argv=None):
     parser.add_argument("--ledger-file", type=Path, metavar="PATH",
                         help="Write the engine profiling ledger snapshot to PATH on exit (implies --ledger)")
     parser.add_argument("--cache-ram", type=int, metavar="MIB",
-                        help="RAM budget for displaced sessions and their checkpoints, in MiB. Idle sessions stay "
+                        help="RAM budget for displaced sessions and their checkpoints, in MiB. By default idle sessions stay "
                              "resident until a slot is reused or KV is needed (tensor-4: 262144, otherwise 32768; -1 removes the byte "
                              "limit, 0 disables the cache)")
+    parser.add_argument("--prefix-cache-pins", type=int, metavar="N",
+                        help="Keep up to N shared prefixes in the host prompt cache (default: 0, off)")
+    parser.add_argument("--slot-idle-offload", type=int, metavar="SECONDS",
+                        help="Move idle sessions to the host prompt cache after SECONDS (default: 0, off)")
     parser.add_argument("--prefix-copy", action=argparse.BooleanOptionalAction,
                         help="Reuse matching KV cells across sessions, including simultaneous text requests with a long common prefix")
     parser.add_argument("--ctx-checkpoints", type=int, metavar="N",
@@ -332,6 +336,10 @@ def make_plan(args):
         raise ValueError("prompt-step must be nonnegative and prompt-step-ms 1 or more")
     if args.cache_ram < -1:
         raise ValueError("cache-ram is a size in MiB (-1: no limit)")
+    if args.prefix_cache_pins is not None and args.prefix_cache_pins < 0:
+        raise ValueError("prefix-cache-pins must be nonnegative")
+    if args.slot_idle_offload is not None and args.slot_idle_offload < 0:
+        raise ValueError("slot-idle-offload must be nonnegative")
     if args.ctx_checkpoints is not None and args.ctx_checkpoints < 0:
         raise ValueError("ctx-checkpoints must be nonnegative")
     if args.checkpoint_every is not None and args.checkpoint_every < 0:
@@ -367,6 +375,10 @@ def make_plan(args):
              "-c", str(context), "-np", str(slots), "--kv-unified",
              "--cache-ram", str(args.cache_ram), "--no-cache-idle-slots",
              "--metrics", "--host", args.host, "--port", str(args.port), "--log-timestamps"]
+    if args.prefix_cache_pins is not None:
+        argv += ["--prefix-cache-pins", str(args.prefix_cache_pins)]
+    if args.slot_idle_offload is not None:
+        argv += ["--slot-idle-offload", str(args.slot_idle_offload)]
     if args.ctx_checkpoints is not None:
         argv += ["--ctx-checkpoints", str(args.ctx_checkpoints)]
     if args.log_verbosity is not None:
