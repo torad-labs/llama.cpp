@@ -864,6 +864,9 @@ extern "C" {
             llama_memory_t mem,
               llama_seq_id seq_id);
 
+    // Empty cells in the global attention stream for seq_id, or -1 if that count is not available.
+    LLAMA_API int64_t llama_memory_seq_free_cells(llama_memory_t mem, llama_seq_id seq_id);
+
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
 
@@ -1200,6 +1203,14 @@ extern "C" {
                                 struct llama_context * ctx,
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
+
+    // Like llama_process(), but reports whether decode evaluated every ubatch and published its outputs.
+    // On a completed -4, only outputs of independent sequences not marked lost are safe to use.
+    LLAMA_API int32_t llama_process_with_status(
+                                struct llama_context * ctx,
+                             enum llama_process_type   type,
+                              struct llama_batch_ext * batch,
+                                                 bool * decode_completed);
 
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)

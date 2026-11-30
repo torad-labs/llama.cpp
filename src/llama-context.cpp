@@ -3586,7 +3586,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
     ggml_ledger_step();
     llama_ledger_memory(this);
     llama_decode_phase_timer t_decode(LLAMA_DECODE_PHASE_DECODE_TOTAL);
@@ -4323,6 +4323,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    if (completed) {
+        *completed = true;
+    }
 
     // a sequence of the batch the memory dropped while placing it: what was computed for it started from no state
     if (const llama_seq_id seq_id = batch_seq_lost(); seq_id >= 0) {
@@ -7394,6 +7398,23 @@ llama_pos llama_memory_seq_pos_max(
     return mem->seq_pos_max(seq_id);
 }
 
+int64_t llama_memory_seq_free_cells(llama_memory_t mem, llama_seq_id seq_id) {
+    if (auto * hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        mem = hybrid->get_mem_attn();
+    } else if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        mem = hybrid->get_mem_attn();
+    }
+    if (auto * swa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        mem = swa->get_base();
+    }
+    auto * kv = dynamic_cast<llama_kv_cache *>(mem);
+    if (!kv) {
+        return -1;
+    }
+    const auto & cells = kv->get_cells(seq_id);
+    return cells.size() - cells.get_used();
+}
+
 bool llama_memory_can_shift(llama_memory_t mem) {
     if (!mem) {
         return false;
@@ -7641,6 +7662,13 @@ void llama_opt_epoch(
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
+    return llama_process_with_status(ctx, type, batch, nullptr);
+}
+
+int32_t llama_process_with_status(llama_context * ctx, llama_process_type type, llama_batch_ext * batch, bool * decode_completed) {
+    if (decode_completed) {
+        *decode_completed = false;
+    }
     // a save or a restore of one of the batch's sequences that still copies is waited for, as llama_decode does
     if (ctx->state_async_pending(-1)) {
         for (const auto & tok : batch->tokens) {
@@ -7652,7 +7680,7 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
-        case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+        case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch, decode_completed);
     }
     return -1;
 }

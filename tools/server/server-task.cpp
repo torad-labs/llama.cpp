@@ -1617,6 +1617,10 @@ std::string server_task_result_metrics::to_metrics() {
             "spec_decode_num_reject_rows_total",
             "Speculative: Total draft rows verified by rejection sampling",
             (double) metrics.n_draft_reject_rows
+        }, {
+            "requests_rejected_pool_pressure_total",
+            "Requests rejected because the shared KV pool could not fit them",
+            (double) metrics.requests_rejected_pool_pressure_total
         },
     };
 

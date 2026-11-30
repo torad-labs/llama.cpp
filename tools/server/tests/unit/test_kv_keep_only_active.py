@@ -2,6 +2,7 @@ import os
 import re
 import tempfile
 import threading
+from typing import Generator, cast
 import pytest
 import requests
 from utils import *
@@ -397,7 +398,8 @@ def test_idle_slot_kept_when_snapshot_exceeds_ram_limit():
     assert "__TEST_TAG_CACHE_IDLE_SLOT__" in log.wait_for("__TEST_TAG_CACHE_IDLE_SLOT__")
 
 
-def test_kv_pressure_preserves_idle_tool_continuation():
+def test_pool_pressure_purges_idle_before_rejecting():
+    server.server_metrics = True
     server.no_cache_idle_slots = True
     server.n_ctx = 512
     server.n_batch = 128
@@ -422,6 +424,87 @@ def test_kv_pressure_preserves_idle_tool_continuation():
     })
     assert resumed.status_code == 200
     assert resumed.body["timings"]["cache_n"] >= 349
+    metrics = server.make_request("GET", "/metrics").body
+    assert "llamacpp:requests_rejected_pool_pressure_total 0\n" in metrics
+
+
+@pytest.mark.parametrize("stream,ctx_size", [(False, 512), (True, 512), (False, 1024)])
+def test_pool_pressure_preserves_generators(stream, ctx_size):
+    server.no_cache_idle_slots = True
+    server.server_metrics = True
+    server.n_ctx = ctx_size
+    server.n_slots = 3
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 9}).body["tokens"]
+    assert len(tokens) >= 450
+    generators = [
+        cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+            "prompt": tokens[i * 90:(i + 1) * 90], "id_slot": i,
+            "stream": True, "ignore_eos": True, "n_predict": 145,
+        }))
+        for i in range(2)
+    ]
+    try:
+        for generation in generators:
+            assert next(generation)["stop"] is False
+
+        with requests.post(server.make_url("/completion"), stream=stream, json={
+            "prompt": tokens[:450][::-1], "id_slot": 2, "stream": stream, "n_predict": 1,
+        }) as response:
+            if ctx_size == 512:
+                assert response.status_code == 503
+                assert 1 <= int(response.headers["Retry-After"]) <= 5
+                assert response.json()["error"]["type"] == "pool_pressure_error"
+            else:
+                assert response.status_code == 200
+
+        for generation in generators:
+            final = list(generation)[-1]
+            assert final["stop"] is True
+            assert final["tokens_predicted"] == 145
+    finally:
+        for generation in generators:
+            generation.close()
+
+    metrics = server.make_request("GET", "/metrics").body
+    assert f"llamacpp:requests_rejected_pool_pressure_total {int(ctx_size == 512)}\n" in metrics
+
+
+@pytest.mark.parametrize("admitting", [True, False])
+def test_pool_pressure_open_stream_error(admitting):
+    server.no_cache_idle_slots = True
+    server.n_ctx = 512
+    server.n_threads = 1
+    server.n_batch = 128
+    server.n_ubatch = 128
+    server.prompt_step = 1 if admitting else None
+    server.start()
+
+    tokens = server.make_request("POST", "/tokenize", data={"content": LONG_PROMPT * 5}).body["tokens"]
+    n_prompt, n_predict = (230, 270) if admitting else (120, 220)
+    older = cast(Generator[dict, None, None], server.make_stream_request("POST", "/completion", data={
+        "prompt": tokens[:n_prompt], "id_slot": 0, "stream": True, "ignore_eos": True, "n_predict": n_predict,
+    }))
+    try:
+        assert next(older)["stop"] is False
+        newer = server.make_stream_request("POST", "/completion", data={
+            "prompt": tokens[-160:][::-1], "id_slot": 1, "stream": True, "return_progress": admitting,
+            "ignore_eos": True, "n_predict": 1 if admitting else 220,
+        })
+        first = next(newer)
+        assert "error" not in first
+        error = list(newer)[-1]["error"]
+        assert error["type"] == "pool_pressure_error"
+        assert 1 <= error["retry_after"] <= 5
+        final = list(older)[-1]
+        assert final["stop"] is True
+        assert final["tokens_predicted"] == n_predict
+    finally:
+        older.close()
 
 
 # A conversation parked in RAM stays recoverable whatever takes its slot next: restoring it for a few shared tokens
@@ -830,10 +913,7 @@ def test_young_branch_is_saved_when_every_slot_is_occupied(monkeypatch):
 def test_simultaneous_requests_read_the_shared_prefix_once(monkeypatch, cache_prompt, identical):
     replies = []
     for copy_prefix in (False, True):
-        if copy_prefix:
-            monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1")
-        else:
-            monkeypatch.delenv("LLAMA_SLOT_PREFIX_COPY", raising=False)
+        monkeypatch.setenv("LLAMA_SLOT_PREFIX_COPY", "1" if copy_prefix else "0")
         server.no_cache_idle_slots = True
         server.n_slots = 4
         server.n_ctx = 8192
