@@ -806,14 +806,24 @@ enum class server_prompt_cache_reason { exchange, idle, pressure };
 
 const char * server_prompt_cache_reason_name(server_prompt_cache_reason reason);
 
+// Claims keep only the identity alive, never the bytes of a budget eviction.
+struct server_prompt_cache_claim {
+    std::weak_ptr<const server_prompt_data> snapshot;
+};
+
 struct server_prompt_cache_state {
     server_prompt prompt;
     // shared with a restore that still copies from it (server_prompt_cache::restoring)
     std::shared_ptr<server_prompt_data> data = std::make_shared<server_prompt_data>();
+    std::shared_ptr<const server_prompt_cache_claim> claim;
     // The beginning of the restorable memory, including recurrent/SWA state.
     llama_pos pos_min = 0;
     size_t cached_size = 0;
     server_prompt_cache_reason reason = server_prompt_cache_reason::exchange;
+
+    bool has_other_claims(const server_prompt_cache_claim * owner = nullptr) const {
+        return claim.use_count() > (owner && claim.get() == owner ? 2 : 1);
+    }
 
     size_t size() const {
         if (cached_size != 0) {
@@ -920,7 +930,6 @@ private:
 
     std::list<server_prompt_cache_state>::const_iterator find_cached(
             const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
-    std::list<server_prompt_cache_state>::const_iterator snapshot_entry(const std::weak_ptr<const server_prompt_data> & snapshot) const;
     void insert_state(server_prompt_cache_state && state);
     std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::const_iterator it, bool for_space = false);
 
@@ -937,7 +946,8 @@ public:
     size_t n_entries() const { return states.size(); }
     const server_prompt_cache_state * find_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) const;
     bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const { return find_snapshot(snapshot) != nullptr; }
-    int erase_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot);
+    std::shared_ptr<const server_prompt_cache_claim> claim_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot);
+    int erase_snapshot_claim(std::shared_ptr<const server_prompt_cache_claim> & claim);
 
     server_prompt_cache_stats stats;
 
@@ -958,10 +968,10 @@ public:
             llama_pos pos_min, int32_t n_swa, std::optional<size_t> resident_reuse = std::nullopt,
             const std::vector<common_adapter_lora_info> * lora_new = nullptr);
 
-    // consume: the slot takes the whole snapshot, so the RAM copy goes; otherwise the slot will cut it to the shared
-    // prefix and the copy stays recoverable for the conversation it belongs to
+    // Consume a full restore only when no other parked slot claims the snapshot.
     bool load(server_prompt & prompt, const server_prompt_cache_state * selected, llama_context * ctx_tgt,
-            llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume = true);
+            llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume = true,
+            const server_prompt_cache_claim * owner = nullptr);
 
     void update(const server_prompt_cache_state * protect = nullptr);
 

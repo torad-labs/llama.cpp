@@ -31,6 +31,7 @@
 #include <map>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -587,7 +588,7 @@ struct server_slot {
     server_prompt prompt;
     server_prompt_cache_refusal idle_cache_refusal;
     int64_t t_idle_offload_retry = 0;
-    std::weak_ptr<const server_prompt_data> offloaded_snapshot;
+    std::shared_ptr<const server_prompt_cache_claim> offloaded_claim;
     bool prompt_from_ram = false;
 
     // Copies inherit the same group. Trims may stop actual sharing before the group is cleared.
@@ -606,7 +607,7 @@ struct server_slot {
         if (selected) {
             prefix_share_group.reset();
         }
-        const bool restored = prompt_cache.load(prompt, selected, ctx_tgt, ctx_dft, spec, id, consume);
+        const bool restored = prompt_cache.load(prompt, selected, ctx_tgt, ctx_dft, spec, id, consume, offloaded_claim.get());
         prompt_from_ram = restored && selected;
         return restored;
     }
@@ -625,7 +626,7 @@ struct server_slot {
 
     void prompt_clear() {
         idle_cache_refusal = {};
-        offloaded_snapshot.reset();
+        offloaded_claim.reset();
         prefix_share_group.reset();
         prompt_from_ram = false;
         checkpoints_wait();
@@ -3157,8 +3158,9 @@ private:
     }
 
     bool finish_slot_offload(server_slot & slot, const server_prompt_cache_save & info) {
-        if ((info.result != server_prompt_cache_result::saved && info.result != server_prompt_cache_result::already_cached) ||
-                !prompt_cache->contains(info.snapshot)) {
+        const bool saved = info.result == server_prompt_cache_result::saved || info.result == server_prompt_cache_result::already_cached;
+        auto claim = saved ? prompt_cache->claim_snapshot(info.snapshot) : nullptr;
+        if (!claim) {
             if (info.reason == server_prompt_cache_reason::idle) {
                 slot.t_idle_offload_retry = ggml_time_us() + idle_offload_retry_us;
             }
@@ -3167,7 +3169,7 @@ private:
             return false;
         }
         slot.prompt_clear();
-        slot.offloaded_snapshot = info.snapshot;
+        slot.offloaded_claim = std::move(claim);
         ++(info.reason == server_prompt_cache_reason::idle ? metrics.n_idle_offloads : metrics.n_pressure_offloads);
         SRV_INF("slot_offload slot=%d tokens=%d bytes=%zu reason=%s elapsed_ms=%.2f\n",
                 slot.id, info.n_tokens, info.n_bytes, server_prompt_cache_reason_name(info.reason), info.elapsed_us / 1000.0);
@@ -3342,7 +3344,7 @@ private:
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         slot.idle_cache_refusal = {};
-        slot.offloaded_snapshot.reset();
+        slot.offloaded_claim.reset();
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -4736,9 +4738,9 @@ private:
     }
 
     // returns false if the appendix could not be written completely
-    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    bool save_slot_checkpoints(const std::string & filepath, const server_slot & slot, const server_prompt & prompt, size_t & n_written) const {
         n_written = 0;
-        if (slot.prompt.checkpoints.empty()) {
+        if (prompt.checkpoints.empty()) {
             return true;
         }
         std::ofstream ofs(filepath, std::ios::binary | std::ios::app);
@@ -4748,11 +4750,11 @@ private:
         }
         const uint32_t magic   = SLOT_CKPT_MAGIC;
         const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) slot.prompt.checkpoints.size();
+        const uint32_t count   = (uint32_t) prompt.checkpoints.size();
         ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
         ckpt_write(ofs, &version, sizeof(version), n_written);
         ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : slot.prompt.checkpoints) {
+        for (const auto & ckpt : prompt.checkpoints) {
             const auto & cur = *ckpt;
             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
@@ -4836,16 +4838,10 @@ private:
     static constexpr uint32_t SLOT_DRAFT_MAGIC   = 0x54464453; // "SDFT"
     static constexpr uint32_t SLOT_DRAFT_VERSION = 1;
 
-    // returns false if the draft state could not be written completely
-    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+    template <typename DraftBytes>
+    bool append_slot_draft(const std::string & filepath, const server_slot & slot,
+            const DraftBytes & data_dft, const std::vector<uint8_t> & data_spec, size_t & n_written) const {
         n_written = 0;
-        std::vector<uint8_t> data_dft;
-        std::vector<uint8_t> data_spec;
-        if (ctx_dft != nullptr) {
-            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
-        }
-        common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
             return true;
         }
@@ -4867,6 +4863,17 @@ private:
         }
         SLT_INF(slot, "appended the draft state (%.3f MiB) to '%s'\n", (float) n_written / 1024 / 1024, filepath.c_str());
         return true;
+    }
+
+    bool save_slot_draft(const std::string & filepath, const server_slot & slot, size_t & n_written) const {
+        std::vector<uint8_t> data_dft;
+        std::vector<uint8_t> data_spec;
+        if (ctx_dft != nullptr) {
+            data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
+            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        }
+        common_speculative_get_state(spec.get(), slot.id, data_spec);
+        return append_slot_draft(filepath, slot, data_dft, data_spec, n_written);
     }
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
@@ -4912,7 +4919,36 @@ private:
         return n_read;
     }
 
-    void save_slot_file(const server_task & task, server_slot & slot) {
+    static size_t save_parked_slot_payload(const std::string & filepath, const std::vector<char> & packed,
+            const server_state_bytes & state) {
+        // The RAM format prefixes the same KV payload with io_magic and the source sequence id.
+        constexpr uint32_t cache_magic = 0xaf143cd8;
+        constexpr size_t cache_header_size = sizeof(cache_magic) + sizeof(llama_seq_id);
+        uint32_t magic;
+        if (state.size() <= cache_header_size) {
+            return 0;
+        }
+        std::memcpy(&magic, state.data(), sizeof(magic));
+        if (magic != cache_magic) {
+            return 0;
+        }
+
+        std::ofstream ofs(filepath, std::ios::binary);
+        if (!ofs) {
+            return 0;
+        }
+        const uint32_t header[] = {
+            LLAMA_STATE_SEQ_MAGIC, LLAMA_STATE_SEQ_VERSION, uint32_t(packed.size() / sizeof(llama_token))
+        };
+        size_t n_written = 0;
+        ckpt_write(ofs, header, sizeof(header), n_written);
+        ckpt_write(ofs, packed.data(), packed.size(), n_written);
+        ckpt_write(ofs, state.data() + cache_header_size, state.size() - cache_header_size, n_written);
+        return ofs.flush() ? n_written : 0;
+    }
+
+    void save_slot_file(const server_task & task, const server_slot & slot, const server_prompt_cache_state * parked = nullptr) {
+        const auto & prompt = parked ? parked->prompt : slot.prompt;
         const int64_t t_start = ggml_time_us();
 
         std::string filename = task.slot_action.filename;
@@ -4920,30 +4956,34 @@ private:
 
         std::vector<char> packed;
         try {
-            packed = slot.prompt.tokens.serialize();
+            packed = prompt.tokens.serialize();
         } catch (const std::exception & err) {
             send_error(task, err.what(), ERROR_TYPE_NOT_SUPPORTED);
             return;
         }
 
         GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-        const size_t nwrite = llama_state_seq_save_file(
-            ctx_tgt, filepath.c_str(), slot.id,
-            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        const size_t nwrite = parked ? save_parked_slot_payload(filepath, packed, parked->data->main) :
+            llama_state_seq_save_file(ctx_tgt, filepath.c_str(), slot.id,
+                reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
         if (nwrite == 0) {
             send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
             return;
         }
 
         size_t nwrite_ckpt = 0;
-        slot.checkpoints_wait(); // the appendix reads the checkpoints' bytes
-        if (!save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
+        if (!parked) {
+            slot.checkpoints_wait();
+        }
+        if (!save_slot_checkpoints(filepath, slot, prompt, nwrite_ckpt)) {
             send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
             return;
         }
 
         size_t nwrite_dft = 0;
-        if (!save_slot_draft(filepath, slot, nwrite_dft)) {
+        const bool draft_saved = parked ? append_slot_draft(filepath, slot, parked->data->drft, parked->data->spec, nwrite_dft) :
+            save_slot_draft(filepath, slot, nwrite_dft);
+        if (!draft_saved) {
             send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
             return;
         }
@@ -4956,7 +4996,7 @@ private:
         res->id_slot  = slot.id;
         res->filename = filename;
         res->is_save  = true;
-        res->n_tokens = slot.prompt.tokens.size();
+        res->n_tokens = prompt.tokens.size();
         res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
         res->t_ms     = t_save_ms;
         queue_results.send(std::move(res));
@@ -5194,7 +5234,7 @@ private:
                     for (const auto & slot : slots) {
                         res->n_slots_resident += !slot.prompt.tokens.empty();
                         res->n_slots_idle += !slot.is_processing();
-                        res->n_slots_offloaded += prompt_cache && prompt_cache->contains(slot.offloaded_snapshot);
+                        res->n_slots_offloaded += prompt_cache && slot.offloaded_claim && prompt_cache->contains(slot.offloaded_claim->snapshot);
                     }
                     if (prompt_cache) {
                         res->prompt_cache_bytes = prompt_cache->size();
@@ -5249,22 +5289,13 @@ private:
                         save_slot_file(task, *slot);
                         break;
                     }
-                    const auto snapshot = slot->offloaded_snapshot;
-                    const auto * parked = prompt_cache ? prompt_cache->find_snapshot(snapshot) : nullptr;
+                    const auto * parked = prompt_cache && slot->offloaded_claim ?
+                        prompt_cache->find_snapshot(slot->offloaded_claim->snapshot) : nullptr;
                     if (!parked) {
                         send_error(task, "Unable to save slot: no resident or offloaded state", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    if (!slot->prompt_load(*prompt_cache, parked, false)) {
-                        send_error(task, "Unable to save slot: could not restore offloaded state", ERROR_TYPE_SERVER);
-                        break;
-                    }
-                    // File export borrows KV cells only for the duration of the save.
-                    slot->copy_wait();
-                    prompt_cache->reap(false, parked);
-                    save_slot_file(task, *slot);
-                    slot->prompt_clear();
-                    slot->offloaded_snapshot = snapshot;
+                    save_slot_file(task, *slot, parked);
                 } break;
             case SERVER_TASK_TYPE_SLOT_RESTORE:
                 {
@@ -5283,7 +5314,7 @@ private:
                     }
 
                     slot->idle_cache_refusal = {};
-                    const auto snapshot = slot->offloaded_snapshot;
+                    auto claim = std::move(slot->offloaded_claim);
                     slot->prefix_share_group.reset();
 
                     const int64_t t_start = ggml_time_us();
@@ -5323,7 +5354,7 @@ private:
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
-                        slot->offloaded_snapshot = snapshot;
+                        slot->offloaded_claim = std::move(claim);
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
@@ -5332,9 +5363,8 @@ private:
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
                     if (prompt_cache) {
-                        prompt_cache->erase_snapshot(snapshot);
+                        prompt_cache->erase_snapshot_claim(claim);
                     }
-                    slot->offloaded_snapshot.reset();
 
                     const int64_t t_end = ggml_time_us();
                     slot->t_last_used = t_end;
@@ -5369,7 +5399,7 @@ private:
 
                     size_t n_erased = slot->prompt.tokens.size();
                     if (prompt_cache) {
-                        n_erased += prompt_cache->erase_snapshot(slot->offloaded_snapshot);
+                        n_erased += prompt_cache->erase_snapshot_claim(slot->offloaded_claim);
                     }
                     slot->prompt_clear();
 

@@ -1832,24 +1832,42 @@ size_t server_prompt_cache::n_tokens() const {
     return total_tokens;
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::snapshot_entry(
-        const std::weak_ptr<const server_prompt_data> & snapshot) const {
+template <typename List>
+static auto snapshot_entry(List & states, const std::weak_ptr<const server_prompt_data> & snapshot) {
     const auto data = snapshot.lock();
     return data ? std::find_if(states.begin(), states.end(), [&](const auto & state) { return state.data == data; }) : states.end();
 }
 
 const server_prompt_cache_state * server_prompt_cache::find_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) const {
-    const auto it = snapshot_entry(snapshot);
+    const auto it = snapshot_entry(states, snapshot);
     return it != states.end() ? &*it : nullptr;
 }
 
-int server_prompt_cache::erase_snapshot(const std::weak_ptr<const server_prompt_data> & snapshot) {
-    const auto it = snapshot_entry(snapshot);
+std::shared_ptr<const server_prompt_cache_claim> server_prompt_cache::claim_snapshot(
+        const std::weak_ptr<const server_prompt_data> & snapshot) {
+    const auto it = snapshot_entry(states, snapshot);
+    if (it == states.end()) {
+        return {};
+    }
+    if (!it->claim) {
+        it->claim = std::make_shared<server_prompt_cache_claim>(server_prompt_cache_claim{ snapshot });
+    }
+    return it->claim;
+}
+
+int server_prompt_cache::erase_snapshot_claim(std::shared_ptr<const server_prompt_cache_claim> & claim) {
+    if (!claim) {
+        return 0;
+    }
+    const auto it = snapshot_entry(states, claim->snapshot);
+    claim.reset();
     if (it == states.end()) {
         return 0;
     }
     const int n_tokens = it->prompt.n_tokens();
-    erase_state(it);
+    if (!it->has_other_claims()) {
+        erase_state(it);
+    }
     return n_tokens;
 }
 
@@ -2117,7 +2135,7 @@ server_prompt_cache_result server_prompt_cache::publish(server_prompt_cache_stat
     const auto * saved = &states.back();
     const auto & tokens = saved->prompt.tokens;
     for (auto it = states.begin(); &*it != saved;) {
-        if (&*it != protect && it->prompt.tokens.size() == tokens.size() &&
+        if (&*it != protect && !it->has_other_claims() && it->prompt.tokens.size() == tokens.size() &&
                 are_lora_equal(it->prompt.lora, saved->prompt.lora) &&
                 it->prompt.tokens.get_common_prefix(tokens) == tokens.size()) {
             it = erase_state(it);
@@ -2231,7 +2249,8 @@ static bool state_restore_async() {
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_prompt_cache_state * selected,
-        llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume) {
+        llama_context * ctx_tgt, llama_context * ctx_dft, common_speculative * spec, int32_t id_slot, bool consume,
+        const server_prompt_cache_claim * owner) {
     reap(false, selected);
     if (!selected) {
         return true;
@@ -2279,6 +2298,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_prompt_cache
         SRV_WRN("cache_restore reason=restore_failed slot=%d bytes=%zu retained=1\n", id_slot, it->size());
         return false;
     }
+    consume = consume && !it->has_other_claims(owner);
     SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
     restoring_state transfer = { ctx_tgt, ctx_dft, id_slot, data, t_start, it->prompt.n_tokens(), it->size(),
                                   it->prompt.checkpoints.size(), state_copies(ctx_tgt, ctx_dft), consume, it->reason };
