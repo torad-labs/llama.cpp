@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-cpp.h"
 
 #include <condition_variable>
 #include <cstddef>
@@ -33,9 +34,10 @@ public:
 
     // to_device: host memory is copied to the tensors (a restore) and is only read. Otherwise the tensors are copied to host memory (a save).
     // A copy with no list of device copies (ggml_backend_meta_tensor_ranges) is made here, on the caller's thread.
-    // after: the copies start once these events complete (llama_context::state_fence)
+    // after: the copies start once these events complete (llama_context::state_fence). The job owns them, so no later save records
+    // over an event this thread still waits for
     void submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows = false,
-            const std::vector<ggml_backend_event_t> & after = {});
+            std::vector<ggml_backend_event_ptr> after = {});
 
     // seq_id == -1: any copy. A copy from spare rows no sequence holds (llama_context::state_seq_get_data_staged) has a
     // key of its own under -1, staged_key(), so a decode of the sequence does not wait for it.
@@ -50,7 +52,7 @@ private:
         bool              to_device;
         bool              packed_split = false;
         std::vector<copy> copies;
-        std::vector<ggml_backend_event_t> after;
+        std::vector<ggml_backend_event_ptr> after;
     };
 
     void run();

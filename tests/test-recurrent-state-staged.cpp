@@ -233,6 +233,20 @@ static bool check(llama_model * model, uint32_t n_rs_seq, bool spare) {
         goto done;
     }
 
+    // a plan made before a decode of its sequence copies nothing, with a spare row free or not
+    {
+        llama_state_seq_plan * stale = llama_state_seq_plan_init(ctx, 1, partial);
+        a.assign(llama_state_seq_plan_size(stale), 0xa5);
+        const bool decoded = stale && dec.run({ 1 }, 1);
+        row = 0;
+        const size_t n = decoded ? llama_state_seq_get_data_plan_staged(ctx, stale, a.data(), a.size(), &row) : 1;
+        llama_state_seq_plan_free(stale);
+        if (!decoded || n != 0 || row != -1) {
+            fprintf(stderr, "%s: FAIL, a stale plan copied %zu bytes through row %d\n", what, n, row);
+            goto done;
+        }
+    }
+
     // a full state is not staged
     full_ref.resize(llama_state_seq_get_size(ctx, 1));
     full_ref.resize(llama_state_seq_get_data(ctx, full_ref.data(), full_ref.size(), 1));
