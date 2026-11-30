@@ -7111,6 +7111,10 @@ void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
 
+void llama_synchronize_outputs(llama_context * ctx) {
+    ctx->synchronize_outputs();
+}
+
 float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize_outputs();
 

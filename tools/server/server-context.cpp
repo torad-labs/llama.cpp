@@ -5674,6 +5674,7 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = prepare_batch_view(off, n_batch);
+            bool has_output = false;
             try {
                 scoped_timer t(t_decode, n_decode);
                 common_decode_trace::range trace_dec([&] {
@@ -5683,7 +5684,7 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
-                bool ok = decode(n_batch, off, trace_id);
+                bool ok = decode(n_batch, off, trace_id, has_output);
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -5710,7 +5711,7 @@ private:
                     return "stage=post_decode iteration=" + std::to_string(trace_id) +
                             " rows=" + std::to_string(n_tokens);
                 });
-                post_decode(n_tokens, off, trace_id);
+                post_decode(n_tokens, off, trace_id, has_output);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -6972,7 +6973,7 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off, uint64_t trace_id) {
+    bool decode(int32_t & n_batch, int32_t off, uint64_t trace_id, bool & has_output) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -6998,13 +6999,11 @@ private:
             }
         }
 
-        bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
-        // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             common_decode_trace::range trace_eval([&] {
@@ -7045,9 +7044,6 @@ private:
                 }
             }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
-                llama_synchronize(ctx_tgt);
-            }
         });
 
         if (ret != 0) {
@@ -7106,7 +7102,7 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
-            metrics_post_decode(off, batch.view.size(), has_output);
+            metrics_post_decode(off, batch.view.size());
         }
 
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -7130,10 +7126,15 @@ private:
             }
         }
 
+        return true;
+    }
+
+    void finish_child_prompts(int32_t off, int32_t n_tokens) {
+        // State copies can read the target KV cache.
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too
         for (auto & slot : slots) {
             if (slot.state == SLOT_STATE_DONE_PROMPT && slot.task->is_parent() &&
-                    slot.i_batch >= off && slot.i_batch < off + (int32_t) batch.view.size()) {
+                    slot.i_batch >= off && slot.i_batch < off + n_tokens) {
                 std::vector<server_slot *> children;
                 for (auto & other : slots) {
                     if (other.state == SLOT_STATE_WAIT_OTHER && slot.task->id == other.task->id_parent) {
@@ -7155,8 +7156,6 @@ private:
                 }
             }
         }
-
-        return true;
     }
 
     struct cpu_sample_result {
@@ -7239,37 +7238,71 @@ private:
             (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
     }
 
-    // The slots that verify a draft by sampling its rows, matching or by rejection, do it side by side. Every row is a sample over the
-    // whole vocabulary on the CPU, and slot after slot they were a quarter of a round at 23 sessions (74 ms of 305 on
-    // four cards, 2026-11-19). A slot left out here verifies in post_decode as before.
-    std::vector<spec_verify_result> verify_cpu_batch(int32_t off, int32_t n_batch_tokens, uint64_t trace_id) {
-        const int cpu_threads = std::max(params_base.cpuparams.n_threads, params_base.cpuparams_batch.n_threads);
-        const int n_threads = std::min(cpu_threads, sample_threads_max());
-        if (n_threads < 2 || !spec || !pull_k.empty() || llama_vocab_n_tokens(vocab) < 128*1024 ||
-                !common_speculative_get_synth_probs(spec.get()).empty()) {
-            return {};
-        }
-
-        std::vector<spec_verify_result> results(slots.size());
+    struct spec_verify_batch {
+        int n_threads = 0;
         std::vector<int32_t> ids;
         std::vector<common_speculative_verify> seqs;
-        size_t n_rows = 0;
+        std::vector<spec_verify_result> results;
+    };
+
+    spec_verify_batch prepare_verify_batch(int32_t off, int32_t n_batch_tokens) {
+        static const int prep_us = ggml_ledger_slot("server.verify_prepare_us");
+        const ggml_ledger_timer timer(prep_us);
+        spec_verify_batch verify;
+        if (!spec) {
+            return verify;
+        }
+
+        const int cpu_threads = std::max(params_base.cpuparams.n_threads, params_base.cpuparams_batch.n_threads);
+        verify.n_threads = std::min(cpu_threads, sample_threads_max());
+        const bool parallel = verify.n_threads >= 2 && pull_k.empty() && llama_vocab_n_tokens(vocab) >= 128*1024 &&
+                common_speculative_get_synth_probs(spec.get()).empty();
+
         for (auto & slot : slots) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() || slot.spec_draft.empty() || slot.spec_i_batch.empty() ||
-                    slot.spec_i_batch.front() < off || slot.spec_i_batch.front() >= off + n_batch_tokens ||
-                    slot.backend_sampler || slot.cand_rows || slot.task->params.sampling.n_probs > 0) {
+                    slot.spec_i_batch.front() < off || slot.spec_i_batch.front() >= off + n_batch_tokens) {
                 continue;
             }
-            const bool passive = common_sampler_backend_passive(slot.smpl.get());
+            for (const auto i : slot.spec_i_batch) {
+                if (i < off || i >= off + n_batch_tokens) {
+                    throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
+                }
+            }
+            if (spec_uses_ckpt_tgt(slot.spec_draft.size())) {
+                if (verify.results.empty()) {
+                    verify.results.resize(slots.size());
+                }
+                verify.results[slot.id].smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+            }
+            if (!parallel || slot.backend_sampler || slot.cand_rows || slot.task->params.sampling.n_probs > 0 ||
+                    (slot.use_spec_rejection() && slot.spec_is_replay)) {
+                continue;
+            }
             const bool reject = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
-            if (slot.use_spec_rejection() && slot.spec_is_replay) {
-                continue;
-            }
             common_speculative_verify seq;
             seq.smpl        = slot.smpl.get();
             seq.draft       = &slot.spec_draft;
             seq.n_remaining = slot.n_remaining();
             seq.draft_q     = reject ? &slot.spec_draft_q : nullptr;
+            seq.rows.reserve(slot.spec_i_batch.size());
+            verify.ids.push_back(slot.id);
+            verify.seqs.push_back(std::move(seq));
+        }
+        return verify;
+    }
+
+    void verify_cpu_batch(spec_verify_batch & verify, int32_t off, uint64_t trace_id) {
+        auto & ids = verify.ids;
+        auto & seqs = verify.seqs;
+        if (seqs.size() < 2) {
+            return;
+        }
+
+        size_t n_rows = 0, ready = 0;
+        for (size_t i = 0; i < seqs.size(); ++i) {
+            const auto & slot = slots[ids[i]];
+            auto & seq = seqs[i];
+            const bool passive = common_sampler_backend_passive(seq.smpl);
             for (const auto idx : slot.spec_i_batch) {
                 const auto row = llama_get_sampling_row_ith(ctx_tgt, idx - off);
                 if (!row.logits || row.token != LLAMA_TOKEN_NULL || (!passive && row.sampled_logits != nullptr)) {
@@ -7277,23 +7310,25 @@ private:
                 }
                 seq.rows.push_back(row);
             }
-            if (seq.rows.size() != slot.spec_draft.size() + 1) {
+            if (seq.rows.size() != seq.draft->size() + 1) {
                 continue;
             }
             n_rows += seq.rows.size();
-            ids.push_back(slot.id);
-            seqs.push_back(std::move(seq));
-        }
-        if (seqs.size() < 2) {
-            return {};
-        }
-        // a worker changes the sampler: the copy a checkpoint restore rewinds to is taken first
-        for (const auto id : ids) {
-            auto & slot = slots[id];
-            if (spec_uses_ckpt_tgt(slot.spec_draft.size())) {
-                results[id].smpl_save.reset(common_sampler_clone(slot.smpl.get()));
+            if (ready != i) {
+                ids[ready] = ids[i];
+                seqs[ready] = std::move(seq);
             }
+            ++ready;
         }
+        if (ready < 2) {
+            return;
+        }
+        ids.resize(ready);
+        seqs.resize(ready);
+        if (verify.results.empty()) {
+            verify.results.resize(slots.size());
+        }
+        const int n_threads = verify.n_threads;
 
         common_decode_trace::range trace([&] {
             return "stage=cpu_verify iteration=" + std::to_string(trace_id) + " sequences=" + std::to_string(seqs.size()) +
@@ -7301,31 +7336,29 @@ private:
         });
         common_speculative_sample_and_accept_batch(vocab, seqs, n_threads);
         for (size_t i = 0; i < seqs.size(); ++i) {
-            auto & result = results[ids[i]];
+            auto & result = verify.results[ids[i]];
             result.done     = true;
             result.accepted = std::move(seqs[i].accepted);
             result.error    = seqs[i].error;
         }
-        return results;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off, uint64_t trace_id) {
+    void post_decode(int32_t n_batch_tokens, int32_t off, uint64_t trace_id, bool has_output) {
+        auto verify = prepare_verify_batch(off, n_batch_tokens);
+        if (has_output) {
+            static const int wait_us = ggml_ledger_slot("server.output_wait_us");
+            queue_tasks.yield_to_queue([&]() {
+                const ggml_ledger_timer timer(wait_us);
+                llama_synchronize_outputs(ctx_tgt);
+            });
+        }
+        metrics_finish_decode(off, n_batch_tokens, has_output);
+        finish_child_prompts(off, n_batch_tokens);
+
         pull_recs.clear(); // the records are per decode: batch indices repeat across decodes
-        // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
         };
-
-        iterate(slots, [&](server_slot & slot) {
-            if (slot.spec_i_batch.empty() || !is_inside_view(slot.spec_i_batch.front())) {
-                return;
-            }
-            for (auto & i : slot.spec_i_batch) {
-                if (!is_inside_view(i)) {
-                    throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
-                }
-            }
-        });
 
         auto accept_special_token = [&](server_slot & slot, llama_token token) {
             return params_base.special ||
@@ -7444,7 +7477,7 @@ private:
         });
 
         // speculative decoding - main model sample and accept
-        auto verified = verify_cpu_batch(off, n_batch_tokens, trace_id);
+        verify_cpu_batch(verify, off, trace_id);
         std::vector<server_slot *> spec_slots_to_release;
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
@@ -7471,19 +7504,10 @@ private:
 
             // verify and try to accept the draft
             {
-                // the saved sampler is read only when a partial acceptance restores the checkpoint (below):
-                // never on a recurrent context whose rollback copies cover the whole draft. The clone copies
-                // the grammar's rules and stacks: 15 ms a step with a tool grammar (perf on the live 27B head,
-                // 2026-09-21), so it is taken only when that restore can happen.
-                // a slot verify_cpu_batch took has sampled its rows: its copy was taken there
                 spec_verify_result batched;
-                if (!verified.empty()) {
-                    batched = std::move(verified[slot.id]);
+                if (!verify.results.empty()) {
+                    batched = std::move(verify.results[slot.id]);
                 }
-                const bool may_restore = spec_uses_ckpt_tgt(n_draft);
-                common_sampler_ptr smpl_save(
-                        batched.done ? batched.smpl_save.release() :
-                        may_restore  ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -7579,8 +7603,8 @@ private:
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
-                        GGML_ASSERT(smpl_save && "a restore needs the sampler saved before verification");
-                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                        GGML_ASSERT(batched.smpl_save && "a restore needs the sampler saved before verification");
+                        common_sampler_copy(batched.smpl_save.get(), slot.smpl.get());
 
                         return;
                     }
@@ -7762,8 +7786,9 @@ private:
         n_prompt_queued = 0;
     }
 
-    // has_output is computed by the caller, which also already synchronized the context if it is set
-    void metrics_post_decode(int32_t off, int32_t n_tokens, bool has_output) {
+    void metrics_post_decode(int32_t off, int32_t n_tokens) {
+        static const int prep_us = ggml_ledger_slot("server.metrics_prepare_us");
+        const ggml_ledger_timer timer(prep_us);
         metrics.n_decode++;
         for (const auto & slot : slots) {
             if (slot.is_processing()) {
@@ -7793,14 +7818,14 @@ private:
         }
 
         metrics_queue_prompt(n_prompt_tokens);
+    }
 
+    void metrics_finish_decode(int32_t off, int32_t n_tokens, bool has_output) {
         if (has_output) {
-            // the context is already synchronized, so the timings are correct
             metrics_flush_prompt();
         }
 
-        // advance the prompt timing of the slots that had tokens in this batch
-        // note: a second pass, it must run after the sync to reflect the compute
+        // Advance prompt timing after the wait to include compute.
         const int64_t t_now = ggml_time_us();
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
