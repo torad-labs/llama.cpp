@@ -2224,11 +2224,15 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
         server_prompt_cache_state pending;
         pending.pos_min = pos_min;
         pending.reason = reason;
-        const size_t size_tgt = llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
-        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
         // Serialize the small implementation-specific row before admission, so it
         // is included in the budget rather than appended to an already full cache.
+        // It settles the drafter, which can decode: the plans are made after it.
         common_speculative_get_state(spec, id_slot, pending.data->spec);
+        // one walk of each context's cells for the exact size and the copy
+        const llama_state_seq_plan_ptr plan_tgt(llama_state_seq_plan_init(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE));
+        const llama_state_seq_plan_ptr plan_dft(ctx_dft ? llama_state_seq_plan_init(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : nullptr);
+        const size_t size_tgt = llama_state_seq_plan_size(plan_tgt.get());
+        const size_t size_dft = llama_state_seq_plan_size(plan_dft.get());
         size_t size_new = pending.data->spec.size();
         const auto add_size = [&](size_t value) {
             if (value > SIZE_MAX - size_new) {
@@ -2313,10 +2317,9 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
             reserved_bytes.add(payload, job.state.prompt);
             bool ok = false;
             try {
-                ok = llama_state_seq_get_data_async(ctx_tgt, job.state.data->main.data(), size_tgt, id_slot,
-                            LLAMA_STATE_SEQ_FLAGS_NONE) == size_tgt &&
-                        (!ctx_dft || llama_state_seq_get_data_async(ctx_dft, job.state.data->drft.data(), size_dft, id_slot,
-                            LLAMA_STATE_SEQ_FLAGS_NONE) == size_dft);
+                // A stale plan returns zero before submission. If only one copy started, keep its blob until reap.
+                ok = llama_state_seq_get_data_plan(ctx_tgt, plan_tgt.get(), job.state.data->main.data(), size_tgt, true) == size_tgt &&
+                        (!ctx_dft || llama_state_seq_get_data_plan(ctx_dft, plan_dft.get(), job.state.data->drft.data(), size_dft, true) == size_dft);
             } catch (const std::exception & e) {
                 SRV_ERR("cache_save reason=exception slot=%d error=%s\n", id_slot, e.what());
             }
@@ -2327,17 +2330,16 @@ server_prompt_cache_result server_prompt_cache::save(const server_prompt & promp
                     return server_prompt_cache_result::failed;
                 }
             }
-            SRV_TRC("cache_save reason=saving slot=%d tokens=%d bytes=%zu\n", id_slot, prompt.n_tokens(), size_new);
+            SRV_TRC("cache_save reason=saving slot=%d tokens=%d bytes=%zu setup_us=%lld\n", id_slot, prompt.n_tokens(), size_new,
+                    (long long) (ggml_time_us() - t_start));
             job.copy_ok = ok;
             job.t_placed = ggml_time_us() - t_submit;
             job.n_copies = state_copies(ctx_tgt, ctx_dft);
             saving.splice(saving.end(), submitted);
             return server_prompt_cache_result::saving;
         }
-        if (llama_state_seq_get_data_ext(ctx_tgt, pending.data->main.data(), size_tgt, id_slot,
-                    LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt ||
-                (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, pending.data->drft.data(), size_dft, id_slot,
-                    LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
+        if (llama_state_seq_get_data_plan(ctx_tgt, plan_tgt.get(), pending.data->main.data(), size_tgt, false) != size_tgt ||
+                (ctx_dft && llama_state_seq_get_data_plan(ctx_dft, plan_dft.get(), pending.data->drft.data(), size_dft, false) != size_dft)) {
             SRV_WRN("cache_save reason=serialization_failed slot=%d bytes=%zu\n", id_slot, size_new);
             return server_prompt_cache_result::failed;
         }

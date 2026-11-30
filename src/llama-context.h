@@ -222,8 +222,20 @@ struct llama_context {
     // and every later decode go on at once, a decode of the sequence included. row is the spare row, whose copy
     // state_staged_pending and state_staged_wait answer for, or -1 when the state was copied to dst before returning
     // (no such memory, no row free, a sequence that shares its cell)
-    size_t state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, int32_t & row);
+    size_t state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags, int32_t & row,
+            const llama_state_seq_plan * plan = nullptr);
     uint32_t state_staged_rows() const;
+
+    // one walk of the sequence's cells for its size and its copy (llama_state_seq_plan_init)
+    std::unique_ptr<llama_state_seq_plan> state_seq_plan(llama_seq_id seq_id, llama_state_seq_flags flags);
+    size_t state_seq_get_data_plan(const llama_state_seq_plan & plan, uint8_t * dst, size_t size, bool async);
+
+    // counts the graph runs and state restores: a plan made at another count has moved cells
+    uint64_t state_epoch = 0;
+
+    // Events recorded after the work queued on the backends whose devices hold the copies' tensors: a copy of state_async waits for
+    // these in place of synchronize(). Rows on the CPU device are written by the time decode returns. false: a backend has no events
+    bool state_fence(const std::vector<llama_state_async::copy> & copies, std::vector<ggml_backend_event_ptr> & events);
 
     // a copy one of the two started still runs. seq_id == -1: any copy; a staged one has llama_state_async::staged_key
     void state_async_set_notify(void (*notify)(void *), void * user_data);

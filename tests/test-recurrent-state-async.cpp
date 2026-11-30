@@ -11,6 +11,9 @@
 // others decoding before the copy is waited for, and saved again: the state is the saved one, and no copy of a
 // partial state is pending when its restore returns.
 //
+// A plan of the state (llama_state_seq_plan_init) copies the blocking bytes, partial and full, at once and by the
+// context's thread, the live recurrent rows read before the other sequences are decoded.
+//
 // check_dropped: a placement that leaves a state to move and is followed by no move (what a state restore did until
 // e7598775e) drops the sequences it was for, the one that kept its row included, and the one it displaced.
 // llama_decode answers -4 for a batch that holds one, no state of it and no state of the whole context is saved, a
@@ -89,6 +92,19 @@ static std::vector<uint8_t> blocking(llama_context * ctx, llama_seq_id seq, llam
     return buf;
 }
 
+// the state copied with a plan; async: the other sequences are decoded before the copy is waited for
+static std::vector<uint8_t> planned(decoder & dec, llama_seq_id seq, llama_state_seq_flags flags, bool async) {
+    llama_state_seq_plan * plan = llama_state_seq_plan_init(dec.ctx, seq, flags);
+    std::vector<uint8_t> buf(llama_state_seq_plan_size(plan), 0xa5);
+    buf.resize(plan ? llama_state_seq_get_data_plan(dec.ctx, plan, buf.data(), buf.size(), async) : 0);
+    llama_state_seq_plan_free(plan);
+    if (async && (!dec.run({ 2 }, 2) || !dec.run({ 0, 2 }, 1))) {
+        buf.clear();
+    }
+    llama_state_seq_async_wait(dec.ctx, seq);
+    return buf;
+}
+
 static bool same(const char * what, const char * step, const std::vector<uint8_t> & got, const std::vector<uint8_t> & want) {
     if (!want.empty() && got.size() == want.size() && memcmp(got.data(), want.data(), want.size()) == 0) {
         return true;
@@ -133,6 +149,13 @@ static bool check(llama_model * model, uint32_t n_rs_seq) {
     }
     ref_partial = blocking(ctx, 1, partial);
     ref_all     = blocking(ctx, 1, all);
+
+    if (!same(what, "the planned partial state", planned(dec, 1, partial, false), ref_partial) ||
+        !same(what, "the planned full state", planned(dec, 1, all, false), ref_all) ||
+        !same(what, "the planned partial state, async", planned(dec, 1, partial, true), ref_partial) ||
+        !same(what, "the planned full state, async", planned(dec, 1, all, true), ref_all)) {
+        goto done;
+    }
 
     // a partial state is the recurrent one alone: it is in the buffer when the call returns
     buf.assign(ref_partial.size(), 0xa5);

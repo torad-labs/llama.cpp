@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama.h"
+#include "ggml-cpp.h"
 
 #include <condition_variable>
 #include <cstddef>
@@ -33,7 +34,10 @@ public:
 
     // to_device: host memory is copied to the tensors (a restore) and is only read. Otherwise the tensors are copied to host memory (a save).
     // A copy with no list of device copies (ggml_backend_meta_tensor_ranges) is made here, on the caller's thread.
-    void submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows = false);
+    // after: the copies start once these events complete (llama_context::state_fence). The job owns them, so no later save records
+    // over an event this thread still waits for
+    void submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows = false,
+            std::vector<ggml_backend_event_ptr> after = {});
 
     // seq_id == -1: any copy. A copy from spare rows no sequence holds (llama_context::state_seq_get_data_staged) has a
     // key of its own under -1, staged_key(), so a decode of the sequence does not wait for it.
@@ -49,6 +53,7 @@ private:
         bool              to_device;
         bool              packed_split = false;
         std::vector<copy> copies;
+        std::vector<ggml_backend_event_ptr> after;
     };
 
     void run();
@@ -66,4 +71,25 @@ private:
     bool notifying = false;
     bool stop = false;
     std::thread worker;
+};
+
+// A sequence's state laid out by one walk of its cells (llama_state_seq_plan_init): the parts of the state in wire
+// order, metadata bytes kept here and tensor ranges to copy, so a copy writes the state without a second walk.
+struct llama_state_seq_plan {
+    struct part {
+        ggml_tensor * tensor; // nullptr: the bytes meta[src, src + size)
+        size_t        src;    // the offset in the tensor or in meta
+        size_t        wire;   // the offset in the state
+        size_t        size;
+        bool          now;    // rows other sequences can move (write_tensor_now): copied before the call returns
+    };
+
+    const llama_context * ctx = nullptr;
+    uint64_t              epoch = 0;
+    llama_seq_id          seq_id = -1;
+    llama_state_seq_flags flags = 0;
+    size_t                n_bytes = 0;
+    std::vector<uint8_t>  meta;
+    std::vector<part>     parts;
+    bool                  now = false; // a part is read before the copy returns
 };

@@ -1,0 +1,70 @@
+Copies traced by nsys (lanes2.nsys-rep) inside each server-logged offload/restore window, quiet server, idle offload 30 s.
+Memory kinds: 0 pageable, 1 pinned, 2 device. Thread 4795 is the server main thread (it launches the decode graphs).
+
+32768-token conversation, offload: log 36121 tokens 1.520 GB in 489 ms
+  thread main dev0 kind 2->0: 187 copies, 176 MB, -13..268 ms, engine busy 213.8 ms
+  thread main dev1 kind 2->0: 138 copies, 170 MB, 20..268 ms, engine busy 12.6 ms
+  thread main dev2 kind 2->0: 138 copies, 170 MB, 22..268 ms, engine busy 12.1 ms
+  thread main dev3 kind 2->0: 138 copies, 170 MB, 24..268 ms, engine busy 11.8 ms
+  thread 5340 dev3 kind 2->1: 196 copies, 105 MB, 265..439 ms, engine busy 3.0 ms
+  thread 5341 dev2 kind 2->1: 196 copies, 105 MB, 265..439 ms, engine busy 2.7 ms
+  thread 5342 dev0 kind 2->1: 196 copies, 105 MB, 265..439 ms, engine busy 2.9 ms
+  thread 5343 dev1 kind 2->1: 196 copies, 105 MB, 265..439 ms, engine busy 3.0 ms
+  thread 5385 dev3 kind 2->1: 30 copies, 22 MB, 273..316 ms, engine busy 0.6 ms
+  thread 5386 dev2 kind 2->1: 30 copies, 22 MB, 273..316 ms, engine busy 0.6 ms
+  thread 5387 dev0 kind 2->1: 30 copies, 22 MB, 273..316 ms, engine busy 0.6 ms
+  thread 5388 dev1 kind 2->1: 30 copies, 22 MB, 274..316 ms, engine busy 0.6 ms
+
+32768-token conversation, restore: log 36121 tokens 1.520 GB in 113 ms
+  thread main dev0 kind 0->2: 861 copies, 206 MB, 2..151 ms, engine busy 4.6 ms
+  thread main dev0 kind 2->0: 2 copies, 2 MB, 151..152 ms, engine busy 0.1 ms
+  thread main dev1 kind 0->2: 861 copies, 206 MB, 2..151 ms, engine busy 4.6 ms
+  thread main dev1 kind 2->0: 1 copies, 2 MB, 151..151 ms, engine busy 0.1 ms
+  thread main dev2 kind 0->2: 861 copies, 206 MB, 2..151 ms, engine busy 4.6 ms
+  thread main dev2 kind 2->0: 1 copies, 2 MB, 152..152 ms, engine busy 0.1 ms
+  thread main dev3 kind 0->2: 861 copies, 206 MB, 2..152 ms, engine busy 4.6 ms
+  thread main dev3 kind 2->0: 1 copies, 2 MB, 152..152 ms, engine busy 0.1 ms
+  thread 5340 dev3 kind 1->2: 196 copies, 105 MB, 95..106 ms, engine busy 2.6 ms
+  thread 5340 dev3 kind 2->1: 102 copies, 23 MB, 151..153 ms, engine busy 0.5 ms
+  thread 5341 dev2 kind 1->2: 196 copies, 105 MB, 95..108 ms, engine busy 2.5 ms
+  thread 5341 dev2 kind 2->1: 102 copies, 23 MB, 151..156 ms, engine busy 0.5 ms
+  thread 5342 dev0 kind 1->2: 196 copies, 105 MB, 96..108 ms, engine busy 2.5 ms
+  thread 5342 dev0 kind 2->1: 144 copies, 28 MB, 151..155 ms, engine busy 0.7 ms
+  thread 5343 dev1 kind 1->2: 196 copies, 105 MB, 96..108 ms, engine busy 2.6 ms
+  thread 5343 dev1 kind 2->1: 102 copies, 23 MB, 151..156 ms, engine busy 0.6 ms
+  thread 5385 dev3 kind 1->2: 30 copies, 22 MB, 100..103 ms, engine busy 0.5 ms
+  thread 5386 dev2 kind 1->2: 30 copies, 22 MB, 100..103 ms, engine busy 0.5 ms
+  thread 5387 dev0 kind 1->2: 30 copies, 22 MB, 100..103 ms, engine busy 0.5 ms
+  thread 5388 dev1 kind 1->2: 30 copies, 22 MB, 100..103 ms, engine busy 0.5 ms
+
+131072-token conversation, offload: log 144212 tokens 3.158 GB in 842 ms
+  thread main dev0 kind 2->0: 1451 copies, 198 MB, -18..291 ms, engine busy 11.9 ms
+  thread main dev1 kind 2->0: 1402 copies, 193 MB, 1..291 ms, engine busy 4.6 ms
+  thread main dev2 kind 2->0: 1402 copies, 193 MB, 1..291 ms, engine busy 4.6 ms
+  thread main dev3 kind 2->0: 1402 copies, 193 MB, 1..291 ms, engine busy 4.6 ms
+  thread 5340 dev3 kind 2->1: 449 copies, 355 MB, 275..761 ms, engine busy 10.1 ms
+  thread 5341 dev2 kind 2->1: 449 copies, 355 MB, 275..761 ms, engine busy 10.1 ms
+  thread 5342 dev0 kind 2->1: 449 copies, 355 MB, 275..761 ms, engine busy 10.5 ms
+  thread 5343 dev1 kind 2->1: 449 copies, 355 MB, 275..761 ms, engine busy 10.6 ms
+  thread 5385 dev3 kind 2->1: 88 copies, 81 MB, 291..438 ms, engine busy 2.3 ms
+  thread 5386 dev2 kind 2->1: 88 copies, 81 MB, 291..438 ms, engine busy 2.2 ms
+  thread 5387 dev0 kind 2->1: 88 copies, 81 MB, 291..438 ms, engine busy 2.4 ms
+  thread 5388 dev1 kind 2->1: 88 copies, 81 MB, 291..438 ms, engine busy 2.3 ms
+
+131072-token conversation, restore: log 144212 tokens 3.158 GB in 226 ms
+  thread main dev0 kind 0->2: 2020 copies, 228 MB, 24..231 ms, engine busy 6.3 ms
+  thread main dev0 kind 1->2: 4 copies, 2 MB, 233..239 ms, engine busy 0.1 ms
+  thread main dev1 kind 0->2: 2020 copies, 228 MB, 24..231 ms, engine busy 6.3 ms
+  thread main dev1 kind 1->2: 4 copies, 2 MB, 233..239 ms, engine busy 0.1 ms
+  thread main dev2 kind 0->2: 2020 copies, 228 MB, 24..231 ms, engine busy 6.3 ms
+  thread main dev2 kind 1->2: 4 copies, 2 MB, 233..239 ms, engine busy 0.1 ms
+  thread main dev3 kind 0->2: 2020 copies, 228 MB, 24..231 ms, engine busy 6.3 ms
+  thread main dev3 kind 1->2: 4 copies, 2 MB, 233..239 ms, engine busy 0.1 ms
+  thread 5340 dev3 kind 1->2: 433 copies, 355 MB, 174..211 ms, engine busy 8.1 ms
+  thread 5341 dev2 kind 1->2: 433 copies, 355 MB, 174..218 ms, engine busy 7.8 ms
+  thread 5342 dev0 kind 1->2: 433 copies, 355 MB, 174..215 ms, engine busy 7.7 ms
+  thread 5343 dev1 kind 1->2: 433 copies, 355 MB, 174..218 ms, engine busy 7.7 ms
+  thread 5385 dev3 kind 1->2: 86 copies, 81 MB, 202..213 ms, engine busy 1.9 ms
+  thread 5386 dev2 kind 1->2: 86 copies, 81 MB, 202..210 ms, engine busy 1.8 ms
+  thread 5387 dev0 kind 1->2: 86 copies, 81 MB, 202..212 ms, engine busy 2.0 ms
+  thread 5388 dev1 kind 1->2: 86 copies, 81 MB, 202..213 ms, engine busy 1.8 ms

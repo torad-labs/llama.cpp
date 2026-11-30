@@ -86,6 +86,7 @@ not convert or run yet. DSpark is its own phase at the end.
 - [12-four-card-serving.md](12-four-card-serving.md) - hardware measurements, model identity and deployment results.
 - [13-batched-serving-results.md](13-batched-serving-results.md) - the selected four-card profile, its kernel and cache assessment and its fidelity checks.
 - [14-decode-stalls-and-knob-search.md](14-decode-stalls-and-knob-search.md) - where a four-card decode step goes, the graph-capture stall, and what every knob is worth.
+- [22-idle-offload-four-card.md](22-idle-offload-four-card.md) - #325 idle offload and save/restore measured on four RTX PRO 6000 cards: restore against cold prefill, lane overlap, the main-thread copies that stall decode, pool pressure, isolation and cache sizing.
 - [data/model-facts.json](data/model-facts.json) - the numbers above in structured form.
 - [data/sources.md](data/sources.md) - every source used, with what it was trusted for.
 - [data/four-card-knob-trials-20261119.csv](data/four-card-knob-trials-20261119.csv) - every search trial of 2026-11-19, with its build, settings and token hash.
