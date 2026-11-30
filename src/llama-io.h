@@ -15,7 +15,8 @@ public:
     virtual void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) = 0;
 
     // write_tensor for rows that do not stay where they are: a recurrent state's, which the next decode moves or writes
-    // over, a decode of other sequences included. A writer that copies its tensors later copies these before it returns
+    // over, a decode of other sequences included. A writer that copies its tensors later reads these before that
+    // decode does: before it returns, or by copies it queues ahead of the decode on the streams the decode runs on
     virtual void write_tensor_now(ggml_tensor * tensor, size_t offset, size_t size) {
         write_tensor(tensor, offset, size);
     }
@@ -42,7 +43,8 @@ public:
         read_tensor(tensor, offset, size);
     }
 
-    // Complete the upload before returning, so the caller can publish metadata that exposes these bytes.
+    // The upload lands before anything reads these bytes through the metadata the caller publishes next: before it
+    // returns, or by copies queued ahead of the next decode on the streams it runs on.
     virtual void read_tensor_immediate(ggml_tensor * tensor, size_t offset, size_t size) {
         read_tensor_now(tensor, offset, size);
     }

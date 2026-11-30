@@ -14098,6 +14098,58 @@ static ggml_backend_dev_t ggml_backend_cuda_get_physical_device(ggml_backend_dev
     return ggml_backend_reg_dev_get(dev->reg, ggml_cuda_get_physical_device(ctx->device));
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// ggml_backend_tensor_copy_n_async_t: the copies of plain tensors that fit ggml_cuda_copy_2d_batch_max go to one kernel
+// over descriptors written to scratch; the others (a q8_0 layout, a host-mapped buffer, a large copy, an outer capture)
+// are the copies of ggml_backend_tensor_{get,set}_2d_async.
+static bool ggml_backend_cuda_tensor_copy_n_async(ggml_backend_t backend, const ggml_backend_tensor_copy_2d * copies, size_t n,
+        bool write, void * scratch) {
+    static_assert(sizeof(ggml_cuda_copy_2d_descriptor) <= sizeof(ggml_backend_tensor_copy_2d), "a descriptor outgrows its scratch");
+    static_assert(alignof(ggml_cuda_copy_2d_descriptor) <= 16, "a descriptor needs more than the scratch's alignment");
+    if ((uintptr_t) scratch % 16 != 0) {
+        return false;
+    }
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    const auto dev_buft = ggml_backend_cuda_buffer_type(ctx->device);
+
+    auto * descs = static_cast<ggml_cuda_copy_2d_descriptor *>(scratch);
+    size_t n_descs = 0;
+    const ggml_tensor * prev = nullptr;
+    bool plain = false;
+    for (size_t i = 0; i < n; ++i) {
+        const auto & c = copies[i];
+        if (c.size == 0 || c.rows == 0) {
+            continue;
+        }
+        if (c.tensor != prev) {
+            prev = c.tensor;
+            auto * buf = c.tensor->view_src ? c.tensor->view_src->buffer : c.tensor->buffer;
+            plain = !ctx->outer_capture && buf && buf->buft == dev_buft && !ggml_cuda_buffer_is_host_mapped(c.tensor);
+            if (plain && write) {
+                ggml_cuda_q8_register(buf, c.tensor);
+            }
+            plain = plain && !ggml_cuda_q8_layout_of(c.tensor).base;
+        }
+        if (plain && c.size*c.rows <= ggml_cuda_copy_2d_batch_max) {
+            auto * tensor = (unsigned char *) c.tensor->data + c.offset;
+            auto * host   = (unsigned char *) c.data;
+            descs[n_descs++] = write ?
+                ggml_cuda_copy_2d_descriptor{ host, tensor, c.size, c.rows, c.stride_data, c.stride_tensor } :
+                ggml_cuda_copy_2d_descriptor{ tensor, host, c.size, c.rows, c.stride_tensor, c.stride_data };
+        } else if (write) {
+            ggml_backend_tensor_set_2d_async(backend, c.tensor, c.data, c.offset, c.size, c.rows, c.stride_tensor, c.stride_data);
+        } else {
+            ggml_backend_tensor_get_2d_async(backend, c.tensor, c.data, c.offset, c.size, c.rows, c.stride_tensor, c.stride_data);
+        }
+    }
+    if (n_descs > 0) {
+        ggml_cuda_copy_2d_batch(ctx->stream(), descs, n_descs);
+    }
+    return true;
+}
+#endif
+
 static bool ggml_backend_cuda_copy_split_rows(ggml_backend_t backend, ggml_backend_buffer_t staging, void * host,
         ggml_tensor * const * tensors, const size_t * offsets, const size_t * widths, const size_t * pitches,
         size_t count, size_t rows, size_t stride, bool write) {
@@ -14151,6 +14203,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_copy_split_rows") == 0) {
         return (void *) ggml_backend_cuda_copy_split_rows;
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_tensor_copy_n_async") == 0) {
+        return (void *) ggml_backend_cuda_tensor_copy_n_async;
+    }
+#endif
     if (strcmp(name, "ggml_backend_dev_get_physical_device") == 0) {
         return (void *) ggml_backend_cuda_get_physical_device;
     }

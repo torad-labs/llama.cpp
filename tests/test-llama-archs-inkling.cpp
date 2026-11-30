@@ -614,9 +614,154 @@ bool compact_greedy(std::size_t seed, const std::vector<ggml_backend_dev_t> & de
     return ok;
 }
 
+// A session whose newest tokens fill the F16 hot ring (--kv-mixed) at the served attention geometry (8 KV heads of 128
+// on 8 global layers, 32 KiB a pair, 1024 hot cells a slot on 23 slots), saved and restored with the async calls: the
+// time each call holds the calling thread, which decodes every other session, and the time until its copies are
+// done. "fragmented": the session's last tokens were decoded beside eight others, so its hot pairs are scattered.
+// Every restore is checked against the state it restored, and one save is waited for after a decode of the others.
+// LLAMA_TEST_HOT_STATE_TOKENS: the session's tokens (32768).
+int bench_hot_state(size_t seed, const std::vector<ggml_backend_dev_t> & devs) {
+    set_env("LLAMA_INKLING2_KV_MIXED", "1");
+    const char * tokens_arg = getenv("LLAMA_TEST_HOT_STATE_TOKENS");
+    const llama_pos n_tokens = tokens_arg ? std::atoi(tokens_arg) : 32768;
+    constexpr uint32_t n_seq = 23;
+    constexpr uint32_t n_side = 8;
+    constexpr int runs = 5;
+
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true, false, 16);
+    const auto set = [&](llm_kv key, uint32_t value) {
+        gguf_set_val_u32(gguf.get(), llama_arch_kv_name(LLM_ARCH_INKLING2, key).c_str(), value);
+    };
+    set(LLM_KV_ATTENTION_HEAD_COUNT, 16);
+    set(LLM_KV_ATTENTION_HEAD_COUNT_KV, 8);
+    set(LLM_KV_ATTENTION_KEY_LENGTH, 128);
+    set(LLM_KV_ATTENTION_VALUE_LENGTH, 128);
+    llama_model_ptr model = get_model(gguf.get(), nullptr, seed, 0.0f, devs,
+            devs.size() > 1 ? LLAMA_SPLIT_MODE_TENSOR : LLAMA_SPLIT_MODE_LAYER);
+
+    llama_context_params params = llama_context_default_params();
+    // the session's tokens, its 1024 decoded beside the others, and each other session's 256 + 1024
+    params.n_ctx = n_tokens + 1024 + n_side*(256 + 1024) + 4096;
+    params.n_batch = 2048;
+    params.n_ubatch = 512;
+    params.n_seq_max = n_seq;
+    params.kv_unified = true;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.type_k = params.type_v = GGML_TYPE_Q4_0;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    if (!ctx) {
+        throw std::runtime_error("hot state: the context was not created");
+    }
+    llama_state_seq_size info = {};
+    llama_state_seq_size_info(ctx.get(), &info);
+
+    const auto prefill = [&](llama_seq_id seq, llama_pos n, size_t salt) {
+        const auto tokens = get_tokens(n, 128, seed + salt);
+        for (llama_pos at = 0; at < n; at += (llama_pos) params.n_batch) {
+            common_batch batch(ctx.get());
+            const llama_pos end = std::min<llama_pos>(n, at + (llama_pos) params.n_batch);
+            for (llama_pos i = at; i < end; ++i) {
+                batch.add(tokens[i], i, seq, i == n - 1);
+            }
+            if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                throw std::runtime_error("hot state: prefill failed");
+            }
+        }
+    };
+    const auto ms = [](int64_t us) { return us/1000.0; };
+    const auto median = [](std::vector<int64_t> v) { std::sort(v.begin(), v.end()); return v[v.size()/2]; };
+
+    const auto measure = [&](const char * label) {
+        const size_t size = llama_state_seq_get_size(ctx.get(), 0);
+        std::vector<uint8_t> blob(size), check(size);
+        std::vector<int64_t> save_call, save_done, restore_call, restore_done;
+        for (int r = 0; r < runs; ++r) {
+            const int64_t t0 = ggml_time_us();
+            if (llama_state_seq_get_data_async(ctx.get(), blob.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
+                throw std::runtime_error("hot state: save failed");
+            }
+            const int64_t t1 = ggml_time_us();
+            llama_state_seq_async_wait(ctx.get(), 0);
+            save_call.push_back(t1 - t0);
+            save_done.push_back(ggml_time_us() - t0);
+
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, -1, -1);
+            const int64_t t2 = ggml_time_us();
+            if (llama_state_seq_set_data_async(ctx.get(), blob.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
+                throw std::runtime_error("hot state: restore failed");
+            }
+            const int64_t t3 = ggml_time_us();
+            llama_state_seq_async_wait(ctx.get(), 0);
+            restore_call.push_back(t3 - t2);
+            restore_done.push_back(ggml_time_us() - t2);
+            if (llama_state_seq_get_data(ctx.get(), check.data(), size, 0) != size || check != blob) {
+                throw std::runtime_error(std::string("hot state: a restore differs from its state (") + label + ")");
+            }
+        }
+        fprintf(stderr, "inkling2 hot state %s (%zu device(s)): state %.1f MB, hot ring %u pairs of %zu bytes = %.1f MB;"
+                " save holds the caller %.1f ms, done in %.1f ms; restore holds the caller %.1f ms, done in %.1f ms\n",
+                label, devs.size(), size/1e6, info.hot_pairs_per_stream, info.hot_bytes_per_pair,
+                double(info.hot_pairs_per_stream)*info.hot_bytes_per_pair/1e6,
+                ms(median(save_call)), ms(median(save_done)), ms(median(restore_call)), ms(median(restore_done)));
+    };
+
+    prefill(0, n_tokens, 0);
+    measure("contiguous");
+
+    // the session's next tokens decoded one a step beside eight other sessions, as a served decode takes them
+    for (uint32_t s = 1; s <= n_side; ++s) {
+        prefill(s, 256, s);
+    }
+    const auto steps = get_tokens(1024, 128, seed + 99);
+    for (size_t i = 0; i < steps.size(); ++i) {
+        common_batch batch(ctx.get());
+        for (uint32_t s = 0; s <= n_side; ++s) {
+            batch.add(steps[(i + s) % steps.size()], (s == 0 ? n_tokens : 256) + (llama_pos) i, (llama_seq_id) s, s == 0);
+        }
+        if (llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            throw std::runtime_error("hot state: decode failed");
+        }
+    }
+    measure("fragmented");
+
+    // A save whose copies are still queued when the others decode a step, which can move the rows under them, holds the
+    // bytes of a blocking save made before that step. One made after it differs: the step ages the hot pairs it keeps.
+    const size_t size = llama_state_seq_get_size(ctx.get(), 0);
+    std::vector<uint8_t> blob(size), check(size);
+    if (llama_state_seq_get_data(ctx.get(), check.data(), size, 0) != size) {
+        throw std::runtime_error("hot state: save failed");
+    }
+    if (llama_state_seq_get_data_async(ctx.get(), blob.data(), size, 0, LLAMA_STATE_SEQ_FLAGS_NONE) != size) {
+        throw std::runtime_error("hot state: save failed");
+    }
+    int decoded = 0;
+    {
+        // blob is written until the save is waited for, also when what is between throws
+        struct waiter {
+            llama_context * ctx;
+            ~waiter() { llama_state_seq_async_wait(ctx, 0); }
+        } wait = { ctx.get() };
+        common_batch batch(ctx.get());
+        for (uint32_t s = 1; s <= n_side; ++s) {
+            batch.add(steps[s], 256 + (llama_pos) steps.size(), (llama_seq_id) s, s == 1);
+        }
+        decoded = llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    }
+    if (decoded != 0) {
+        throw std::runtime_error("hot state: decode failed");
+    }
+    if (check != blob) {
+        throw std::runtime_error("hot state: a save waited for after a decode of the others differs from a blocking save");
+    }
+    return 0;
+}
+
 } // namespace
 
 int test_inkling_split(const std::string & name, size_t seed, const std::vector<ggml_backend_dev_t> & devs) {
+    if (name == "hot-state") {
+        return bench_hot_state(seed, devs);
+    }
     if (devs.size() < 2) {
         fprintf(stderr, "inkling2 split %s: a tensor split needs two ranks, %zu given\n", name.c_str(), devs.size());
         return 1;

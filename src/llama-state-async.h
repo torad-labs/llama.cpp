@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -32,12 +34,23 @@ public:
     llama_state_async();
     ~llama_state_async();
 
+    // Rows other sequences can move (write_tensor_now, read_tensor_now) are copied on the stream that decodes into them,
+    // through pinned host memory that mirrors their ranges of the state. The caller's thread only queues them: the next
+    // decode on that stream comes after them. The job submitted with them waits for them, copies a save's bytes to the
+    // state and gives the pinned memory back for the next state. stream_of(parent, buffer): the backend whose stream
+    // decodes into buffer, which is parent or, for a split tensor, the buffer of one of parent's ranks. A row with no such
+    // stream, or no pinned memory, is copied on the caller's thread once sync has waited for the decodes queued.
+    struct ordered;
+    using stream_fn = std::function<ggml_backend_t(ggml_backend_buffer_t parent, ggml_backend_buffer_t buffer)>;
+    std::shared_ptr<ordered> queue_ordered(const std::vector<copy> & copies, bool to_device, const stream_fn & stream_of,
+            const std::function<void()> & sync);
+
     // to_device: host memory is copied to the tensors (a restore) and is only read. Otherwise the tensors are copied to host memory (a save).
     // A copy with no list of device copies (ggml_backend_meta_tensor_ranges) is made here, on the caller's thread.
     // after: the copies start once these events complete (llama_context::state_fence). The job owns them, so no later save records
-    // over an event this thread still waits for
+    // over an event this thread still waits for. now: the rows queue_ordered queued for this state, finished first
     void submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows = false,
-            std::vector<ggml_backend_event_ptr> after = {});
+            std::vector<ggml_backend_event_ptr> after = {}, std::shared_ptr<ordered> now = nullptr);
 
     // seq_id == -1: any copy. A copy from spare rows no sequence holds (llama_context::state_seq_get_data_staged) has a
     // key of its own under -1, staged_key(), so a decode of the sequence does not wait for it.
@@ -54,9 +67,16 @@ private:
         bool              packed_split = false;
         std::vector<copy> copies;
         std::vector<ggml_backend_event_ptr> after;
+        std::shared_ptr<ordered> now;
     };
 
     void run();
+    void finish(ordered & now);
+
+    // pinned host memory of ordered copies, kept for the next ones
+    ggml_backend_buffer_t pinned_take(ggml_backend_buffer_type_t buft, size_t size);
+    std::mutex pinned_mutex;
+    std::vector<ggml_backend_buffer_t> pinned_free;
 
     // LLAMA_STATE_ASYNC_CHUNK_KIB: the bytes of one copy call, which is a batch of copies that follow each other or a part of a larger copy. A copy engine takes copies of one direction in the order they come, so a small copy of another stream waits for one chunk at most. 0: a job's copies are one call
     const size_t chunk;

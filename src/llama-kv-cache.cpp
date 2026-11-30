@@ -999,6 +999,7 @@ llama_memory_context_ptr llama_kv_cache::init_full() {
 
 llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool optimize) {
     GGML_UNUSED(optimize);
+    owner_context = lctx;
 
     bool do_shift = get_has_shift();
 
@@ -5751,6 +5752,10 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     if (sinfo.empty() || sinfo.size() == 0) {
         return;
     }
+
+    // the rows may be another sequence's reclaimable rows, which its save still copies on a decode stream
+    // (llama_state_async::queue_ordered): these zeros, written on this thread, come after
+    if (owner_context) { llama_synchronize(owner_context); }
 
     const auto & cells = v_cells[strm];
 

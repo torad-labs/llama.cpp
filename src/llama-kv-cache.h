@@ -405,6 +405,9 @@ private:
     const llama_model & model;
     const llama_hparams & hparams;
 
+    // the context whose decodes use this cache (init_update): its streams can still read rows that state_clear zeroes
+    llama_context * owner_context = nullptr;
+
     struct kv_layer {
         // layer index in the model
         // note: can be different from the layer index in the KV cache
