@@ -1461,7 +1461,7 @@ void llama_context::sched_reserve() {
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
                 slot_buf_size[i] = std::max(slot_buf_size[i], pp_buf_size[i] + embd_margin);
             }
-        } else if (graph_shared && (graph_prompt_kept || graph_slot_mtp_seq_tokens > 0)) {
+        } else if (graph_shared && (graph_prompt_kept || graph_prompt_shapes || graph_slot_mtp_seq_tokens > 0)) {
             for (size_t i = 0; i < backend_ptrs.size(); ++i) {
                 if (ggml_backend_sched_buffer_is_shared(sched.get(), backend_ptrs[i]) || pp_buf_size[i] > 0) {
                     slot_buf_size[i] = std::max(slot_buf_size[i], pp_buf_size[i]);
@@ -2430,6 +2430,14 @@ bool llama_context::supports_embd_row() const {
     return model.arch == LLM_ARCH_DFLASH && layer_inp_src() != nullptr;
 }
 
+bool llama_context::supports_chunked_draft_feed() const {
+    const bool ok_out = cparams.embeddings_nextn_dev ? h_nextn_dev != nullptr : !cparams.embeddings_nextn;
+    const bool can_split = cparams.causal_attn ||
+        (dynamic_cast<const llama_kv_cache_iswa *>(memory.get()) != nullptr &&
+         llm_graph_params::is_chunked_inkling_draft_feed(model, cparams, 0, true));
+    return ok_out && can_split;
+}
+
 ggml_tensor * llama_context::layer_inp_src() const {
     ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
     if (src == nullptr) {
@@ -2908,7 +2916,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool mtp_shape = graph_slot_mtp_seq_tokens > 0 && ubatch.equal_seqs() &&
         ubatch.n_seq_tokens <= graph_slot_mtp_seq_tokens && ubatch.n_tokens <= graph_slot_max_rows;
     const bool prompt_shape = graph_prompt_shapes && ubatch.n_seqs == 1 && ubatch.n_tokens > graph_slot_max_tokens &&
-        ubatch.n_tokens <= graph_prompt_shape_max && (ubatch.n_tokens & (ubatch.n_tokens - 1)) == 0;
+        ((ubatch.n_tokens <= graph_prompt_shape_max && (ubatch.n_tokens & (ubatch.n_tokens - 1)) == 0) ||
+         ubatch.n_tokens == cparams.n_ubatch);
     // Keep draft feed and block graphs in the draft context's slots, even above graph_slot_max_tokens.
     static const bool draft_slots_legacy = ggml_env_switch("LLAMA_DRAFT_GRAPH_SLOTS_LEGACY");
     const bool draft_shape = model.arch == LLM_ARCH_DFLASH && !draft_slots_legacy;
@@ -3707,7 +3716,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     GGML_ASSERT(n_tokens_all <= cparams.n_batch);
 
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+    const bool chunk_feed = dynamic_cast<const llama_kv_cache_iswa *>(memory.get()) != nullptr &&
+        llm_graph_params::is_chunked_inkling_draft_feed(
+                model, cparams, n_outputs_all, balloc->get_batch().embd || has_embd_row);
+
+    GGML_ASSERT((cparams.causal_attn || chunk_feed || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -3736,8 +3749,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
-    const bool chunk_feed = llm_graph_params::is_chunked_inkling_draft_feed(
-            model, cparams, n_outputs_all, balloc->get_batch().embd || has_embd_row);
     const auto init_batch = [&]() -> llama_memory_context_ptr {
         if (!chunk_feed) {
             return memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
@@ -7016,6 +7027,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
+bool llama_supports_chunked_draft_feed(const llama_context * ctx) {
+    return ctx && ctx->supports_chunked_draft_feed();
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

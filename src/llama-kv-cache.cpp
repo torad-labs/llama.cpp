@@ -3134,13 +3134,15 @@ struct llama_kv_delta_buf {
         std::vector<std::vector<uint8_t>> spill;
     };
 
+    static constexpr int    n_slots        = 4;
     ggml_context          * ctx            = nullptr;
     ggml_backend_buffer_t   buffer         = nullptr;
     ggml_tensor           * tensor         = nullptr;
     ggml_backend_t          upload_backend = nullptr;
-    slot_t                  slots[2]       = {};
+    slot_t                  slots[n_slots] = {};
     int                     cur_slot       = 0;
     size_t                  stage_used     = 0;
+    size_t                  max_stage_cap  = 0;
     bool                    batch_spans    = true;
 
     std::vector<ggml_tensor *> pending_tensors;
@@ -3169,6 +3171,7 @@ struct llama_kv_delta_buf {
         }
         cur_slot = 0;
         stage_used = 0;
+        max_stage_cap = 0;
     }
 
     ~llama_kv_delta_buf() {
@@ -3199,7 +3202,8 @@ struct llama_kv_delta_buf {
             sl.upload_pending = false;
         }
         if (need_bytes > sl.stage_cap) {
-            const size_t new_cap = std::max<size_t>(need_bytes, std::max<size_t>(sl.stage_cap * 2, 65536));
+            const size_t new_cap = std::max<size_t>(need_bytes, std::max<size_t>(std::max(sl.stage_cap * 2, max_stage_cap), 262144));
+            max_stage_cap = std::max(max_stage_cap, new_cap);
             if (sl.stage_buf) {
                 ggml_backend_buffer_free(sl.stage_buf);
                 sl.stage_buf = nullptr;
@@ -3284,7 +3288,7 @@ struct llama_kv_delta_buf {
         if (sl.uploaded) {
             ggml_backend_event_record(sl.uploaded, upload_backend);
             sl.upload_pending = true;
-            cur_slot ^= 1;
+            cur_slot = (cur_slot + 1) % n_slots;
         } else {
             ggml_backend_synchronize(upload_backend);
             stage_used = 0;

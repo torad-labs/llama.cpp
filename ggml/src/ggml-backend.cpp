@@ -2782,6 +2782,18 @@ ggml_backend_sched_t ggml_backend_sched_new(
     return sched;
 }
 
+static void ggml_backend_sched_retire_meta(ggml_backend_sched_t sched) {
+    if (!sched->is_alloc) {
+        return;
+    }
+    for (int i = 0; i < sched->n_splits; i++) {
+        ggml_backend_t backend = sched->backends[sched->splits[i].backend_id];
+        if (ggml_backend_is_meta(backend)) {
+            ggml_backend_meta_retire_graph(backend, sched->splits[i].graph.uid, sched->splits[i].graph.uid_parent);
+        }
+    }
+}
+
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
@@ -2824,6 +2836,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_retire_meta(sched);
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
