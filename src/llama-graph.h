@@ -328,7 +328,6 @@ public:
     ggml_tensor * draw = nullptr; // I32 [2, n_outputs]
 
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
-    std::array<uint64_t, 4> binding_generation = {};
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -1058,6 +1057,8 @@ struct llm_graph_params {
     bool candidates_first_nan = false;
     bool candidates_sample = false;
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
+
+    std::array<uint64_t, 4> binding_generation = {};
 
     static bool is_chunked_inkling_draft_feed(
             const llama_model & model, const llama_cparams & cparams, uint32_t n_outputs, bool has_features);
