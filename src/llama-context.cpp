@@ -1786,6 +1786,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // an update shifts or copies rows of whichever sequences it is pending for: a save or a restore that still copies is waited for
         state_async_wait(-1);
+        ++state_epoch;
 
         // reset the previous graph result to make sure that it won't be reused
         // TODO: change the mctx->apply() to return information if a graph reserve is needed
@@ -3323,6 +3324,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
     llama_outputs_pending_guard pending{outputs_pending};
+    ++state_epoch;
 
     mtp_index.tensor = nullptr;
     nextn_order.clear();
@@ -3595,6 +3597,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
         ggml_ledger_add(slot_rows, (int64_t) batch_inp.tokens.size());
     }
     llama_outputs_pending_guard pending{outputs_pending};
+    ++state_epoch;
 
     // An unconsumed selection from an earlier decode is not a draft step.
     mtp_index.tensor = nullptr;
@@ -5238,6 +5241,7 @@ ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched,
    ggml_backend_sched_t   sched_gf) {
+    ++state_epoch;
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -6244,6 +6248,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
 
 size_t llama_context::state_read_data(llama_io_read_i & io) {
     check_state_loop_count();
+    ++state_epoch;
 
     // the cells replaced here are those a save or a restore may still copy
     state_async_wait(-1);
@@ -6294,6 +6299,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     check_state_loop_count();
+    ++state_epoch;
 
     if (memory_update(false)) {
         synchronize();

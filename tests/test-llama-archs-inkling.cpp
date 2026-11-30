@@ -187,7 +187,7 @@ void check_async_state_churn(llama_context * ctx, size_t seed) {
     constexpr llama_seq_id n_seqs = 3;
     constexpr llama_pos n_tokens = 160;
     constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_NONE;
-    std::array<std::vector<uint8_t>, n_seqs> sync, async, restored;
+    std::array<std::vector<uint8_t>, n_seqs> sync, async, planned, restored;
     record discarded;
     size_t bytes = 0;
     for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
@@ -195,6 +195,7 @@ void check_async_state_churn(llama_context * ctx, size_t seed) {
         const size_t size = llama_state_seq_get_size(ctx, seq);
         sync[seq].resize(size);
         async[seq].resize(size);
+        planned[seq].resize(size);
         restored[seq].resize(size);
         bytes += size;
     }
@@ -220,12 +221,27 @@ void check_async_state_churn(llama_context * ctx, size_t seed) {
     if (sync != async) {
         throw std::runtime_error("inkling2: queued saves differ from sync saves");
     }
+    // one walk of each sequence's cells sizes and copies its state
+    for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
+        llama_state_seq_plan * plan = llama_state_seq_plan_init(ctx, seq, flags);
+        const size_t size = llama_state_seq_plan_size(plan) == planned[seq].size() ?
+            llama_state_seq_get_data_plan(ctx, plan, planned[seq].data(), planned[seq].size(), true) : 0;
+        llama_state_seq_plan_free(plan);
+        if (size != planned[seq].size()) {
+            llama_state_seq_async_wait(ctx, -1);
+            throw std::runtime_error("inkling2: could not save sequence " + std::to_string(seq) + " with a plan");
+        }
+    }
+    llama_state_seq_async_wait(ctx, -1);
+    if (sync != planned) {
+        throw std::runtime_error("inkling2: planned saves differ from sync saves");
+    }
 
     const auto restore = [&](bool queued, record & next) {
         llama_memory_clear(llama_get_memory(ctx), false);
         const int64_t start = ggml_time_us();
         for (llama_seq_id seq = 0; seq < n_seqs; ++seq) {
-            const auto & src = async[seq];
+            const auto & src = queued ? planned[seq] : async[seq];
             const size_t size = (queued ? llama_state_seq_set_data_async : llama_state_seq_set_data_ext)(
                     ctx, src.data(), src.size(), seq, flags);
             if (size != src.size()) {
