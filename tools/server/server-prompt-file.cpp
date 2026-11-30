@@ -32,6 +32,14 @@ constexpr uint32_t FILE_VERSION = 2;
 // the models' states start on a page of the file
 constexpr uint64_t FILE_ALIGN = 4096;
 
+static int sync_file(int fd) {
+#if defined(__APPLE__)
+    return ::fcntl(fd, F_FULLFSYNC) == 0 ? 0 : ::fsync(fd);
+#else
+    return ::fdatasync(fd);
+#endif
+}
+
 struct file_header {
     uint32_t magic;
     uint32_t version;
@@ -117,15 +125,22 @@ public:
 
     void commit(const std::string & path_final) {
         // a file on a disk is whole before it has the name
-        if (::fdatasync(fd) != 0 || ::close(fd) != 0) {
-            fd = -1;
-            ::unlink(path.c_str());
-            throw std::runtime_error("cannot finish " + path + ": " + strerror(errno));
+        int err = 0;
+        if (sync_file(fd) != 0) {
+            err = errno;
+        }
+        if (::close(fd) != 0 && err == 0) {
+            err = errno;
         }
         fd = -1;
-        if (::rename(path.c_str(), path_final.c_str()) != 0) {
+        if (err != 0) {
             ::unlink(path.c_str());
-            throw std::runtime_error("cannot name " + path_final + ": " + strerror(errno));
+            throw std::runtime_error("cannot finish " + path + ": " + strerror(err));
+        }
+        if (::rename(path.c_str(), path_final.c_str()) != 0) {
+            err = errno;
+            ::unlink(path.c_str());
+            throw std::runtime_error("cannot name " + path_final + ": " + strerror(err));
         }
     }
 
