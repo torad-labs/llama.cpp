@@ -139,7 +139,11 @@ def conversation(i, args, url, system, results, t_end, lock, gate=None):
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": f"Conversation {i}. Read this archive, then answer briefly. " + filler(rng, size)
                  + " Summarise the archive in three sentences."}]
-    time.sleep(rng.uniform(0, args.start_spread))
+    spread = rng.uniform(0, args.start_spread)
+    if spread > 0:
+        if time.time() + spread >= t_end:
+            return
+        time.sleep(spread)
     turn, total = 0, 0
     while time.time() < t_end:
         body = {"model": "default", "messages": messages, "max_tokens": args.max_tokens,
@@ -147,11 +151,18 @@ def conversation(i, args, url, system, results, t_end, lock, gate=None):
         tries, r = 0, None
         while True:
             with (gate if gate is not None else nullcontext()):
+                if time.time() >= t_end:
+                    break
                 r = chat(url, body, args.timeout)
             if r["status"] == 503 and tries < args.retries:
+                retry_wait = float(r.get("retry_after") or 1)
+                if time.time() + retry_wait >= t_end:
+                    break
                 tries += 1
-                time.sleep(float(r.get("retry_after") or 1))
+                time.sleep(retry_wait)
                 continue
+            break
+        if r is None:
             break
         r.update({"conv": i, "turn": turn, "tries": tries, "history": total, "first_size": size})
         with lock:
@@ -159,6 +170,8 @@ def conversation(i, args, url, system, results, t_end, lock, gate=None):
         if r["status"] != 200 or r["error"]:
             if r["status"] == 200 and r.get("chunks"):
                 break  # a decoding request failed: keep it, and end this conversation
+            if time.time() + 1 >= t_end:
+                break
             time.sleep(1)
             continue
         t = r["timings"]
@@ -166,7 +179,10 @@ def conversation(i, args, url, system, results, t_end, lock, gate=None):
         messages.append({"role": "assistant", "content": r.pop("text")})
         messages.append({"role": "user", "content": filler(rng, args.grow) + " Continue: add one more sentence."})
         turn += 1
-        time.sleep(rng.uniform(args.gap_min, args.gap_max))
+        gap = rng.uniform(args.gap_min, args.gap_max)
+        if time.time() + gap >= t_end:
+            break
+        time.sleep(gap)
 
 
 def summarise(results, events, args):

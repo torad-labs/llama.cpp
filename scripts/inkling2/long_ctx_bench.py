@@ -179,13 +179,56 @@ def build_chat_payload(model: str, messages: list[dict], max_tokens: int,
     }
 
 
+def format_stream_error(err) -> str:
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if msg:
+            return f"stream error: {msg}"
+        return "stream error: " + json.dumps(err, separators=(",", ":"))
+    return f"stream error: {err}"
+
+
 def build_assistant_turn(result: dict) -> dict:
     """Reconstruct the full Turn 0 assistant message so Turn 1 preserves KV prefix caching."""
+    if result.get("error") or result.get("completed") is False:
+        raise ValueError(f"cannot build assistant turn from incomplete response: {result.get('error')}")
     content = result.get("assistant_text") or ""
     reasoning = result.get("assistant_reasoning") or ""
     if reasoning:
         return {"role": "assistant", "content": content, "reasoning_content": reasoning}
     return {"role": "assistant", "content": content or "Understood."}
+
+
+def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
+    """Compute exact wave decode rates over actual [first_tok, end] decode spans."""
+    completed = [s for s in sessions if s.get("completed") and not s.get("error")]
+    total_pred = sum(s["predicted_n"] for s in completed)
+    spans = [
+        (s["_t_first"], s["_t_end"], s["predicted_n"])
+        for s in completed
+        if s.get("_t_first") is not None and s["_t_end"] > s["_t_first"]
+    ]
+    active_span_s = (max(e for _, e, _ in spans) - min(st for st, _, _ in spans)) if spans else 0.0
+    union_s = area = 0.0
+    if spans:
+        live = 0
+        last = 0.0
+        for t, step in sorted([(a, 1) for a, _, _ in spans] + [(b, -1) for _, b, _ in spans]):
+            if live > 0:
+                union_s += t - last
+                area += live * (t - last)
+            live += step
+            last = t
+    stream_rates = [s["stream_tok_s"] for s in completed if s["stream_tok_s"] > 0]
+    return {
+        "active_decode_span_s": round(active_span_s, 3),
+        "e2e_decode_tok_s": round(total_pred / wave_wall_s, 2) if wave_wall_s > 0 else 0.0,
+        "agg_decode_tok_s": round(total_pred / active_span_s, 2) if active_span_s > 0 else 0.0,
+        "measured_decode_tok_s": round(total_pred / union_s, 2) if union_s > 0 else 0.0,
+        "mean_concurrent_decoding": round(area / union_s, 2) if union_s > 0 else 0.0,
+        "median_per_stream_tok_s": round(statistics.median(stream_rates), 2) if stream_rates else 0.0,
+        "mean_per_stream_tok_s": round(statistics.mean(stream_rates), 2) if stream_rates else 0.0,
+    }
 
 
 def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
@@ -208,48 +251,78 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     reasoning_chunks = []
     usage = {}
     timings = {}
-    with urllib.request.urlopen(req, timeout=1800) as resp:
-        for raw in resp:
-            line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: "):
-                continue
-            payload = line[6:]
-            if payload == "[DONE]":
-                break
-            obj = json.loads(payload)
-            if "usage" in obj and obj["usage"]:
-                usage = obj["usage"]
-            if "timings" in obj and obj["timings"]:
-                timings = obj["timings"]
-            choices = obj.get("choices") or []
-            if choices:
-                delta = choices[0].get("delta") or {}
-                content_piece = delta.get("content") or ""
-                reasoning_piece = delta.get("reasoning_content") or ""
-                if content_piece or reasoning_piece:
-                    now = time.monotonic()
-                    if t_first is None:
-                        t_first = now
-                    chunk_ts.append(now)
-                    if content_piece:
-                        content_chunks.append(content_piece)
-                    if reasoning_piece:
-                        reasoning_chunks.append(reasoning_piece)
+    finish_reason = None
+    saw_done = False
+    stream_error = None
+
+    try:
+        with urllib.request.urlopen(req, timeout=1800) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    saw_done = True
+                    break
+                try:
+                    obj = json.loads(payload)
+                except json.JSONDecodeError as exc:
+                    stream_error = f"malformed SSE JSON: {exc}"
+                    break
+                if isinstance(obj, dict) and obj.get("error") is not None:
+                    stream_error = format_stream_error(obj["error"])
+                    break
+                if "usage" in obj and obj["usage"]:
+                    usage = obj["usage"]
+                if "timings" in obj and obj["timings"]:
+                    timings = obj["timings"]
+                choices = obj.get("choices") or []
+                if choices:
+                    c0 = choices[0]
+                    if c0.get("finish_reason") is not None:
+                        finish_reason = c0["finish_reason"]
+                    delta = c0.get("delta") or {}
+                    content_piece = delta.get("content") or ""
+                    reasoning_piece = delta.get("reasoning_content") or ""
+                    if content_piece or reasoning_piece:
+                        now = time.monotonic()
+                        if t_first is None:
+                            t_first = now
+                        chunk_ts.append(now)
+                        if content_piece:
+                            content_chunks.append(content_piece)
+                        if reasoning_piece:
+                            reasoning_chunks.append(reasoning_piece)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read(4096).decode("utf-8", errors="replace")
+        stream_error = f"HTTP {exc.code}: {err_body}"
+    except (OSError, urllib.error.URLError) as exc:
+        stream_error = f"transport error: {exc}"
+
     t1 = time.monotonic()
-    assistant_text = "".join(content_chunks)
-    assistant_reasoning = "".join(reasoning_chunks)
-    itls_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
+    if stream_error is None and not (saw_done or finish_reason is not None):
+        stream_error = "truncated stream: EOF before terminal completion"
+    completed = stream_error is None
+    assistant_text = "".join(content_chunks) if completed else ""
+    assistant_reasoning = "".join(reasoning_chunks) if completed else ""
+    inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
     pred_n = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
     prompt_n = int(timings.get("prompt_n") or 0)
     cache_n = int(timings.get("cache_n") or 0)
     pred_ms = float(timings.get("predicted_ms") or 0.0)
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
-    decode_s = (t1 - t_first) if t_first is not None else max(t1 - t0, 1e-6)
-    stream_tok_s = pred_n / decode_s if (pred_n > 0 and decode_s > 0) else 0.0
+    decode_s = (t1 - t_first) if (t_first is not None and t1 > t_first) else (pred_ms / 1000.0 if pred_ms > 0 else 0.0)
+    stream_tok_s = (pred_n / decode_s) if (completed and pred_n > 0 and decode_s > 0) else 0.0
     display_text = assistant_text or assistant_reasoning
     return {
+        "completed": completed,
+        "error": stream_error,
+        "finish_reason": finish_reason,
+        "saw_done": saw_done,
         "wall_s": round(t1 - t0, 3),
+        "decode_s": round(decode_s, 3),
         "ttft_ms": round(ttft_ms, 1),
         "prompt_n": prompt_n,
         "cache_n": cache_n,
@@ -258,20 +331,24 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "prompt_ms": round(prompt_ms, 1),
         "predicted_ms": round(pred_ms, 1),
         "stream_tok_s": round(stream_tok_s, 2),
-        "itl_p50_ms": round(pct(itls_ms, 50), 2),
-        "itl_p95_ms": round(pct(itls_ms, 95), 2),
-        "itl_p99_ms": round(pct(itls_ms, 99), 2),
-        "max_gap_ms": round(max(itls_ms), 2) if itls_ms else 0.0,
+        "icl_p50_ms": round(pct(inter_chunk_ms, 50), 2),
+        "icl_p95_ms": round(pct(inter_chunk_ms, 95), 2),
+        "icl_p99_ms": round(pct(inter_chunk_ms, 99), 2),
+        "max_gap_ms": round(max(inter_chunk_ms), 2) if inter_chunk_ms else 0.0,
         "assistant_text": assistant_text,
         "assistant_reasoning": assistant_reasoning,
         "text_tail": display_text[-80:],
-        "_itls_ms": itls_ms,
+        "_inter_chunk_ms": inter_chunk_ms,
+        "_t_first": t_first,
+        "_t_end": t1,
     }
 
 
 def run_wave(url: str, model: str, convs: list[list[dict]], max_tokens: int,
              temperature: float = 1.0, top_p: float = 1.0, top_k: int = 0,
              min_p: float = 0.0, seed: int = 42, seed_stride: int = 100) -> tuple[float, list[dict]]:
+    if not convs:
+        return 0.0, []
     t0 = time.monotonic()
     results = [None] * len(convs)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(convs)) as ex:
@@ -344,14 +421,20 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
     w0 = time.monotonic() - t0_start
     m0_after = scrape_spec_metrics(args.url)
 
-    tot_p0 = sum(x["prompt_n"] for x in r0)
-    tot_c0 = sum(x["cache_n"] for x in r0)
-    tot_g0 = sum(x["predicted_n"] for x in r0)
-    med_ctx0 = int(statistics.median(x["total_ctx_n"] for x in r0))
-    itls0 = [v for x in r0 for v in x["_itls_ms"]]
-    print(f"Turn 0 total: wall={w0:.2f}s med_ctx={med_ctx0} prompt_tok={tot_p0} cache_tok={tot_c0} prefill_agg={tot_p0/max(w0, 1e-6):.1f} tok/s", flush=True)
+    ok0 = [x for x in r0 if x["completed"]]
+    err0 = [{"session": i, "error": x["error"]} for i, x in enumerate(r0) if not x["completed"]]
+    tot_p0 = sum(x["prompt_n"] for x in ok0)
+    tot_c0 = sum(x["cache_n"] for x in ok0)
+    tot_g0 = sum(x["predicted_n"] for x in ok0)
+    med_ctx0 = int(statistics.median(x["total_ctx_n"] for x in ok0)) if ok0 else 0
+    icls0 = [v for x in ok0 for v in x["_inter_chunk_ms"]]
+    print(f"Turn 0 total: wall={w0:.2f}s ok={len(ok0)}/{n} med_ctx={med_ctx0} prompt_tok={tot_p0} cache_tok={tot_c0} prefill_agg={tot_p0/max(w0, 1e-6):.1f} tok/s", flush=True)
 
+    turn1_indices = []
+    turn1_convs = []
     for i in range(n):
+        if not r0[i]["completed"]:
+            continue
         convs[i].append(build_assistant_turn(r0[i]))
         convs[i].append({
             "role": "user",
@@ -360,26 +443,60 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 f"branches and verifying the checksum calculation step by step."
             ),
         })
+        turn1_indices.append(i)
+        turn1_convs.append(convs[i])
 
-    print(f"=== Turn 1: concurrent decode at ~{med_ctx0//1024}K context ({args.turn1_tokens} tok, c={n}) ===", flush=True)
+    print(f"=== Turn 1: concurrent decode at ~{med_ctx0//1024}K context ({args.turn1_tokens} tok, c={len(turn1_convs)}/{n}) ===", flush=True)
     m1_before = scrape_spec_metrics(args.url)
-    w1, r1 = run_wave(
-        args.url, args.model, convs, args.turn1_tokens,
+    w1, r1_active = run_wave(
+        args.url, args.model, turn1_convs, args.turn1_tokens,
         temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
         min_p=args.min_p, seed=args.seed + 1,
     )
     m1_after = scrape_spec_metrics(args.url)
 
-    tot_g1 = sum(x["predicted_n"] for x in r1)
-    tot_p1 = sum(x["prompt_n"] for x in r1)
-    tot_c1 = sum(x["cache_n"] for x in r1)
-    med_ctx1 = int(statistics.median(x["total_ctx_n"] for x in r1))
-    med_ttft1 = statistics.median(x["ttft_ms"] for x in r1)
-    med_stream1 = statistics.median(x["stream_tok_s"] for x in r1)
-    itls1 = [v for x in r1 for v in x["_itls_ms"]]
-    agg_e2e1 = tot_g1 / w1 if w1 > 0 else 0.0
-    decode_window = max(w1 - med_ttft1 / 1000.0, 1e-3)
-    agg_decode1 = tot_g1 / decode_window
+    r1 = []
+    active_by_idx = dict(zip(turn1_indices, r1_active))
+    for i in range(n):
+        if i in active_by_idx:
+            r1.append(active_by_idx[i])
+        else:
+            r1.append({
+                "completed": False,
+                "error": f"skipped: turn0 failed ({r0[i]['error']})",
+                "finish_reason": None,
+                "saw_done": False,
+                "wall_s": 0.0,
+                "decode_s": 0.0,
+                "ttft_ms": 0.0,
+                "prompt_n": 0,
+                "cache_n": 0,
+                "total_ctx_n": 0,
+                "predicted_n": 0,
+                "prompt_ms": 0.0,
+                "predicted_ms": 0.0,
+                "stream_tok_s": 0.0,
+                "icl_p50_ms": 0.0,
+                "icl_p95_ms": 0.0,
+                "icl_p99_ms": 0.0,
+                "max_gap_ms": 0.0,
+                "assistant_text": "",
+                "assistant_reasoning": "",
+                "text_tail": "",
+                "_inter_chunk_ms": [],
+                "_t_first": None,
+                "_t_end": 0.0,
+            })
+
+    ok1 = [x for x in r1 if x["completed"]]
+    err1 = [{"session": i, "error": x["error"]} for i, x in enumerate(r1) if not x["completed"]]
+    tot_g1 = sum(x["predicted_n"] for x in ok1)
+    tot_p1 = sum(x["prompt_n"] for x in ok1)
+    tot_c1 = sum(x["cache_n"] for x in ok1)
+    med_ctx1 = int(statistics.median(x["total_ctx_n"] for x in ok1)) if ok1 else 0
+    med_ttft1 = statistics.median(x["ttft_ms"] for x in ok1) if ok1 else 0.0
+    icls1 = [v for x in ok1 for v in x["_inter_chunk_ms"]]
+    decode1 = compute_decode_metrics(r1, w1)
     return {
         "concurrency": n,
         "context_k": shared_k + unique_k,
@@ -393,31 +510,35 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             "seed": args.seed,
         },
         "turn0": {
+            "completed_sessions": len(ok0),
+            "error_sessions": len(err0),
+            "errors": err0,
             "wall_s": round(w0, 2),
             "median_ctx_tokens": med_ctx0,
             "total_prompt_tokens": tot_p0,
             "total_cache_tokens": tot_c0,
             "total_predicted_tokens": tot_g0,
             "agg_prefill_tok_s": round(tot_p0 / w0, 1) if w0 > 0 else 0.0,
-            "itl_p50_ms": round(pct(itls0, 50), 2),
-            "itl_p95_ms": round(pct(itls0, 95), 2),
-            "itl_p99_ms": round(pct(itls0, 99), 2),
+            "icl_p50_ms": round(pct(icls0, 50), 2),
+            "icl_p95_ms": round(pct(icls0, 95), 2),
+            "icl_p99_ms": round(pct(icls0, 99), 2),
             "spec_decode": diff_spec_metrics(m0_before, m0_after),
         },
         "turn1": {
+            "completed_sessions": len(ok1),
+            "error_sessions": len(err1),
+            "errors": err1,
             "wall_s": round(w1, 2),
             "median_ctx_tokens": med_ctx1,
             "total_prompt_tokens": tot_p1,
             "total_cache_tokens": tot_c1,
             "cache_hit_pct": round(100.0 * tot_c1 / max(1, tot_c1 + tot_p1), 2),
             "total_predicted_tokens": tot_g1,
-            "e2e_decode_tok_s": round(agg_e2e1, 2),
-            "agg_decode_excl_ttft_tok_s": round(agg_decode1, 2),
-            "median_per_stream_tok_s": round(med_stream1, 2),
+            **decode1,
             "median_ttft_ms": round(med_ttft1, 1),
-            "itl_p50_ms": round(pct(itls1, 50), 2),
-            "itl_p95_ms": round(pct(itls1, 95), 2),
-            "itl_p99_ms": round(pct(itls1, 99), 2),
+            "icl_p50_ms": round(pct(icls1, 50), 2),
+            "icl_p95_ms": round(pct(icls1, 95), 2),
+            "icl_p99_ms": round(pct(icls1, 99), 2),
             "spec_decode": diff_spec_metrics(m1_before, m1_after),
         },
         "turn0_sessions": strip_private(r0),
@@ -477,7 +598,8 @@ def main() -> int:
         else runs[0]
     )
     Path(args.out).write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
-    return 0
+    has_errors = any(r["turn0"]["error_sessions"] > 0 or r["turn1"]["error_sessions"] > 0 for r in runs)
+    return 1 if has_errors else 0
 
 
 if __name__ == "__main__":
