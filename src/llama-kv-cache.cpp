@@ -94,8 +94,6 @@ llama_kv_cache::llama_kv_cache(
                      bool   is_indexer,
                      bool   host_mapped) :
     model(model), hparams(hparams), v_trans(v_trans),
-    delta_inputs_legacy(ggml_env_switch("LLAMA_INKLING2_DELTA_INPUTS_LEGACY")),
-    batch_delta_spans(!ggml_env_switch("GGML_SCHED_BATCH_INPUTS_LEGACY")),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -130,60 +128,36 @@ llama_kv_cache::llama_kv_cache(
         n_pad_prefill = val > 0 ? GGML_PAD((uint32_t) std::min<long>(val, kv_size), n_pad_cur) : 0;
     }
 
-    // A pooled cache's views are made with it, so their switches (LLAMA_KPOOL_SHARED_VIEWS_LEGACY,
-    // LLAMA_KPOOL_PATCH_INPUT_LEGACY) are read here: made on their first use, they were read in the first decode, after
-    // a caller that set a switch for one context had put it back
+    // Create pooled cache views at construction time.
     if (hparams.indexer_kpool > 0) {
         get_kpool_views();
     }
 
-    // A pool that sequences share grows by every sequence's rows each step, and a graph holds only while its padded length
-    // does. One sequence drafting two tokens crosses 256 cells every ~115 steps; 23 of them in one pool cross it every 5
-    // (~50 cells a step), and each crossing builds every decode shape again and plans its memory: the target's, the MTP
-    // head's two proposals and its catch-up. On four RTX PRO 6000 (-sm tensor, 23 sessions, Nov 9, 2026) a graph was
-    // planned in 34 of 64 decodes, 8.7 ms each, and a session's target graph was reused in 41 of its ~61 steps; on one
-    // card the crossing step and the one after it took 76 ms more than a 31 ms step. Padded to 256 cells a sequence, the
-    // pool crosses as often a step as one sequence does; the next power of two, which GGML_PAD and the pool padding
-    // derived from it (llama_kpool_pool_pad) take. LLAMA_KV_PAD_SHARED_LEGACY=1: 256, whatever the pool holds
+    // Pad a shared pool to 256 cells per sequence (next power of two) so graph shapes stay stable across decode steps.
     if ((hparams.indexer_kpool > 0 || model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_DFLASH) && n_stream < n_seq_max) {
-        const char * legacy = getenv("LLAMA_KV_PAD_SHARED_LEGACY");
-
-        if (!legacy || atoi(legacy) != 1) {
-            const uint64_t a_sequence = 256u;
-            uint64_t pad = a_sequence;
-            while (pad < std::min<uint64_t>(a_sequence*n_seq_max, kv_size)) {
+        const uint64_t a_sequence = 256u;
+        uint64_t pad = a_sequence;
+        while (pad < std::min<uint64_t>(a_sequence*n_seq_max, kv_size)) {
+            pad *= 2;
+        }
+        // LLAMA_KV_PAD_SHARED=N: widen shared padding to at least N cells (next power of two).
+        const char * wide = getenv("LLAMA_KV_PAD_SHARED");
+        if (wide && atol(wide) > 0) {
+            const uint64_t pad_default = pad;
+            while (pad < std::min<uint64_t>((uint64_t) atol(wide), kv_size)) {
                 pad *= 2;
             }
-            // A session's graphs are sized on its own pools, padded to this many cells (llama_kpool_n_pools_ubatch), so
-            // at 8,192 cells (23 sequences) every graph a session uses is built again each 8,192 tokens it grows, and
-            // sessions 8,192 tokens apart share none. LLAMA_KV_PAD_SHARED=N: at least N cells (the next power of two):
-            // the steps are that much rarer and the sessions inside one share their graphs, and the indexer scores the
-            // empty pools the padding adds
-            const char * wide = getenv("LLAMA_KV_PAD_SHARED");
-            if (wide && atol(wide) > 0) {
-                const uint64_t pad_default = pad;
-                while (pad < std::min<uint64_t>((uint64_t) atol(wide), kv_size)) {
-                    pad *= 2;
-                }
-                pad_shared_wide = pad > pad_default;
-            }
-            n_pad_shared = (uint32_t) pad;
+            pad_shared_wide = pad > pad_default;
         }
+        n_pad_shared = (uint32_t) pad;
     }
 
-    // Below the cells its indexer selects a pool reads densely and kept 256, so a pool that sequences share crossed it
-    // every few steps until it scored: on four RTX PRO 6000 (-sm tensor, 23 sessions of ~48 prompt tokens, Nov 10, 2026)
-    // two crossings in a session's first 18 steps, each a step that ran its graphs uncaptured (+47 ms) and one that
-    // captured them (+70 ms) on a 59 ms step. LLAMA_KV_PAD_DENSE_LEGACY=1: 256 while the pool reads densely
+    // Pad shared pools to a power of two while reading densely so early decode steps avoid graph recapture.
     if (n_pad_shared > 0) {
-        const char * legacy = getenv("LLAMA_KV_PAD_DENSE_LEGACY");
-
-        pad_dense_shared = !legacy || atoi(legacy) != 1;
-        pad_dense_inkling = pad_dense_shared && hparams.indexer_kpool == 0 &&
+        pad_dense_shared = true;
+        pad_dense_inkling = hparams.indexer_kpool == 0 &&
                 (model.arch == LLM_ARCH_INKLING2 || llama_model_is_inkling_draft(model));
-        if (!ggml_env_switch("LLAMA_KV_CELL_CAPACITY_LEGACY")) {
-            n_pad_cells = std::max(n_pad_shared, 65536u);
-        }
+        n_pad_cells = std::max(n_pad_shared, 65536u);
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
@@ -993,8 +967,182 @@ llama_memory_context_ptr llama_kv_cache::init_update(llama_context * lctx, bool 
     return std::make_unique<llama_kv_cache_context>(this, lctx, do_shift, std::move(sc_info));
 }
 
+llama_kv_cache::capacity_probe_result llama_kv_cache::probe_capacity(
+        const std::vector<llama_ubatch> & ubatches,
+        const llama_snapshot_pin_table  * pins) const {
+    capacity_probe_result out;
+    const llama_snapshot_pin_table * active_pins = pins != nullptr ? pins : snapshot_pins;
+
+    if (ubatches.empty()) {
+        return out;
+    }
+
+    struct overlay_cell {
+        llama_pos                 pos = -1;
+        llama_kv_cells::seq_set_t seq;
+    };
+
+    // Planner-local simulation state: live v_cells, v_heads and logs are never touched.
+    std::vector<uint32_t> sim_heads = v_heads;
+    std::vector<uint32_t> sim_used(v_cells.size(), 0);
+    std::vector<std::unordered_map<uint32_t, overlay_cell>> overlays(v_cells.size());
+    std::vector<std::array<llama_pos, LLAMA_MAX_SEQ>> sim_seq_pos_max(v_cells.size());
+    std::vector<std::array<bool, LLAMA_MAX_SEQ>> sim_seq_pos_init(v_cells.size());
+    std::vector<uint32_t> stream_tokens_total(v_cells.size(), 0);
+
+    for (size_t st = 0; st < v_cells.size(); ++st) {
+        sim_used[st] = v_cells[st].get_used();
+        sim_seq_pos_max[st].fill(-1);
+        sim_seq_pos_init[st].fill(false);
+    }
+
+    const auto get_seq_pos_max = [&](uint32_t strm, int owner) -> llama_pos {
+        if (!sim_seq_pos_init[strm][owner]) {
+            sim_seq_pos_max[strm][owner]  = v_cells[strm].seq_pos_max(owner);
+            sim_seq_pos_init[strm][owner] = true;
+        }
+        return sim_seq_pos_max[strm][owner];
+    };
+
+    for (const auto & ubatch : ubatches) {
+        uint32_t n_tokens = ubatch.n_tokens;
+        uint32_t n_seqs   = 1;
+        if (n_stream > 1) {
+            if (ubatch.n_seqs_unq == 0 || n_tokens % ubatch.n_seqs_unq != 0) {
+                out.fit = llama_resource_fit::cold_growth_required;
+                return out;
+            }
+            n_seqs   = ubatch.n_seqs_unq;
+            n_tokens = n_tokens / n_seqs;
+        }
+
+        out.n_tokens_needed += ubatch.n_tokens;
+
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            const auto seq_id = ubatch.seq_id_unq[s];
+            const uint32_t strm = seq_to_stream[seq_id];
+            const auto & cells = v_cells[strm];
+            auto & overlay = overlays[strm];
+
+            if (n_tokens == 0) {
+                continue;
+            }
+
+            stream_tokens_total[strm] += n_tokens;
+            if (n_tokens > cells.size() ||
+                (swa_type == LLAMA_SWA_TYPE_NONE && stream_tokens_total[strm] > cells.size())) {
+                out.fit = llama_resource_fit::cold_growth_required;
+                return out;
+            }
+
+            uint32_t head_cur = sim_heads[strm];
+            if (head_cur > sim_used[strm] + 2 * n_tokens) {
+                head_cur = 0;
+            }
+
+            std::vector<uint32_t> chosen;
+            chosen.reserve(n_tokens);
+            uint32_t n_tested = 0;
+
+            while (chosen.size() < n_tokens && n_tested < cells.size()) {
+                if (head_cur >= cells.size()) {
+                    head_cur = 0;
+                }
+                const uint32_t idx = head_cur++;
+                n_tested++;
+
+                const auto ov_it = overlay.find(idx);
+                bool can_use = false;
+                bool was_empty = false;
+
+                if (ov_it != overlay.end()) {
+                    was_empty = (ov_it->second.pos == -1);
+                    can_use   = was_empty;
+                    if (!can_use && swa_type != LLAMA_SWA_TYPE_NONE) {
+                        if (active_pins != nullptr && active_pins->is_cell_pinned(strm, idx)) {
+                            out.n_cells_pinned_blocked++;
+                        } else {
+                            can_use = true;
+                            const llama_pos pos = ov_it->second.pos;
+                            for (int owner = 0; owner < LLAMA_MAX_SEQ; ++owner) {
+                                if (!ov_it->second.seq.test(owner)) {
+                                    continue;
+                                }
+                                if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, get_seq_pos_max(strm, owner) + 1)) {
+                                    can_use = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    was_empty = cells.is_empty(idx);
+                    can_use   = was_empty;
+                    if (!can_use && swa_type != LLAMA_SWA_TYPE_NONE) {
+                        if (active_pins != nullptr && active_pins->is_cell_pinned(strm, idx)) {
+                            out.n_cells_pinned_blocked++;
+                        } else {
+                            const llama_pos pos = cells.pos_get(idx);
+                            can_use = true;
+                            for (int owner = 0, remaining = cells.seq_count(idx); remaining > 0; ++owner) {
+                                if (!cells.seq_has(idx, owner)) {
+                                    continue;
+                                }
+                                --remaining;
+                                if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, get_seq_pos_max(strm, owner) + 1)) {
+                                    can_use = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (can_use) {
+                    chosen.push_back(idx);
+                    if (was_empty) {
+                        sim_used[strm]++;
+                    }
+                }
+            }
+
+            if (chosen.size() < n_tokens) {
+                out.n_cells_free = cells.size() >= sim_used[strm] ? cells.size() - sim_used[strm] : 0;
+                out.fit = llama_resource_fit::must_wait;
+                return out;
+            }
+
+            for (uint32_t ii = 0; ii < n_tokens; ++ii) {
+                const uint32_t tok_idx = s * n_tokens + ii;
+                const uint32_t idx = chosen[ii];
+                overlay_cell oc;
+                oc.pos = ubatch.pos[tok_idx];
+                for (int32_t sq = 0; sq < ubatch.n_seq_id[tok_idx]; ++sq) {
+                    const llama_seq_id owner = ubatch.seq_id[tok_idx][sq];
+                    oc.seq.set(owner);
+                    const llama_pos cur_max = get_seq_pos_max(strm, owner);
+                    sim_seq_pos_max[strm][owner] = std::max(cur_max, oc.pos);
+                }
+                overlay[idx] = oc;
+            }
+            sim_heads[strm] = chosen.back() + 1;
+        }
+        out.n_ubatches_checked++;
+    }
+
+    if (!v_cells.empty()) {
+        out.n_cells_free = v_cells[0].size() >= sim_used[0] ? v_cells[0].size() - sim_used[0] : 0;
+    }
+    out.fit = llama_resource_fit::fits_hot;
+    return out;
+}
+
 llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_ubatch> & ubatches) {
     llama_kv_cache::slot_info_vec_t res;
+
+    if (ubatches.empty() || probe_capacity(ubatches).fit != llama_resource_fit::fits_hot) {
+        return {};
+    }
 
     // Dry-run placement restores every cell before returning, so keep cell logs clean.
     struct log_pause_all {
@@ -1298,17 +1446,21 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                 bool can_use = cells.is_empty(idx);
                 if (!can_use && swa_type != LLAMA_SWA_TYPE_NONE) {
-                    // A shared row can be reused once it is outside every owner's window.
-                    const llama_pos pos = cells.pos_get(idx);
-                    can_use = true;
-                    for (int owner = 0, remaining = cells.seq_count(idx); remaining > 0; ++owner) {
-                        if (!cells.seq_has(idx, owner)) {
-                            continue;
-                        }
-                        --remaining;
-                        if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(owner) + 1)) {
-                            can_use = false;
-                            break;
+                    if (snapshot_pins != nullptr && snapshot_pins->is_cell_pinned(res.strm[s], idx)) {
+                        can_use = false;
+                    } else {
+                        // A shared row can be reused once it is outside every owner's window.
+                        const llama_pos pos = cells.pos_get(idx);
+                        can_use = true;
+                        for (int owner = 0, remaining = cells.seq_count(idx); remaining > 0; ++owner) {
+                            if (!cells.seq_has(idx, owner)) {
+                                continue;
+                            }
+                            --remaining;
+                            if (!llama_hparams::is_masked_swa(n_swa, swa_type, pos, cells.seq_pos_max(owner) + 1)) {
+                                can_use = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1780,10 +1932,9 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, const llama_ubatch * 
     if (!pad_dense_inkling && model.arch == LLM_ARCH_INKLING2 && n_swa == 0 && n_stream == 1 && !v_trans && ubatch &&
             ubatch->n_tokens >= 256 && result >= 32768 &&
             !layers.empty() && layers[0].k && layers[0].v && type_k() == type_v() &&
-            (type_k() == GGML_TYPE_F16 || type_k() == GGML_TYPE_Q8_0 || type_k() == GGML_TYPE_Q4_0 || type_k() == GGML_TYPE_F8_E4M3) &&
-            ggml_env_switch("LLAMA_INKLING2_BUCKET_PREFILL_KV")) {
-        // An explicitly configured long prefill keeps its fixed bucket width.
-        pad = (uint32_t) ggml_env_int("LLAMA_INKLING2_BUCKET_CELLS");
+            (type_k() == GGML_TYPE_F16 || type_k() == GGML_TYPE_Q8_0 || type_k() == GGML_TYPE_Q4_0 || type_k() == GGML_TYPE_F8_E4M3)) {
+        // Long prefill uses a fixed 8192-cell bucket width.
+        pad = 8192u;
         result = padded(pad);
     }
 
@@ -2531,9 +2682,8 @@ struct args_set_input_attn_mask {
     int64_t n_stream;
     int64_t n_tps;
 
-    bool scan_cells; // LLAMA_KQ_MASK_SCAN_LEGACY=1: every row's first scan tests cell by cell, not 16 cells at a time
-    bool seq_bits;   // off with LLAMA_KQ_MASK_SEQ_BITS_LEGACY=1: a group of 64 cells before the batch is scanned, not taken
-                     // whole from the sequence's bits (llama_kv_cells::seq_cells64)
+    bool scan_cells; // test cell by cell instead of 16 cells at a time
+    bool seq_bits;   // take 64-cell groups before the batch from llama_kv_cells::seq_cells64
 
     // cell of each mask column per stream, nullptr if the columns are the cells
     const int32_t * rows;
@@ -3125,40 +3275,86 @@ static constexpr int64_t LLAMA_KV_RESIDENT_KV_RUNS_MAX_CAP  = 512 * 1024;
 
 struct llama_kv_delta_buf {
     struct slot_t {
-        ggml_backend_event_t              uploaded       = nullptr;
-        bool                              upload_pending = false;
-        ggml_backend_buffer_t             stage_buf      = nullptr;
-        uint8_t                         * stage_ptr      = nullptr;
-        size_t                            stage_cap      = 0;
+        ggml_backend_event_t              uploaded  = nullptr;
+        llama_upload_slab_slot            lease     = {};
+        ggml_backend_buffer_t             stage_buf = nullptr;
+        uint8_t                         * stage_ptr = nullptr;
+        size_t                            stage_cap = 0;
         std::vector<uint8_t>              stage_vec;
         std::vector<std::vector<uint8_t>> spill;
     };
 
-    static constexpr int    n_slots        = 4;
-    ggml_context          * ctx            = nullptr;
-    ggml_backend_buffer_t   buffer         = nullptr;
-    ggml_tensor           * tensor         = nullptr;
-    ggml_backend_t          upload_backend = nullptr;
-    slot_t                  slots[n_slots] = {};
-    int                     cur_slot       = 0;
-    size_t                  stage_used     = 0;
-    size_t                  max_stage_cap  = 0;
-    bool                    batch_spans    = true;
+    static constexpr int    n_slots           = 4;
+    ggml_context          * ctx               = nullptr;
+    ggml_backend_buffer_t   buffer            = nullptr;
+    ggml_tensor           * tensor            = nullptr;
+    ggml_backend_t          upload_backend    = nullptr;
+    slot_t                  slots[n_slots]    = {};
+    int                     cur_slot          = 0;
+    size_t                  stage_used        = 0;
+    size_t                  fixed_class_bytes = 0;
+    uint64_t                upload_seq        = 0;
+    uint64_t                cold_growth_count = 0;
 
     std::vector<ggml_tensor *> pending_tensors;
     std::vector<const void *>  pending_data;
     std::vector<size_t>        pending_offsets;
     std::vector<size_t>        pending_sizes;
 
-    void release_slots() {
-        for (auto & sl : slots) {
-            if (sl.upload_pending && sl.uploaded) {
-                ggml_backend_event_synchronize(sl.uploaded);
-                sl.upload_pending = false;
+    static size_t round_slab_class(size_t need_bytes) noexcept {
+        const size_t cls = llama_upload_slab_class_bytes(need_bytes);
+        if (cls != 0) {
+            return cls;
+        }
+        // Oversized cold allocation: align up to 256 KiB multiple.
+        return (need_bytes + LLAMA_UPLOAD_SLAB_MIN_BYTES - 1) & ~(LLAMA_UPLOAD_SLAB_MIN_BYTES - 1);
+    }
+
+    // Read-only upload capacity query: never mutates slots, waits, or allocates.
+    llama_resource_fit query_upload_capacity(size_t need_bytes) const noexcept {
+        if (upload_backend == nullptr || fixed_class_bytes == 0 || need_bytes > fixed_class_bytes) {
+            return llama_resource_fit::cold_growth_required;
+        }
+        for (const auto & sl : slots) {
+            if (sl.lease.state == llama_upload_slab_state::free) {
+                return llama_resource_fit::fits_hot;
             }
-            if (sl.uploaded) {
-                ggml_backend_event_free(sl.uploaded);
-                sl.uploaded = nullptr;
+        }
+        return llama_resource_fit::must_wait;
+    }
+
+    // Drain every slot back to Free before any cold reallocation or teardown.
+    void drain_slots_to_free() {
+        for (auto & sl : slots) {
+            if (sl.lease.state == llama_upload_slab_state::h2d_inflight) {
+                if (sl.uploaded) {
+                    ggml_backend_event_synchronize(sl.uploaded);
+                } else if (upload_backend) {
+                    ggml_backend_synchronize(upload_backend);
+                }
+                const bool ok = sl.lease.observe_h2d_done(1u, sl.lease.use_gen);
+                GGML_ASSERT(ok);
+            } else if (sl.lease.state == llama_upload_slab_state::cpu_writing) {
+                const bool ok = sl.lease.abort_cpu_write();
+                GGML_ASSERT(ok);
+            }
+            GGML_ASSERT(sl.lease.state == llama_upload_slab_state::free);
+            sl.spill.clear();
+        }
+        stage_used = 0;
+    }
+
+    // Pre-warm all slots uniformly to a fixed power-of-two size class at a safe cold boundary.
+    void prewarm_cold(ggml_backend_t backend, size_t min_bytes) {
+        GGML_ASSERT(backend != nullptr);
+        drain_slots_to_free();
+        const size_t target_class = std::max(fixed_class_bytes, round_slab_class(min_bytes));
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        for (auto & sl : slots) {
+            if (sl.stage_cap >= target_class && sl.stage_ptr != nullptr) {
+                sl.lease.class_bytes = sl.stage_cap;
+                continue;
             }
             if (sl.stage_buf) {
                 ggml_backend_buffer_free(sl.stage_buf);
@@ -3167,11 +3363,48 @@ struct llama_kv_delta_buf {
             sl.stage_ptr = nullptr;
             sl.stage_cap = 0;
             sl.stage_vec.clear();
+            if (host_buft) {
+                sl.stage_buf = ggml_backend_buft_alloc_buffer(host_buft, target_class);
+                if (sl.stage_buf) {
+                    sl.stage_ptr       = (uint8_t *) ggml_backend_buffer_get_base(sl.stage_buf);
+                    sl.stage_cap       = target_class;
+                    sl.lease.is_pinned = true;
+                }
+            }
+            if (!sl.stage_ptr) {
+                sl.stage_vec.resize(target_class);
+                sl.stage_ptr       = sl.stage_vec.data();
+                sl.stage_cap       = target_class;
+                sl.lease.is_pinned = false;
+            }
+            sl.lease.class_bytes = sl.stage_cap;
+        }
+        fixed_class_bytes = target_class;
+        cur_slot = 0;
+        cold_growth_count++;
+    }
+
+    void release_slots() {
+        drain_slots_to_free();
+        for (auto & sl : slots) {
+            if (sl.uploaded) {
+                ggml_backend_event_free(sl.uploaded);
+                sl.uploaded = nullptr;
+            }
+            if (sl.stage_buf) {
+                ggml_backend_buffer_free(sl.stage_buf);
+                sl.stage_buf = nullptr;
+            }
+            sl.stage_ptr         = nullptr;
+            sl.stage_cap         = 0;
+            sl.lease.class_bytes = 0;
+            sl.lease.is_pinned   = false;
+            sl.stage_vec.clear();
             sl.spill.clear();
         }
-        cur_slot = 0;
-        stage_used = 0;
-        max_stage_cap = 0;
+        cur_slot          = 0;
+        stage_used        = 0;
+        fixed_class_bytes = 0;
     }
 
     ~llama_kv_delta_buf() {
@@ -3195,36 +3428,38 @@ struct llama_kv_delta_buf {
                     sl.uploaded = ggml_backend_event_new(dev);
                 }
             }
+            prewarm_cold(backend, std::max(need_bytes, LLAMA_UPLOAD_SLAB_MIN_BYTES));
+        } else if (need_bytes > fixed_class_bytes) {
+            // Cold-boundary uniform growth: drain all slots before resizing.
+            prewarm_cold(backend, need_bytes);
         }
+
+        // Prefer a slot already in Free; otherwise synchronize the oldest slot to observe H2D_done.
+        int chosen = -1;
+        for (int i = 0; i < n_slots; ++i) {
+            const int idx = (cur_slot + i) % n_slots;
+            if (slots[idx].lease.state == llama_upload_slab_state::free) {
+                chosen = idx;
+                break;
+            }
+        }
+        if (chosen < 0) {
+            chosen = cur_slot;
+            auto & sl = slots[chosen];
+            GGML_ASSERT(sl.lease.state == llama_upload_slab_state::h2d_inflight);
+            if (sl.uploaded) {
+                ggml_backend_event_synchronize(sl.uploaded);
+            } else {
+                ggml_backend_synchronize(upload_backend);
+            }
+            const bool done_ok = sl.lease.observe_h2d_done(1u, sl.lease.use_gen);
+            GGML_ASSERT(done_ok);
+        }
+
+        cur_slot = chosen;
         auto & sl = slots[cur_slot];
-        if (sl.upload_pending && sl.uploaded) {
-            ggml_backend_event_synchronize(sl.uploaded);
-            sl.upload_pending = false;
-        }
-        if (need_bytes > sl.stage_cap) {
-            const size_t new_cap = std::max<size_t>(need_bytes, std::max<size_t>(std::max(sl.stage_cap * 2, max_stage_cap), 262144));
-            max_stage_cap = std::max(max_stage_cap, new_cap);
-            if (sl.stage_buf) {
-                ggml_backend_buffer_free(sl.stage_buf);
-                sl.stage_buf = nullptr;
-                sl.stage_ptr = nullptr;
-                sl.stage_cap = 0;
-            }
-            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
-            ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-            if (host_buft) {
-                sl.stage_buf = ggml_backend_buft_alloc_buffer(host_buft, new_cap);
-                if (sl.stage_buf) {
-                    sl.stage_ptr = (uint8_t *) ggml_backend_buffer_get_base(sl.stage_buf);
-                    sl.stage_cap = new_cap;
-                }
-            }
-            if (!sl.stage_ptr) {
-                sl.stage_vec.resize(new_cap);
-                sl.stage_ptr = sl.stage_vec.data();
-                sl.stage_cap = new_cap;
-            }
-        }
+        const bool write_ok = sl.lease.begin_cpu_write(std::min(need_bytes, sl.stage_cap), ++upload_seq, 1u);
+        GGML_ASSERT(write_ok);
         stage_used = 0;
         sl.spill.clear();
         pending_tensors.clear();
@@ -3238,6 +3473,7 @@ struct llama_kv_delta_buf {
             return;
         }
         auto & sl = slots[cur_slot];
+        GGML_ASSERT(sl.lease.state == llama_upload_slab_state::cpu_writing);
         const size_t aligned = (stage_used + 15) & ~size_t(15);
         uint8_t * dst_stage = nullptr;
         if (sl.stage_ptr && aligned + nbytes <= sl.stage_cap) {
@@ -3255,18 +3491,23 @@ struct llama_kv_delta_buf {
     }
 
     void end_upload() {
+        auto & sl = slots[cur_slot];
         const size_t n = pending_tensors.size();
         if (n == 0) {
+            if (sl.lease.state == llama_upload_slab_state::cpu_writing) {
+                const bool ok = sl.lease.abort_cpu_write();
+                GGML_ASSERT(ok);
+            }
             return;
         }
-        if (batch_spans && n >= 2) {
+        const bool seal_ok = sl.lease.seal_h2d();
+        GGML_ASSERT(seal_ok);
+        if (n >= 2) {
             ggml_backend_tensor_set_n_async(upload_backend, pending_tensors.data(), pending_data.data(),
                     pending_offsets.data(), pending_sizes.data(), n);
         } else {
-            for (size_t i = 0; i < n; ++i) {
-                ggml_backend_tensor_set_async(upload_backend, pending_tensors[i], pending_data[i],
-                        pending_offsets[i], pending_sizes[i]);
-            }
+            ggml_backend_tensor_set_async(upload_backend, pending_tensors[0], pending_data[0],
+                    pending_offsets[0], pending_sizes[0]);
         }
         pending_tensors.clear();
         pending_data.clear();
@@ -3276,21 +3517,28 @@ struct llama_kv_delta_buf {
     }
 
     void upload_rows(ggml_backend_t backend, ggml_tensor * dst, const void * src, size_t width, size_t rows, size_t stride) {
+        if (rows == 0 || width == 0) {
+            return;
+        }
         begin_upload(backend, rows * width);
         auto & sl = slots[cur_slot];
         std::memcpy(sl.stage_ptr, src, rows * width);
+        const bool seal_ok = sl.lease.seal_h2d();
+        GGML_ASSERT(seal_ok);
         ggml_backend_tensor_set_2d_async(upload_backend, dst, sl.stage_ptr, 0, width, rows, stride, width);
         record_upload();
     }
 
     void record_upload() {
         auto & sl = slots[cur_slot];
+        GGML_ASSERT(sl.lease.state == llama_upload_slab_state::h2d_inflight);
         if (sl.uploaded) {
             ggml_backend_event_record(sl.uploaded, upload_backend);
-            sl.upload_pending = true;
             cur_slot = (cur_slot + 1) % n_slots;
         } else {
             ggml_backend_synchronize(upload_backend);
+            const bool done_ok = sl.lease.observe_h2d_done(1u, sl.lease.use_gen);
+            GGML_ASSERT(done_ok);
             stage_used = 0;
             sl.spill.clear();
         }
@@ -3339,7 +3587,7 @@ struct llama_kv_delta_state {
 };
 
 ggml_backend_buffer_type_t llama_kv_cache::get_resident_buft() const {
-    if (n_stream != 1 || other != nullptr || layers.empty() || delta_inputs_legacy) {
+    if (n_stream != 1 || other != nullptr || layers.empty()) {
         return nullptr;
     }
     ggml_backend_buffer_type_t buft = nullptr;
@@ -3403,7 +3651,6 @@ ggml_tensor * llama_kv_cache::get_resident_cell_pos() const {
             return nullptr;
         }
         ggml_backend_buffer_clear(cp.buffer, 0xFF);
-        cp.batch_spans = batch_delta_spans;
         cells.pos_changes().track(std::min<uint32_t>(cells.size(), std::max<uint32_t>(4096, cells.size()/32)));
         delta_state->cell_pos_synced = false;
         delta_state->cell_pos_hi     = 0;
@@ -3677,7 +3924,6 @@ ggml_tensor * llama_kv_cache::get_resident_kq_mask(int64_t n_kv, int64_t n_token
             return nullptr;
         }
         ggml_backend_buffer_clear(km.buffer, 0);
-        km.batch_spans = batch_delta_spans;
         cells.mask_changes().track(std::min<uint32_t>(cells.size(), std::max<uint32_t>(4096, cells.size()/32)));
         delta_state->kq_mask_n_words = 0;
         for (auto & rs : delta_state->kq_rows) {
@@ -3766,10 +4012,8 @@ void llama_kv_cache::sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch
         host_view.nb[1]       = upload_words * sizeof(uint16_t);
         host_view.nb[2]       = host_view.nb[1] * n_tokens;
         host_view.nb[3]       = host_view.nb[2];
-        static const bool scan_cells = ggml_env_switch("LLAMA_KQ_MASK_SCAN_LEGACY");
-        static const bool seq_bits   = !ggml_env_switch("LLAMA_KQ_MASK_SEQ_BITS_LEGACY");
         llama_kv_cache_set_input_kq_mask(&host_view, ubatch, causal_attn, hparams, v_cells, seq_to_stream, n_swa, swa_type,
-                scan_cells, seq_bits, nullptr, block_uniform);
+                /*scan_cells =*/ false, /*seq_bits =*/ true, nullptr, block_uniform);
 
         const size_t row_bytes = host_view.nb[1];
         const size_t nbytes = n_tokens * row_bytes;
@@ -3965,7 +4209,6 @@ ggml_tensor * llama_kv_cache::get_resident_kv_runs(int64_t n_entries, int64_t n_
             return nullptr;
         }
         ggml_backend_buffer_clear(kr.buffer, 0);
-        kr.batch_spans = batch_delta_spans;
         delta_state->kv_runs_cap_entries = cap;
         delta_state->kv_runs_n_entries   = n_entries;
         delta_state->kv_runs_shadow.assign((size_t) (4 * cap), 0);
@@ -4137,12 +4380,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         //const int64_t t_start = ggml_time_us();
 
-        static const bool scan_cells = ggml_env_switch("LLAMA_KQ_MASK_SCAN_LEGACY");
-
-        static const bool seq_bits = !ggml_env_switch("LLAMA_KQ_MASK_SEQ_BITS_LEGACY");
-
-        llama_kv_cache_set_input_kq_mask(dst, ubatch, causal_attn, hparams, v_cells, seq_to_stream, n_swa, swa_type, scan_cells, seq_bits,
-                rows, attn_mask.block_uniform);
+        llama_kv_cache_set_input_kq_mask(dst, ubatch, causal_attn, hparams, v_cells, seq_to_stream, n_swa, swa_type,
+                /*scan_cells =*/ false, /*seq_bits =*/ true, rows, attn_mask.block_uniform);
 
         delta_stats.kq_mask.calls++;
         delta_stats.kq_mask.full_uploads++;
@@ -4273,7 +4512,6 @@ void llama_kv_cache::set_input_kv_runs(ggml_tensor * dst, const llama_ubatch * u
     ggml_backend_t backend = sched ? ggml_backend_sched_get_tensor_backend(sched, dst) : nullptr;
     if (backend && dst->buffer && !ggml_backend_buffer_is_host(dst->buffer)) {
         auto & st = delta_state->kv_runs_stage;
-        st.batch_spans = batch_delta_spans;
         st.begin_upload(backend, nbytes);
         st.upload_to(dst, 0, data.data(), nbytes);
         st.end_upload();
@@ -4495,13 +4733,9 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
     return gf;
 }
 
-// A partial state (LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, what a context checkpoint stores) is what trimming a sequence's
-// cells cannot bring back: a sliding window's cells, reused as they fall out of the window. A cache without a window is
-// restored by seq_rm, as the hybrid and iswa memories restore their full-attention parts, so its partial state is empty.
-// LLAMA_KV_PARTIAL_STATE_LEGACY=1 writes and reads the whole sequence under the flag, as before.
+// Partial state only stores sliding-window cells; a full-attention cache restores by seq_rm, so its partial state is empty.
 static bool llama_kv_cache_partial_state_empty(llama_state_seq_flags flags, llama_swa_type swa_type) {
-    static const bool legacy = ggml_env_switch("LLAMA_KV_PARTIAL_STATE_LEGACY");
-    return !legacy && (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE;
+    return (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE;
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
@@ -5107,20 +5341,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     const bool migrate = llama_kv_state_migrate_enabled();
     auto & cells = v_cells[strm];
 
-    // batch the scatter reads per contiguous run of destination indices
-    // from inclusive, to exclusive - same convention as cell_ranges_t
-    // contiguous cells yield a single run covering the whole block
-    // LLAMA_KV_RESTORE_PER_CELL_LEGACY=1: scattered cells are read one cell at a time, as before
-    static const bool per_cell = ggml_env_switch("LLAMA_KV_RESTORE_PER_CELL_LEGACY");
+    // batch scatter reads per contiguous run of destination indices (from inclusive, to exclusive)
     struct cell_run { uint32_t from; uint32_t to; };
     std::vector<cell_run> runs;
     if (cell_count > 0) {
         const auto & idxs = sinfo.idxs[0];
-        const bool runs_ok = !per_cell || sinfo.is_contiguous();
         uint32_t i0 = 0;
         while (i0 < cell_count) {
             uint32_t i1 = i0 + 1;
-            while (runs_ok && i1 < cell_count && idxs[i1] == idxs[i1 - 1] + 1) {
+            while (i1 < cell_count && idxs[i1] == idxs[i1 - 1] + 1) {
                 ++i1;
             }
             runs.push_back({idxs[i0], idxs[i1 - 1] + 1});

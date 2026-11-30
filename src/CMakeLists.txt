@@ -42,6 +42,7 @@ set(LLAMA_CORE_SOURCES
     llama-model-saver.cpp
     llama-model.cpp
     llama-quant.cpp
+    llama-resource-leases.cpp
     llama-sampler.cpp
     llama-state-async.cpp
     llama-vocab.cpp

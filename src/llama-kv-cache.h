@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-kv-mixed.h"
 #include "llama-memory.h"
+#include "llama-resource-leases.h"
 
 #include <memory>
 #include <unordered_map>
@@ -315,6 +316,28 @@ public:
     // preparation API
     //
 
+    struct capacity_probe_result {
+        llama_resource_fit fit                    = llama_resource_fit::fits_hot;
+        uint32_t           n_tokens_needed        = 0;
+        uint32_t           n_cells_free           = 0;
+        uint32_t           n_cells_pinned_blocked = 0;
+        uint32_t           n_ubatches_checked     = 0;
+    };
+
+    // Read-only capacity probe over a planner-local overlay; never mutates live cells, heads or logs.
+    capacity_probe_result probe_capacity(
+            const std::vector<llama_ubatch> & ubatches,
+            const llama_snapshot_pin_table  * pins = nullptr) const;
+
+    bool can_fit(
+            const std::vector<llama_ubatch> & ubatches,
+            const llama_snapshot_pin_table  * pins = nullptr) const {
+        return probe_capacity(ubatches, pins).fit == llama_resource_fit::fits_hot;
+    }
+
+    void set_snapshot_pin_table(llama_snapshot_pin_table * table) { snapshot_pins = table; }
+    llama_snapshot_pin_table * get_snapshot_pin_table() const { return snapshot_pins; }
+
     // find places for the provided ubatches in the cache, returns the slot infos
     // return empty vector on failure
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
@@ -434,8 +457,9 @@ private:
     // persistent device storage and pinned staging for cell_pos, packed kq_mask and kv_runs delta uploads
     mutable std::shared_ptr<llama_kv_delta_state> delta_state;
     mutable llama_kv_delta_stats delta_stats;
-    const bool delta_inputs_legacy = false;
-    const bool batch_delta_spans   = true;
+
+    // optional snapshot source pin table protecting physical SWA rows from reuse during async D2H saves
+    llama_snapshot_pin_table * snapshot_pins = nullptr;
 
     ggml_backend_buffer_type_t get_resident_buft() const;
     void sync_resident_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn, bool block_uniform, ggml_backend_sched_t sched) const;
@@ -449,19 +473,18 @@ private:
     uint32_t n_pad_prefill = 0;
 
     // a scoring step's padding in a pool that sequences share (get_n_kv): 256 cells a sequence, for a model with a pooled
-    // indexer; 0 for any other model, for a pool of one sequence, or with LLAMA_KV_PAD_SHARED_LEGACY=1 when the cache is
-    // made
+    // indexer; 0 for any other model or for a pool of one sequence
     uint32_t n_pad_shared = 0;
 
     // LLAMA_KV_PAD_SHARED=N made n_pad_shared wider than that when the cache was made: a session's graphs keep their
     // shape for N cells of its growth, and the graph reserved at load pads a session's runs where it added a padding
     bool pad_shared_wide = false;
 
-    // Shared scoring cell capacity, independent of pool padding; LLAMA_KV_CELL_CAPACITY_LEGACY keeps the old span.
+    // Shared scoring cell capacity, independent of pool padding.
     uint32_t n_pad_cells = 0;
 
     // a pool that sequences share is padded to a power of two while it reads densely (get_n_kv); false for a pool of one
-    // sequence or with LLAMA_KV_PAD_DENSE_LEGACY=1 when the cache is made
+    // sequence
     bool pad_dense_shared  = false;
     bool pad_dense_inkling = false;
     bool keep_span = false;
@@ -479,7 +502,7 @@ private:
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
 
-    // Doc 18 section 3.5 (LLAMA_INKLING2_KV_MIXED): pre-store F16 hot ring per global layer.
+    // Doc 18 section 3.5: pre-store F16 hot ring per global layer.
     // Slot s holds K at row 2*s and V at row 2*s + 1; slot kv_mixed_hot_rows is an unread sink for cold-only tokens.
     uint32_t                           kv_mixed_extent   = 0;
     uint32_t                           kv_mixed_hot_rows = 0;
@@ -584,8 +607,8 @@ private:
 };
 
 // llama_kv_cache::set_input_attn_mask on cells alone (dst in host memory): the mask of the ubatch's tokens over each stream's
-// cells. scan_cells tests every cell of a row's first scan (LLAMA_KQ_MASK_SCAN_LEGACY=1); seq_bits takes a group of 64
-// cells before the batch whole from the sequence's bits (off with LLAMA_KQ_MASK_SEQ_BITS_LEGACY=1); chunk_rows builds the
+// cells. scan_cells tests every cell of a row's first scan; seq_bits takes a group of 64
+// cells before the batch whole from the sequence's bits; chunk_rows builds the
 // rows of a prompt chunk from the sequences' bits, each row from the row before it, and returns whether it did (false:
 // the scans built them)
 // rows: the cell of each mask column per stream (llm_attn_mask::rows), nullptr if the columns are the cells

@@ -3,6 +3,9 @@
 #include "llama-context.h"
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
@@ -17,7 +20,20 @@ static size_t llama_state_async_chunk() {
     return (size_t) ggml_env_int("LLAMA_STATE_ASYNC_CHUNK_KIB") * 1024;
 }
 
-llama_state_async::llama_state_async() : chunk(llama_state_async_chunk()), worker([this]() { run(); }) {}
+llama_state_async::llama_state_async(
+        llama_snapshot_pin_table * pin_table,
+        size_t                     byte_budget,
+        uint32_t                   max_saves) :
+    chunk(llama_state_async_chunk()),
+    snapshot_leases(/*domain_id=*/ 1u) {
+    snapshot_leases.attach_pin_table(pin_table);
+    if (auto tok = snapshot_leases.acquire_cold_growth_token()) {
+        const uint32_t slots = std::max<uint32_t>(max_saves, 1u);
+        snapshot_leases.configure_snapshot_budget_cold(*tok, byte_budget, slots);
+        snapshot_leases.add_snapshot_slots_cold(*tok, slots);
+    }
+    worker = std::thread([this]() { run(); });
+}
 
 llama_state_async::~llama_state_async() {
     {
@@ -25,7 +41,24 @@ llama_state_async::~llama_state_async() {
         stop = true;
     }
     cv.notify_all();
+    cv_done.notify_all();
     worker.join();
+}
+
+llama_resource_fit llama_state_async::query_save_capacity(size_t bytes) const noexcept {
+    return snapshot_leases.query_snapshot_capacity(bytes);
+}
+
+size_t llama_state_async::inflight_snapshot_bytes() const noexcept {
+    return snapshot_leases.snapshot_inflight_bytes();
+}
+
+size_t llama_state_async::snapshot_byte_budget() const noexcept {
+    return snapshot_leases.snapshot_byte_budget();
+}
+
+uint32_t llama_state_async::active_snapshot_saves() const noexcept {
+    return snapshot_leases.snapshot_active_saves();
 }
 
 static constexpr size_t llama_state_read_scratch_bytes = 4*1024*1024;
@@ -36,8 +69,6 @@ struct llama_state_copy_plan {
 };
 
 static bool llama_state_plan_split_rows(const llama_state_async::copy & c, std::vector<llama_state_async::copy> & out) {
-    static const bool legacy = ggml_env_switch("GGML_TENSOR_N_STAGE_LEGACY");
-    if (legacy) { return false; }
     llama_state_copy_plan plan = {out, c.ptr};
     return ggml_backend_meta_read_rows(c.tensor, c.offset, c.size,
             [](ggml_tensor * t, size_t start, size_t width, size_t rows, size_t pitch, size_t stride, size_t host, void * userdata) {
@@ -46,7 +77,31 @@ static bool llama_state_plan_split_rows(const llama_state_async::copy & c, std::
             }, &plan);
 }
 
-void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & copies, bool to_device, bool split_rows) {
+bool llama_state_async::try_submit(
+        llama_seq_id              seq_id,
+        const std::vector<copy> & copies,
+        bool                      to_device,
+        bool                      split_rows,
+        span_info                 span) {
+    return submit_impl(seq_id, copies, to_device, split_rows, span, /*blocking=*/ false);
+}
+
+void llama_state_async::submit(
+        llama_seq_id              seq_id,
+        const std::vector<copy> & copies,
+        bool                      to_device,
+        bool                      split_rows,
+        span_info                 span) {
+    submit_impl(seq_id, copies, to_device, split_rows, span, /*blocking=*/ true);
+}
+
+bool llama_state_async::submit_impl(
+        llama_seq_id              seq_id,
+        const std::vector<copy> & copies,
+        bool                      to_device,
+        bool                      split_rows,
+        span_info                 span,
+        bool                      blocking) {
     job next;
     next.seq_id    = seq_id;
     next.to_device = to_device;
@@ -87,15 +142,39 @@ void llama_state_async::submit(llama_seq_id seq_id, const std::vector<copy> & co
         }
     }
     if (next.copies.empty()) {
-        return;
+        return true;
+    }
+
+    size_t total_bytes = 0;
+    if (!to_device) {
+        for (const auto & c : next.copies) {
+            total_bytes += c.size * std::max<size_t>(c.rows, 1u);
+        }
     }
 
     {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!to_device) {
+            // Pin source span and reserve bounded background snapshot byte credit before queuing.
+            std::optional<llama_snapshot_pin_lease> lease;
+            while (true) {
+                lease = snapshot_leases.try_pin_snapshot(
+                        seq_id, span.strm, span.cell_lo, span.cell_hi, total_bytes, ++snapshot_op_seq, 1u);
+                if (lease.has_value()) {
+                    break;
+                }
+                if (!blocking || stop) {
+                    return false;
+                }
+                cv_done.wait(lock);
+            }
+            next.pin_lease = std::move(*lease);
+        }
         n_pending[seq_id]++;
         jobs.push_back(std::move(next));
     }
     cv.notify_one();
+    return true;
 }
 
 bool llama_state_async::pending(llama_seq_id seq_id) {
@@ -271,25 +350,36 @@ void llama_state_async::run() {
         jobs.pop_front();
         lock.unlock();
 
+        if (!cur.to_device && cur.pin_lease.active()) {
+            snapshot_leases.begin_snapshot_d2h(cur.pin_lease);
+        }
+
+        // Bound background D2H transfer quantum so saves cannot saturate PCIe against Q8 allreduce.
+        const size_t save_chunk = chunk > 0
+            ? std::min(chunk, LLAMA_SNAPSHOT_MAX_CHUNK_BYTES)
+            : LLAMA_SNAPSHOT_MAX_CHUNK_BYTES;
+
         if (cur.packed_split) {
-            const size_t limit = chunk ? std::min(chunk, llama_state_read_scratch_bytes) : llama_state_read_scratch_bytes;
+            const size_t limit = cur.to_device
+                ? (chunk ? std::min(chunk, llama_state_read_scratch_bytes) : llama_state_read_scratch_bytes)
+                : save_chunk;
             if (cur.to_device) {
                 llama_state_transfer_split<true>(cur.copies, limit, scratch);
             } else {
                 llama_state_transfer_split<false>(cur.copies, limit, scratch);
             }
         } else {
+            const size_t batch_chunk = cur.to_device ? chunk : save_chunk;
             // Batch consecutive copies up to the copy budget.
-            static const bool batched = !ggml_env_switch("GGML_TENSOR_N_STAGE_LEGACY");
             std::vector<ggml_tensor *> tensors;
             std::vector<size_t> offsets, sizes, data_offsets;
             for (size_t i = 0; i < cur.copies.size();) {
                 size_t n_batch = 0;
                 size_t bytes = 0;
                 uint8_t * base = cur.copies[i].ptr;
-                while (batched && i + n_batch < cur.copies.size()) {
+                while (i + n_batch < cur.copies.size()) {
                     const auto & c = cur.copies[i + n_batch];
-                    if (chunk > 0 && c.size > chunk - bytes) {
+                    if (batch_chunk > 0 && c.size > batch_chunk - bytes) {
                         break;
                     }
                     base = std::min(base, c.ptr);
@@ -318,7 +408,7 @@ void llama_state_async::run() {
                 }
                 const auto & c = cur.copies[i++];
                 for (size_t done = 0; done < c.size;) {
-                    const size_t n = chunk > 0 ? std::min(chunk, c.size - done) : c.size - done;
+                    const size_t n = batch_chunk > 0 ? std::min(batch_chunk, c.size - done) : c.size - done;
                     if (cur.to_device) {
                         ggml_backend_tensor_set(c.tensor, c.ptr + done, c.offset + done, n);
                     } else {
@@ -327,6 +417,13 @@ void llama_state_async::run() {
                     done += n;
                 }
             }
+        }
+
+        if (!cur.to_device && cur.pin_lease.active()) {
+            const auto receipt = llama_backend_publisher::make(
+                    cur.pin_lease.target(), llama_backend_fact::snapshot_copy_done, 1u);
+            snapshot_leases.observe(receipt);
+            cur.pin_lease.release();
         }
 
         lock.lock();
@@ -475,9 +572,39 @@ size_t llama_context::state_seq_get_data_async(llama_seq_id seq_id, uint8_t * ds
     }
 
     if (!state_async) {
-        state_async = std::make_unique<llama_state_async>();
+        state_async = std::make_unique<llama_state_async>(&snapshot_pin_table);
     }
-    state_async->submit(seq_id, io.copies, /*to_device =*/ false, !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+
+    // Compute the physical KV cell span owned by seq_id so SWA reuse cannot overwrite it mid-D2H.
+    llama_state_async::span_info span;
+    const llama_kv_cache * kv_pin = nullptr;
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(memory.get())) {
+        kv_pin = kv;
+    } else if (const auto * kv_iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get())) {
+        kv_pin = kv_iswa->get_swa();
+    } else if (const auto * hyb = dynamic_cast<const llama_memory_hybrid *>(memory.get())) {
+        kv_pin = hyb->get_mem_attn();
+    } else if (const auto * hyb_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(memory.get())) {
+        kv_pin = hyb_iswa->get_mem_attn()->get_swa();
+    }
+    if (kv_pin != nullptr && seq_id >= 0) {
+        const auto & cells = kv_pin->get_cells(seq_id);
+        span.strm = kv_pin->get_stream(seq_id);
+        uint32_t lo = cells.size();
+        uint32_t hi = 0;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && cells.seq_has(i, seq_id)) {
+                lo = std::min(lo, i);
+                hi = std::max(hi, i + 1);
+            }
+        }
+        if (lo < hi) {
+            span.cell_lo = lo;
+            span.cell_hi = hi;
+        }
+    }
+
+    state_async->submit(seq_id, io.copies, /*to_device =*/ false, !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), span);
     state_seq_copies = io.copies.size();
     return io.n_bytes();
 }
@@ -510,7 +637,7 @@ size_t llama_context::state_seq_set_data_async(llama_seq_id seq_id, const uint8_
 
     if (ok) {
         if (!state_async) {
-            state_async = std::make_unique<llama_state_async>();
+            state_async = std::make_unique<llama_state_async>(&snapshot_pin_table);
         }
         state_async->submit(seq_id, io.copies, /*to_device =*/ true, /*split_rows =*/ true);
         state_seq_copies = io.copies.size();
@@ -595,7 +722,7 @@ size_t llama_context::state_seq_get_data_staged(llama_seq_id seq_id, uint8_t * d
             }
 
             if (!state_async) {
-                state_async = std::make_unique<llama_state_async>();
+                state_async = std::make_unique<llama_state_async>(&snapshot_pin_table);
             }
             state_async->submit(llama_state_async::staged_key(row), io.copies, /*to_device =*/ false, /*split_rows =*/ kv_swa != nullptr);
             state_seq_copies = io.copies.size();

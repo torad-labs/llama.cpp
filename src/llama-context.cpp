@@ -681,8 +681,7 @@ llama_context::llama_context(
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
-    // LLAMA_FUSED_HC_WEIGHTS_LEGACY=1: the pre and post weights as their elementwise ops and the comb as its own op
-    cparams.fused_dsv4_hc_weights = !ggml_env_switch("LLAMA_FUSED_HC_WEIGHTS_LEGACY");
+    cparams.fused_dsv4_hc_weights = true;
     cparams.auto_fhc           = true;
 
     // only the indexer models build this mask, skip the probe for the others
@@ -744,28 +743,17 @@ llama_context::llama_context(
             cparams.auto_fkvr = false;
         }
 
-        // Inkling 2 adds its relative position bias inside the attention kernel, from the bias table and the positions of
-        // the queries and the cache cells. LLAMA_INKLING2_REL_POS_LEGACY=1 builds the bias of every cell on the host graph
-        // and adds it to the mask instead (the oracle the tests compare against)
+        // Inkling 2 adds its relative position bias inside the attention kernel
         cparams.fused_rel_pos = false;
-        cparams.auto_frel     = (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !ggml_env_switch("LLAMA_INKLING2_REL_POS_LEGACY");
-        // a drafted step's rows of a sequence read each cell once together, and its mask is classed by its sequences;
-        // LLAMA_INKLING2_REL_GROUP_LEGACY=1: each row reads its cells alone, and a drafted step's mask is dense
-        cparams.rel_query_group = !ggml_env_switch("LLAMA_INKLING2_REL_GROUP_LEGACY");
-        // a decode step of any row count reads only its rows' cells; LLAMA_INKLING2_DECODE_CLASS_LEGACY=1: fewer than 8
-        // rows, a drafted step with a long sequence and a low mean outside LLAMA_INKLING2_MEAN_ROWS are dense
-        cparams.rel_decode_rows = !ggml_env_switch("LLAMA_INKLING2_DECODE_CLASS_LEGACY");
-        // its residual depth mix, norm clips and output gate run as one op each; LLAMA_INKLING2_FUSE_LEGACY=1 builds them
-        // from elementwise ops
+        cparams.auto_frel     = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        cparams.rel_query_group = true;
+        cparams.rel_decode_rows = true;
         cparams.fused_inkling2 = false;
-        // and each short convolution as one op; LLAMA_INKLING2_CONV_LEGACY=1 builds it from ssm_conv and elementwise ops
         cparams.fused_inkling2_conv = false;
-        cparams.auto_fconv = (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !ggml_env_switch("LLAMA_INKLING2_CONV_LEGACY");
-        cparams.auto_finkling2 = (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP) && !ggml_env_switch("LLAMA_INKLING2_FUSE_LEGACY");
-        // the loop's controllers run as one op each; LLAMA_INKLING2_LOOP_CONTROL_LEGACY=1 builds them from norms, three
-        // matrix products, tanh and elementwise ops
+        cparams.auto_fconv = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+        cparams.auto_finkling2 = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
         cparams.fused_inkling2_loop_control = false;
-        cparams.auto_floopctl = model.arch == LLM_ARCH_INKLING2_LOOP && !ggml_env_switch("LLAMA_INKLING2_LOOP_CONTROL_LEGACY");
+        cparams.auto_floopctl = model.arch == LLM_ARCH_INKLING2_LOOP;
     }
 
     // initialized later
@@ -953,12 +941,25 @@ llama_context::llama_context(
 
         memory.reset(model.create_memory(params_mem, cparams));
 
+        lease_book.attach_pin_table(&snapshot_pin_table);
+        if (auto * kv = dynamic_cast<llama_kv_cache *>(memory.get())) {
+            kv->set_snapshot_pin_table(&snapshot_pin_table);
+        } else if (auto * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(memory.get())) {
+            kv_iswa->get_base()->set_snapshot_pin_table(&snapshot_pin_table);
+            kv_iswa->get_swa()->set_snapshot_pin_table(&snapshot_pin_table);
+        } else if (auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get())) {
+            hyb->get_mem_attn()->set_snapshot_pin_table(&snapshot_pin_table);
+        } else if (auto * hyb_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+            hyb_iswa->get_mem_attn()->get_base()->set_snapshot_pin_table(&snapshot_pin_table);
+            hyb_iswa->get_mem_attn()->get_swa()->set_snapshot_pin_table(&snapshot_pin_table);
+        }
+
         if (auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get());
                 hybrid && hybrid->get_mem_attn()->get_base()->keeps_inkling_span()) {
             balloc->set_prompt_tail(cparams.n_rs_seq + 1);
         }
 
-        if (graph_any_seqs && !ggml_env_switch("LLAMA_INKLING2_GRAPH_SLOTS_LEGACY")) {
+        if (graph_any_seqs) {
             if (model.arch == LLM_ARCH_INKLING2 && model.hparams.n_expert != 128 &&
                     cparams.n_rs_seq > 0 && graph_prompt_shapes) {
                 const size_t verify = std::min(cparams.n_seq_max, cparams.n_ubatch / (cparams.n_rs_seq + 1));
@@ -1319,7 +1320,7 @@ void llama_context::sched_reserve() {
     }
 
     // a scheduler that holds the shared buffers (graph_shared), or is to hold them, is made again rather than reused
-    if (graph_shared || (!ggml_env_switch("LLAMA_GRAPH_BUFFER_SHARED_LEGACY") && !graph_reuse_disable && !model.no_alloc() && !cparams.pipeline_parallel)) {
+    if (graph_shared || (!graph_reuse_disable && !model.no_alloc() && !cparams.pipeline_parallel)) {
         sched.reset();
     }
 
@@ -1331,12 +1332,20 @@ void llama_context::sched_reserve() {
 
     // the buffers the main scheduler and the slots' place their graphs in (graph_shared), after the schedulers that
     // held the ones before are gone
-    const bool shared_legacy = ggml_env_switch("LLAMA_GRAPH_BUFFER_SHARED_LEGACY");
     const auto share_buffers = [&]() {
         graph_shared.reset();
-        if (!shared_legacy && !graph_reuse_disable && !model.no_alloc() && !cparams.pipeline_parallel) {
+        if (!graph_reuse_disable && !model.no_alloc() && !cparams.pipeline_parallel) {
             graph_shared.reset(ggml_gallocr_shared_new());
             ggml_backend_sched_set_shared_buffers(sched.get(), graph_shared.get());
+        }
+        if (auto tok = lease_book.acquire_cold_growth_token()) {
+            if (!device_bank_init) {
+                if (lease_book.add_device_bank_cold(*tok, 1, 1, 1)) {
+                    device_bank_init = true;
+                }
+            } else {
+                lease_book.bump_device_bank_epoch_cold(*tok, 0);
+            }
         }
     };
     share_buffers();
@@ -1677,6 +1686,13 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
     outputs_pending = false;
+
+    if (output_lease_init && lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::gpu_writing) {
+        const llama_resource_use out_use{ 0u, llama_resource_pool_kind::output_full, 0u, output_active_gen, output_step_seq };
+        lease_book.observe(llama_backend_publisher::make(out_use, llama_backend_fact::compute_done, 1u));
+        lease_book.observe(llama_backend_publisher::make(out_use, llama_backend_fact::readback_done, 1u));
+        lease_book.finalize_output_host_view(/*full_vocab=*/ true, 0u, output_active_gen);
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2219,8 +2235,7 @@ bool llama_context::set_seq_greedy_candidates(llama_seq_id seq_id) {
 }
 
 bool llama_context::set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_t seed) {
-    static const bool legacy = ggml_env_switch("LLAMA_INKLING2_GPU_SAMPLE_LEGACY");
-    if (legacy || model.arch != LLM_ARCH_INKLING2 || cparams.n_logits_parts < 1 || cparams.embeddings ||
+    if (model.arch != LLM_ARCH_INKLING2 || cparams.n_logits_parts < 1 || cparams.embeddings ||
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.n_seq_devices > 1 ||
             !(temp >= 1e-3f && temp <= 1e3f && std::isfinite(temp))) {
         return false;
@@ -2919,8 +2934,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ((ubatch.n_tokens <= graph_prompt_shape_max && (ubatch.n_tokens & (ubatch.n_tokens - 1)) == 0) ||
          ubatch.n_tokens == cparams.n_ubatch);
     // Keep draft feed and block graphs in the draft context's slots, even above graph_slot_max_tokens.
-    static const bool draft_slots_legacy = ggml_env_switch("LLAMA_DRAFT_GRAPH_SLOTS_LEGACY");
-    const bool draft_shape = model.arch == LLM_ARCH_DFLASH && !draft_slots_legacy;
+    const bool draft_shape = model.arch == LLM_ARCH_DFLASH;
     const bool draft_feed_shape = draft_shape && gparams.is_chunked_inkling_draft_feed();
 
     // a shape the slots do not take otherwise, seen before (LLAMA_GRAPH_PROMPT_KEPT): the first sighting is recorded
@@ -3393,11 +3407,22 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
 
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    if (has_active_output_readers()) {
+        LLAMA_LOG_ERROR("%s: cannot encode while %u CPU output reader lease(s) are active\n",
+                __func__, lease_book.output_active_reader_count(/*full_vocab=*/ true, 0));
+        return -2;
+    }
+
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_outputs_all);
         return -2;
     };
+    if (n_outputs_all > 0 && output_lease_init) {
+        if (auto use = lease_book.begin_output_write(/*full_vocab=*/ true, 0, ++output_step_seq, 1u)) {
+            output_active_gen = use->use_gen;
+        }
+    }
 
     const auto & out_ids = balloc->get_out_ids();
     for (uint32_t i = 0; i < n_outputs_all; ++i) {
@@ -3568,13 +3593,6 @@ static void copy_tensor_async_rows(
             (*counts)[row] = n_elements;
         }
     }
-}
-
-// LLAMA_OUTPUT_ROWS_WHOLE_LEGACY=1: a ubatch that gives candidates and holds one row read whole copies every row whole
-// and reorders every row, as it did before only the rows read whole were copied (decode, output_reorder)
-static bool output_rows_whole_legacy() {
-    static const bool legacy = ggml_env_switch("LLAMA_OUTPUT_ROWS_WHOLE_LEGACY");
-    return legacy;
 }
 
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
@@ -3824,11 +3842,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     t_memory.stop();
 
+    if (has_active_output_readers()) {
+        LLAMA_LOG_ERROR("%s: cannot decode while %u CPU output reader lease(s) are active\n",
+                __func__, lease_book.output_active_reader_count(/*full_vocab=*/ true, 0));
+        return -2;
+    }
+
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
+    if (n_outputs_all > 0 && output_lease_init) {
+        if (auto use = lease_book.begin_output_write(/*full_vocab=*/ true, 0, ++output_step_seq, 1u)) {
+            output_active_gen = use->use_gen;
+        }
+    }
 
     // the MTP store (llama_set_nextn_source): a target batch of min_rows rows or more writes every hidden row there by
     // batch index, in place of the copy to embd_nextn; the head reads its rows there when it was given them
@@ -4066,12 +4095,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                // Beside candidates, only the rows of the sequences that read them whole are copied, in runs. One such
-                // sequence in a ubatch copied every row: a server slot whose grammar constrains (a tool call, from its
-                // start to the end of the turn) reads its rows whole, so one session of 23 inside a tool call put all
-                // 69 rows of 154,880 logits (43 MB) back on every step. A row read as candidates is never read from
-                // this buffer (get_logits_ith refuses it). LLAMA_OUTPUT_ROWS_WHOLE_LEGACY=1 copies every row
-                if (rows_cand && !output_rows_whole_legacy()) {
+                // Beside candidates, only the rows of the sequences that read them whole are copied, in runs.
+                // A row read as candidates is never read from this buffer (get_logits_ith refuses it).
+                if (rows_cand) {
                     const size_t row_size = (size_t) n_vocab*sizeof(float);
                     for (int64_t r = 0; r < n_outputs; ) {
                         if (cand.state[n_outputs_prev + r] != candidates_info::ROW_WHOLE) {
@@ -4347,7 +4373,114 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 // output
 //
 
+std::optional<llama_cpu_output_lease> llama_context::acquire_output_read_lease() {
+    if (!output_lease_init) {
+        return std::nullopt;
+    }
+    if (outputs_pending || lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::gpu_writing) {
+        synchronize();
+    }
+    if (!output_swaps.empty()) {
+        output_reorder();
+    }
+    return lease_book.acquire_output_read_lease(/*full_vocab=*/ true, 0, output_active_gen);
+}
+
+bool llama_context::release_output_delivery_claim() noexcept {
+    if (!output_lease_init) {
+        return false;
+    }
+    return lease_book.drop_output_delivery_claim(/*full_vocab=*/ true, 0, output_active_gen);
+}
+
+bool llama_context::has_active_output_readers() const noexcept {
+    return output_lease_init && lease_book.output_has_active_readers(/*full_vocab=*/ true, 0);
+}
+
+llama_output_slab_state llama_context::output_slab_state() const noexcept {
+    return output_lease_init ? lease_book.output_state(/*full_vocab=*/ true, 0) : llama_output_slab_state::free;
+}
+
+llama_resource_fit llama_context::query_output_reserve_capacity(int32_t n_outputs) const noexcept {
+    if (output_lease_init) {
+        if (lease_book.output_has_active_readers(/*full_vocab=*/ true, 0) ||
+            lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::gpu_writing) {
+            return llama_resource_fit::must_wait;
+        }
+    }
+    const auto & hparams = model.hparams;
+    const auto & vocab   = model.vocab;
+    const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
+    const auto n_batch    = cparams.n_batch;
+    const auto n_vocab    = vocab.n_tokens();
+    const auto n_embd     = hparams.n_embd;
+    const auto n_embd_out = hparams.n_embd_out();
+
+    bool has_logits     = !cparams.embeddings || graph_has_logits;
+    bool has_embd       = cparams.embeddings;
+    bool has_embd_nextn = cparams.embeddings_nextn;
+    if (model.arch == LLM_ARCH_T5) {
+        has_logits = true;
+        has_embd   = true;
+    }
+
+    const size_t logits_n     = has_logits ? (size_t) n_vocab * n_outputs_max : 0;
+    const size_t embd_n       = has_embd   ? (size_t) n_embd_out * n_outputs_max : 0;
+    size_t embd_nextn_n       = has_embd_nextn ? (size_t) n_embd_out * n_outputs_max : 0;
+    if (has_embd_nextn && !cparams.embeddings_nextn_masked) {
+        embd_nextn_n = (size_t) n_embd_out * n_batch;
+    }
+    size_t embd_layer_inp_n = 0;
+    for (bool enabled : cparams.embeddings_layer_inp) {
+        if (enabled && !cparams.embeddings_layer_inp_dev) {
+            embd_layer_inp_n += (size_t) n_embd * n_batch;
+        }
+    }
+    const size_t lens_n = cparams.lens_layers.size() * (size_t) n_lens_channels() * (size_t) n_vocab * cparams.n_lens_rows();
+    size_t backend_float_n = 0;
+    size_t backend_token_n = 0;
+    if (!sampling.samplers.empty()) {
+        backend_float_n = 2 * (size_t) n_vocab * n_outputs_max;
+        backend_token_n = (1 + (size_t) n_vocab) * n_outputs_max;
+    }
+    const size_t cand_k = (size_t) std::max(0, cparams.n_out_candidates);
+    const size_t cand_record = cand_k * (size_t) cparams.n_logits_parts;
+    const size_t draft_draw_stride = cand_k > 1 && cparams.logits_gather && llama_model_is_inkling_draft(model) ? 1 + 3*cand_k : 0;
+    const size_t cand_bytes = cand_k == 0 ? 0 :
+        sizeof(int64_t) + (cand_record*sizeof(int64_t) + (cand_k + draft_draw_stride)*sizeof(float) + cand_k*sizeof(llama_token)) * n_outputs_max;
+
+    const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
+    const size_t new_size  = cand_bytes +
+        (logits_n + embd_n + embd_nextn_n + embd_layer_inp_n + backend_float_n + lens_n) * sizeof(float) +
+        backend_token_n * sizeof(llama_token);
+
+    if (!buf_output || prev_size < new_size) {
+        return llama_resource_fit::cold_growth_required;
+    }
+    return llama_resource_fit::fits_hot;
+}
+
 uint32_t llama_context::output_reserve(int32_t n_outputs) {
+    // Hard guard: never overwrite views, metadata, or buf_output while CPU reader leases are active.
+    if (output_lease_init && lease_book.output_has_active_readers(/*full_vocab=*/ true, 0)) {
+        LLAMA_LOG_ERROR("%s: refusing to reserve output buffer while %u CPU reader lease(s) are active\n",
+                __func__, lease_book.output_active_reader_count(/*full_vocab=*/ true, 0));
+        return 0;
+    }
+    if (output_lease_init) {
+        if (lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::gpu_writing) {
+            synchronize();
+        }
+        if (lease_book.output_state(/*full_vocab=*/ true, 0) == llama_output_slab_state::awaiting_cpu_read) {
+            lease_book.drop_output_delivery_claim(/*full_vocab=*/ true, 0, output_active_gen);
+        }
+        if (lease_book.output_state(/*full_vocab=*/ true, 0) != llama_output_slab_state::free) {
+            LLAMA_LOG_ERROR("%s: output slab not free (state=%s)\n",
+                    __func__, llama_output_slab_state_name(lease_book.output_state(/*full_vocab=*/ true, 0)));
+            return 0;
+        }
+    }
+
     logits_valid = false;
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
@@ -4451,6 +4584,27 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
             return 0;
         }
         ggml_backend_buffer_clear(buf_output.get(), 0);
+        const bool is_pinned = output_dev_host_buft != nullptr;
+        if (auto tok = lease_book.acquire_cold_growth_token()) {
+            const size_t tracked_bytes = std::max<size_t>(new_size, 1);
+            const uint32_t tracked_rows = (uint32_t) std::max<int64_t>(n_outputs_max, 1);
+            llama_pinned_budget b = lease_book.pinned_budget();
+            if (is_pinned && !b.can_commit(tracked_bytes)) {
+                b.pin_limit_bytes = b.total_pinned_bytes() + tracked_bytes;
+                lease_book.set_pinned_budget_cold(*tok, b);
+            }
+            if (!output_lease_init) {
+                output_lease_init = lease_book.add_output_slab_cold(*tok, /*full_vocab=*/ true, tracked_bytes, tracked_rows, is_pinned);
+            } else {
+                lease_book.resize_output_slab_cold(*tok, /*full_vocab=*/ true, 0, tracked_bytes, tracked_rows);
+            }
+        }
+    } else if (!output_lease_init) {
+        if (auto tok = lease_book.acquire_cold_growth_token()) {
+            const size_t tracked_bytes = std::max<size_t>(prev_size, 1);
+            const uint32_t tracked_rows = (uint32_t) std::max<int64_t>(n_outputs_max, 1);
+            output_lease_init = lease_book.add_output_slab_cold(*tok, /*full_vocab=*/ true, tracked_bytes, tracked_rows, false);
+        }
     }
 
     float * output_base = (float *) ggml_backend_buffer_get_base(buf_output.get());
@@ -4592,6 +4746,9 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
 }
 
 void llama_context::output_reorder() {
+    if (!output_swaps.empty()) {
+        GGML_ASSERT(!has_active_output_readers());
+    }
     const uint64_t n_vocab     = model.vocab.n_tokens();
     const uint64_t n_embd      = model.hparams.n_embd;
     const uint64_t n_embd_out  = model.hparams.n_embd_out();
@@ -4601,7 +4758,7 @@ void llama_context::output_reorder() {
         const uint64_t i1 = output_swaps[s].i1;
 
         // two rows read as candidates hold nothing in the logits buffer (decode copies only the rows read whole)
-        const bool rows_unread = !cand.state.empty() && !output_rows_whole_legacy() &&
+        const bool rows_unread = !cand.state.empty() &&
             cand.state[i0] != candidates_info::ROW_WHOLE && cand.state[i1] != candidates_info::ROW_WHOLE;
         if (logits.size > 0 && logits_valid && !rows_unread) {
             for (uint64_t k = 0; k < n_vocab; k++) {
@@ -5083,12 +5240,9 @@ bool llama_context::nextn_keep_rows(llama_seq_id seq, const int32_t * rows, int3
     if (!backend) { return false; }
 
     // The copies run in the head's own order on the device, after the reads it has queued, and its next decode reads
-    // the kept rows after them. Waited for here, or queued on this context, they held the host's verification behind
-    // the catch-up the head had just been given: 5.5 % of a 23-session step's samples (fixture, Nov 10, 2026).
-    // LLAMA_MTP_KEEP_WAIT_LEGACY=1: this context copies, once the host has waited for the head's reads
-    static const bool wait_legacy = ggml_env_switch("LLAMA_MTP_KEEP_WAIT_LEGACY");
+    // the kept rows after them.
     ggml_backend_t copy_backend = nullptr;
-    if (!wait_legacy && st.copy_done && st.reader && st.read_done[0] && st.read_done[1]) {
+    if (st.copy_done && st.reader && st.read_done[0] && st.read_done[1]) {
         for (const auto & candidate : st.reader->backends) {
             if (ggml_backend_get_device(candidate.get()) == st.dev) {
                 copy_backend = candidate.get();
@@ -7049,8 +7203,7 @@ void llama_context::mtp_index_capture() {
     if (!mtp_index.tensor) return;
     auto * draft = static_cast<llama_memory_hybrid *>(memory.get())->get_mtp_index();
     if (mtp_index.generation == draft->generation()) {
-        if (mtp_index.backend && (cparams.n_seq_devices == 1 || ggml_backend_is_meta(mtp_index.backend)) &&
-                !ggml_env_switch("LLAMA_KPOOL_SELECTION_HOST_LEGACY")) {
+        if (mtp_index.backend && (cparams.n_seq_devices == 1 || ggml_backend_is_meta(mtp_index.backend))) {
             draft->capture_backend_rows(mtp_index.seqs.data(), mtp_index.positions.data(), mtp_index.seqs.size(),
                     mtp_index.n_kv, mtp_index.tensor, mtp_index.backend, cparams.n_seq_max, cparams.n_seq_devices);
         } else {

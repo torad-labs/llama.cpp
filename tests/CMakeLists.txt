@@ -194,15 +194,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-resource-leases.cpp LABEL behavior LINK llama)
+    target_include_directories(test-resource-leases PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    # the long reader's bucket is read once a process: the bucket as served, and a narrower one, are their own runs
-    llama_test(test-kv-cache NAME test-kv-cache-bucket LABEL behavior)
-    set_tests_properties(test-kv-cache-bucket PROPERTIES ENVIRONMENT "LLAMA_INKLING2_BUCKET_PREFILL_KV=1")
-    llama_test(test-kv-cache NAME test-kv-cache-bucket-2048 LABEL behavior)
-    set_tests_properties(test-kv-cache-bucket-2048 PROPERTIES ENVIRONMENT "LLAMA_INKLING2_BUCKET_PREFILL_KV=1;LLAMA_INKLING2_BUCKET_CELLS=2048")
-    llama_test(test-kv-cache NAME test-kv-cache-pad-256 LABEL behavior)
-    set_tests_properties(test-kv-cache-pad-256 PROPERTIES ENVIRONMENT "LLAMA_KV_PAD_SHARED_LEGACY=1")
     llama_build_and_test(test-kv-mask.cpp)
     llama_build_and_test(test-recurrent-arena.cpp)
     llama_build_and_test(test-q8-backend-storage.cpp)
@@ -328,9 +323,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         # the synthetic Inkling 2 against the host with its router and relative-bias table on the split-K and short-K
         # kernels
         llama_test(test-llama-archs NAME test-inkling-f32-model ARGS -a inkling2 -s 1234)
-        set_tests_properties(test-inkling-f32-model PROPERTIES ENVIRONMENT "GGML_CUDA_F32_FEW=1")
-        # Inkling 2's products of the Q input as one few-row launch against one launch each, bit for bit, on the first
-        # GPU and under a two-rank tensor split on it (GGML_CUDA_MMQ_FEW_GROUP_LEGACY)
+        # Inkling 2's products of the Q input as one few-row launch on the first GPU and under a two-rank tensor split
         llama_test(test-llama-archs NAME test-inkling-stack-cuda0 ARGS --inkling-stack CUDA0 -s 1234)
         llama_test(test-llama-archs NAME test-inkling-stack-split-cuda0 ARGS --inkling-stack CUDA0,CUDA0 -s 1234)
         # Inkling 2 dirty-range delta uploads + batched small H2D inputs verified bit-for-bit against legacy full writes
@@ -380,30 +373,17 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
             endforeach()
         endforeach()
         # the global layers' keys and values at one byte a value (q8_0, f8_e4m3) against F16, the sliding layers' F16:
-        # 23 sessions that share a prompt in low-mean decode steps, and one session saved and read back
+        # 23 sessions that share a prompt in decode steps, and one session saved and read back
         foreach(inkling_kv q8_0 e4m3)
             foreach(inkling_case served restore)
                 set(inkling_kv1b_test test-inkling-kv1b-${inkling_path_name}-${inkling_kv}-${inkling_case})
                 llama_test(test-llama-archs NAME ${inkling_kv1b_test}
                     ARGS --inkling-path kv1b-${inkling_kv}/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-                set_tests_properties(${inkling_kv1b_test} PROPERTIES ENVIRONMENT
-                    "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;LLAMA_INKLING2_MEAN_MASK_DECODE=1;LLAMA_INKLING2_MEAN_POOL_MIN=8192")
             endforeach()
         endforeach()
-        # doc 18 section 3.2 (campaign row inkling-optimize-kv-gates): each fast path on a q8_0, q4_0 or f8_e4m3 global
-        # cache against F16 on the same path, and on a GPU the attention kernel the path names on the quantized cache.
-        # f8_e4m3 runs without GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE where the path does not need it, so its by-element
-        # decode is what takes the low-mean and drafted steps; q4_0 rides GGML_CUDA_FATTN_REL_DECODE_Q4
+        # doc 18 section 3.2: each fast path on a q8_0, q4_0 or f8_e4m3 global cache against F16 on the same path
         if (NOT inkling_path_device STREQUAL "CPU")
             foreach(inkling_kv q8_0 q4_0 e4m3)
-                set(inkling_kvg_type "")
-                if (inkling_kv STREQUAL "q4_0")
-                    set(inkling_kvg_type "GGML_CUDA_FATTN_REL_DECODE_Q4=1")
-                endif()
-                set(inkling_kvg_runs "GGML_CUDA_FATTN_REL_QUERY_FIRST=1;GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1")
-                if (inkling_kv STREQUAL "q4_0")
-                    set(inkling_kvg_runs "GGML_CUDA_FATTN_REL_QUERY_FIRST=1;GGML_CUDA_FATTN_REL_DECODE_Q4=1")
-                endif()
                 foreach(inkling_kvg mean:served group:drafted short:unified runs:runs bucket:bucket)
                     string(REPLACE ":" ";" inkling_kvg_pair ${inkling_kvg})
                     list(GET inkling_kvg_pair 0 inkling_kvg_path)
@@ -412,84 +392,52 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
                     llama_test(test-llama-archs NAME ${inkling_kvg_test}
                         ARGS --inkling-path kvg-${inkling_kvg_path}-${inkling_kv}/${inkling_kvg_case}
                              --inkling-path-device ${inkling_path_device} -s 1234)
-                    if (inkling_kvg_path STREQUAL "mean")
-                        set(inkling_kvg_env "LLAMA_INKLING2_MEAN_MASK_DECODE=1;LLAMA_INKLING2_MEAN_POOL_MIN=8192;${inkling_kvg_type}")
-                    elseif (inkling_kvg_path STREQUAL "runs")
-                        set(inkling_kvg_env "${inkling_kvg_runs}")
-                    elseif (inkling_kvg_path STREQUAL "bucket")
-                        set(inkling_kvg_env "LLAMA_INKLING2_BUCKET_PREFILL_KV=1")
-                    else()
-                        set(inkling_kvg_env "${inkling_kvg_type}")
-                    endif()
-                    set_tests_properties(${inkling_kvg_test} PROPERTIES LABELS "main" ENVIRONMENT "${inkling_kvg_env}")
+                    set_tests_properties(${inkling_kvg_test} PROPERTIES LABELS "main")
                 endforeach()
             endforeach()
         endif()
-        # section 3.5 skeleton (doc 18-global-kv-off-f16.md): the mixed recency store's dual pools route stores by
-        # recency and its dense read merge serves every cell from exactly one source - all-hot and all-cold fixtures
-        # equal their single pool bit for bit, evictions fall back to cold exactly
+        # section 3.5: the mixed recency store's dual pools route stores by recency and its dense read merge serves
+        # every cell from exactly one source - all-hot and all-cold fixtures equal their single pool bit for bit,
+        # evictions fall back to cold exactly
         set(inkling_kvmix_test test-inkling-kvmix-${inkling_path_name})
         llama_test(test-llama-kv-mixed NAME ${inkling_kvmix_test} ARGS ${inkling_path_device})
-        set_tests_properties(${inkling_kvmix_test} PROPERTIES ENVIRONMENT "LLAMA_INKLING2_KV_MIXED=1")
         # Doc 18 section 3.5 end-to-end: pre-store F16 hot ring on q4_0 global KV (all-near matches F16 < 1e-4;
         # mixed near/far matches CPU across prefill, kv_runs shared+private, drafted verify, and restore)
         foreach(inkling_case unified decode)
             set(inkling_kvmix_near_test test-inkling-kvmix-near-${inkling_path_name}-${inkling_case})
             llama_test(test-llama-archs NAME ${inkling_kvmix_near_test}
                 ARGS --inkling-path kv-mixed-near/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-            set_tests_properties(${inkling_kvmix_near_test} PROPERTIES ENVIRONMENT
-                "GGML_CUDA_FATTN_REL_DECODE_Q4=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=1")
         endforeach()
         foreach(inkling_case prompt served drafted restore)
             set(inkling_kvmix_live_test test-inkling-kvmix-live-${inkling_path_name}-${inkling_case})
             llama_test(test-llama-archs NAME ${inkling_kvmix_live_test}
                 ARGS --inkling-path kv-mixed/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-            set_tests_properties(${inkling_kvmix_live_test} PROPERTIES ENVIRONMENT
-                "GGML_CUDA_FATTN_REL_DECODE_Q4=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=1;GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=3")
         endforeach()
-        # the same on one-byte cold cells (q8_0, f8_e4m3) under the one-byte decode, as serve.py --kv-mixed launches them
+        # the same on one-byte cold cells (q8_0, f8_e4m3) under the one-byte decode
         foreach(inkling_kv q8_0 e4m3)
             foreach(inkling_case prompt served drafted restore)
                 set(inkling_kvmix_live_test test-inkling-kvmix-live-${inkling_path_name}-${inkling_kv}-${inkling_case})
                 llama_test(test-llama-archs NAME ${inkling_kvmix_live_test}
                     ARGS --inkling-path kv-mixed-${inkling_kv}/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-                set_tests_properties(${inkling_kvmix_live_test} PROPERTIES ENVIRONMENT
-                    "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=1;GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=3")
             endforeach()
         endforeach()
-        # the global layers' decode by the runs of cells each row reads against its mask (LLAMA_INKLING2_KV_RUNS), and on
-        # a GPU with the shared runs read once for groups of 3 rows (GGML_CUDA_FATTN_REL_RUNS_SHARED)
+        # the global layers' decode by the runs of cells each row reads
         foreach(inkling_case runs served restore drafted)
             llama_test(test-llama-archs NAME test-inkling-far-${inkling_path_name}-${inkling_case}
                 ARGS --inkling-path far/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-            if (NOT inkling_path_device STREQUAL "CPU")
-                llama_test(test-llama-archs NAME test-inkling-prefix-${inkling_path_name}-${inkling_case}
-                    ARGS --inkling-path far/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-                set_tests_properties(test-inkling-prefix-${inkling_path_name}-${inkling_case} PROPERTIES ENVIRONMENT
-                    "GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=3")
-            endif()
         endforeach()
-        # sliding-window direct ring runs on q8_0 SWA cache against mask legacy (including drafted verify groups)
+        # sliding-window direct ring runs on q8_0 SWA cache (including drafted verify groups)
         foreach(inkling_case runs served drafted)
             set(inkling_ring_test test-inkling-ring-${inkling_path_name}-${inkling_case})
             llama_test(test-llama-archs NAME ${inkling_ring_test}
                 ARGS --inkling-path ring/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-            set_tests_properties(${inkling_ring_test} PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1")
         endforeach()
-        # and on a q8_0 or f8_e4m3 global cache (GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE)
+        # and on a q8_0 or f8_e4m3 global cache
         foreach(inkling_kv q8_0 e4m3)
             foreach(inkling_case runs served)
                 set(inkling_far_test test-inkling-far-${inkling_path_name}-${inkling_kv}-${inkling_case})
                 llama_test(test-llama-archs NAME ${inkling_far_test}
                     ARGS --inkling-path far-${inkling_kv}/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-                set_tests_properties(${inkling_far_test} PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1")
-                if (NOT inkling_path_device STREQUAL "CPU")
-                    set(inkling_prefix_test test-inkling-prefix-${inkling_path_name}-${inkling_kv}-${inkling_case})
-                    llama_test(test-llama-archs NAME ${inkling_prefix_test}
-                        ARGS --inkling-path far-${inkling_kv}/${inkling_case} --inkling-path-device ${inkling_path_device} -s 1234)
-                    set_tests_properties(${inkling_prefix_test} PROPERTIES ENVIRONMENT
-                        "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=3")
-                endif()
             endforeach()
         endforeach()
     endforeach()
@@ -802,170 +750,91 @@ if (GGML_CUDA)
     llama_build(test-inkling-seam.cpp LINK ggml Threads::Threads)
     add_test(NAME inkling-seam-ops-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID
         -p "n_mats=384,n_used=8,b=[01],m=4608,n=23,k=(4608|2304),")
-    add_test(NAME inkling-seam-broadcast-cuda0 COMMAND test-inkling-seam ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-broadcast.bin)
-    add_test(NAME inkling-seam-legacy-cuda0 COMMAND test-inkling-seam ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-legacy.bin)
-    add_test(NAME inkling-seam-exact-cuda0 COMMAND ${CMAKE_COMMAND} -E compare_files
-        ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-broadcast.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam-legacy.bin)
-    set_tests_properties(inkling-seam-broadcast-cuda0 PROPERTIES FIXTURES_SETUP seam_broadcast)
-    set_tests_properties(inkling-seam-legacy-cuda0 PROPERTIES FIXTURES_SETUP seam_legacy)
-    set_tests_properties(inkling-seam-exact-cuda0 PROPERTIES FIXTURES_REQUIRED "seam_broadcast;seam_legacy")
-    set_tests_properties(inkling-seam-ops-cuda0 inkling-seam-broadcast-cuda0 inkling-seam-legacy-cuda0
-        inkling-seam-exact-cuda0 PROPERTIES LABELS "main")
+    add_test(NAME inkling-seam-cuda0 COMMAND test-inkling-seam ${CMAKE_CURRENT_BINARY_DIR}/inkling-seam.bin)
+    set_tests_properties(inkling-seam-ops-cuda0 inkling-seam-cuda0 PROPERTIES LABELS "main")
     llama_build(test-inkling-router-bake.cpp llama-archs-gguf.cpp)
     add_test(NAME inkling-router-bake-cuda0 COMMAND test-inkling-router-bake)
     set_tests_properties(inkling-router-bake-cuda0 PROPERTIES LABELS "main" ENVIRONMENT "GGML_CUDA_DISABLE_GRAPHS=1")
     llama_build(test-inkling-route-gate.cpp LINK ggml)
-    set(route_gate_env "GGML_CUDA_MMQ_FEW_LEGACY=1;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=8;GGML_CUDA_MMQ_TMA=0")
-    foreach(mode live graph)
-        if(mode STREQUAL live)
-            set(disable_graphs 1)
-        else()
-            set(disable_graphs 0)
-        endif()
-        foreach(arm dense gated)
-            if(arm STREQUAL dense)
-                set(route_gate_flag 0)
-            else()
-                set(route_gate_flag 1)
-            endif()
-            set(route_gate_test inkling-route-gate-${mode}-${arm})
-            add_test(NAME ${route_gate_test} COMMAND test-inkling-route-gate ${CMAKE_CURRENT_BINARY_DIR}/${route_gate_test}.bin)
-            set_tests_properties(${route_gate_test} PROPERTIES LABELS "main" FIXTURES_SETUP route_gate_${mode}_${arm}
-                ENVIRONMENT "${route_gate_env};GGML_CUDA_DISABLE_GRAPHS=${disable_graphs};GGML_CUDA_MOE_ROUTE_GATE=${route_gate_flag}")
-        endforeach()
-        add_test(NAME inkling-route-gate-${mode}-exact COMMAND ${CMAKE_COMMAND} -E compare_files
-            ${CMAKE_CURRENT_BINARY_DIR}/inkling-route-gate-${mode}-dense.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-route-gate-${mode}-gated.bin)
-        set_tests_properties(inkling-route-gate-${mode}-exact PROPERTIES LABELS "main"
-            FIXTURES_REQUIRED "route_gate_${mode}_dense;route_gate_${mode}_gated")
-    endforeach()
+    add_test(NAME inkling-route-gate-live COMMAND test-inkling-route-gate ${CMAKE_CURRENT_BINARY_DIR}/inkling-route-gate-live.bin)
+    add_test(NAME inkling-route-gate-graph COMMAND test-inkling-route-gate ${CMAKE_CURRENT_BINARY_DIR}/inkling-route-gate-graph.bin)
+    add_test(NAME inkling-route-gate-exact COMMAND ${CMAKE_COMMAND} -E compare_files
+        ${CMAKE_CURRENT_BINARY_DIR}/inkling-route-gate-live.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-route-gate-graph.bin)
+    set_tests_properties(inkling-route-gate-live PROPERTIES LABELS "main" FIXTURES_SETUP route_gate_live
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=0;GGML_CUDA_DISABLE_GRAPHS=1")
+    set_tests_properties(inkling-route-gate-graph PROPERTIES LABELS "main" FIXTURES_SETUP route_gate_graph
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=0;GGML_CUDA_DISABLE_GRAPHS=0")
+    set_tests_properties(inkling-route-gate-exact PROPERTIES LABELS "main"
+        FIXTURES_REQUIRED "route_gate_live;route_gate_graph")
     add_test(NAME test-inkling-moe-routed-rows-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID
         -p "n_mats=32,n_used=8,.*m=256,n=(17|23|32),k=512,")
-    set_tests_properties(test-inkling-moe-routed-rows-cuda0 PROPERTIES LABELS "main" ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=32")
-    # the expert products of the split Q3_K_M pack with their routes sorted, at each token count the sort takes
+    set_tests_properties(test-inkling-moe-routed-rows-cuda0 PROPERTIES LABELS "main")
+    # the expert products of the split Q3_K_M pack with their routes sorted
     add_test(NAME test-inkling-moe-sorted-routes-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID
         -p "n_mats=384,n_used=8,b=[01],m=(1024|4608),n=(1|23|32),k=(4608|512),")
-    set_tests_properties(test-inkling-moe-sorted-routes-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_EXPERT_SORT_23=1;GGML_CUDA_MMVQ_EXPERT_SORT_ROWS_MIN=1;GGML_CUDA_MMVQ_EXPERT_SORT_ROWS_MAX=32")
-    # the same, split evenly (a down in blocks of 32: 576 of the hidden width a card) or by expert (96 whole a card), on
-    # the row kernel up to 32 rows and MMQ at a drafted step's 92
+    set_tests_properties(test-inkling-moe-sorted-routes-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600)
+    # the same, split evenly (a down in blocks of 32: 576 of the hidden width a card) or by expert (96 whole a card)
     add_test(NAME test-inkling-moe-even-split-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID,MUL_MAT_ID_PARTITION
         -p "n_mats=384,n_used=8,b=[01],(m=1152,n=(1|23|92),k=4608,|m=4608,n=(1|23|92),k=576,|m=4608,n=23,k=(4608|2304),.*first=288,local=96,)")
-    set_tests_properties(test-inkling-moe-even-split-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_EXPERT_SORT_23=1;GGML_CUDA_MMVQ_EXPERT_SORT_ROWS_MIN=1;GGML_CUDA_MMVQ_EXPERT_SORT_ROWS_MAX=32;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=32")
+    set_tests_properties(test-inkling-moe-even-split-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600)
     # and in the routes' own order, past 16 tokens in two halves of the row kernel's grid
     add_test(NAME test-inkling-moe-even-split-rows-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID
         -p "n_mats=384,n_used=8,b=0,m=4608,n=23,k=576,")
-    set_tests_properties(test-inkling-moe-even-split-rows-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=32")
+    set_tests_properties(test-inkling-moe-even-split-rows-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600)
     # [experts] the expert MMQ's TMA tile path (mmq-tma-tiles.cu, GGML_CUDA_MMQ_TMA): Inkling 2's Q3_K gate/up and Q4_K
-    # down expert products at the served tensor-4 by-expert shapes against the host, with the switch on over the expert
-    # row kernel and with it off on that row kernel itself
+    # down expert products at the served tensor-4 by-expert shapes against the host
     add_test(NAME test-inkling-mmq-tma-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID,MUL_MAT_ID_PARTITION
         -p "(type_a=q3_K,.*n_mats=384,n_used=8,b=1,m=(1024|1152|2304),n=(3|23),k=4608,|type_a=q4_K,.*n_mats=384,n_used=8,b=0,m=4608,n=12,k=2304,)")
     set_tests_properties(test-inkling-mmq-tma-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_MMQ_TMA=1")
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=1")
     add_test(NAME test-inkling-mmq-tma-row-kernel-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_ID,MUL_MAT_ID_PARTITION
         -p "(type_a=q3_K,.*n_mats=384,n_used=8,b=1,m=(1024|1152|2304),n=(3|23),k=4608,|type_a=q4_K,.*n_mats=384,n_used=8,b=0,m=4608,n=12,k=2304,)")
     set_tests_properties(test-inkling-mmq-tma-row-kernel-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23")
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=0")
     add_test(NAME test-inkling-norm-clip-cuda0 COMMAND test-backend-ops test -b CUDA0 -o NORM_CLIP)
     # the few-row K-quant group launch (Inkling 2's Q-input products) against the host, and against each matrix's own
     # launch bit for bit
     add_test(NAME test-inkling-stack-mul-mat-cuda0 COMMAND test-backend-ops test -b CUDA0 -o MUL_MAT_GROUP,MUL_MAT_GROUP_EXACT
         -p "type=q[3-6]_K")
     add_test(NAME test-inkling-short-conv-op-cuda0 COMMAND test-backend-ops test -b CUDA0 -o SHORT_CONV)
-    # the global decode on a one-byte K/V cache (q8_0, f8_e4m3) on the tile kernel against the host: 23 sessions that share
-    # a prompt, bounded rows, drafts on the one-cell kernel, 2 to 8 query heads a KV head, and query-first at 256 streams
+    # the global decode on a one-byte K/V cache (q8_0, f8_e4m3) on the tile kernel against the host
     add_test(NAME test-inkling-kv1b-ops-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
         -p "hs=128,nh=2,.*type_KV=(q8_0|f8_e4m3)")
-    # the global decode on a q4_0 K/V cache behind GGML_CUDA_FATTN_REL_DECODE_Q4: every relative q4 case against the
-    # host with the switch on, so the tile staging and the one-cell value reader both stand where the dense deq-dense
-    # reference stood (the same cases run switch-off elsewhere in the suite and hold the row order there)
+    set_tests_properties(test-inkling-kv1b-ops-cuda0 PROPERTIES LABELS "main")
+    # the global decode on a q4_0 K/V cache against the host
     add_test(NAME test-inkling-kv-q4-decode-tile-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
         -p "hs=128,.*type_KV=q4_0")
-    set_tests_properties(test-inkling-kv-q4-decode-tile-cuda0 PROPERTIES LABELS "main"
-        ENVIRONMENT "GGML_CUDA_FATTN_REL_DECODE_Q4=1")
+    set_tests_properties(test-inkling-kv-q4-decode-tile-cuda0 PROPERTIES LABELS "main")
     add_test(NAME test-inkling-kv1b-ops-query-first-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
         -p "kv=262144,nb=23,.*type_KV=(q8_0|f8_e4m3).*shared=")
-    set_tests_properties(test-inkling-kv1b-ops-cuda0 PROPERTIES LABELS "main" ENVIRONMENT "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1")
-    # the global decode by runs of cells (ggml_flash_attn_ext_set_kv_runs) against the host: a shared prefix, chunks taken
-    # in turn, decode cells, a session just forked, strides, 2 to 8 query heads a KV head, 32 sessions and the served
-    # shape; with query-first, and with the shared runs read once for groups of 1, 5 and 32 rows
-    # (the q8_0 and f8_e4m3 cases take the runs kernels with GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE)
+    set_tests_properties(test-inkling-kv1b-ops-query-first-cuda0 PROPERTIES LABELS "main")
+    # the global decode by runs of cells (ggml_flash_attn_ext_set_kv_runs) against the host
     add_test(NAME test-inkling-far-ops-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT -p "kv_runs")
-    set_tests_properties(test-inkling-far-ops-cuda0 PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1")
-    add_test(NAME test-inkling-far-ops-query-first-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT -p "kv_runs")
-    set_tests_properties(test-inkling-far-ops-query-first-cuda0 PROPERTIES ENVIRONMENT
-        "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_QUERY_FIRST=1")
-    foreach(inkling_group 1 5 32)
-        add_test(NAME test-inkling-prefix-ops-g${inkling_group}-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT -p "kv_runs")
-        set_tests_properties(test-inkling-prefix-ops-g${inkling_group}-cuda0 PROPERTIES ENVIRONMENT
-            "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=${inkling_group}")
-    endforeach()
-    set_tests_properties(test-inkling-prefix-ops-g5-cuda0 PROPERTIES ENVIRONMENT
-        "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_RUNS_SHARED=1;GGML_CUDA_FATTN_REL_RUNS_GROUP=5;GGML_CUDA_FATTN_REL_QUERY_FIRST=1")
-    set_tests_properties(test-inkling-kv1b-ops-query-first-cuda0 PROPERTIES LABELS "main"
-        ENVIRONMENT "GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1;GGML_CUDA_FATTN_REL_QUERY_FIRST=1")
     set_tests_properties(test-inkling-moe-mul-mat-id-cuda0 test-inkling-moe-block-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600)
-    # the router and the relative-bias table on their own kernels (GGML_CUDA_F32_FEW) against the host, then the top-k
-    # fusion at the router's 384 experts and, with the tensors placed so the weights and ids lie over the logits, at each
-    # row count that fuses in one wide block
+    # the router and the relative-bias table on their own kernels against the host, then the top-k fusion
     add_test(NAME test-inkling-f32-router-cuda0 COMMAND test-backend-ops test -b CUDA0 -o INKLING_F32 -p "m=384,")
     add_test(NAME test-inkling-f32-bias-table-cuda0 COMMAND test-backend-ops test -b CUDA0 -o INKLING_F32 -p "m=1024,")
-    set_tests_properties(test-inkling-f32-router-cuda0 test-inkling-f32-bias-table-cuda0 PROPERTIES LABELS "main"
-        ENVIRONMENT "GGML_CUDA_F32_FEW=1")
+    set_tests_properties(test-inkling-f32-router-cuda0 test-inkling-f32-bias-table-cuda0 PROPERTIES LABELS "main")
     add_test(NAME test-inkling-f32-topk-moe-cuda0 COMMAND test-backend-ops test -b CUDA0 -o TOPK_MOE -p "ne=\\[384,")
     llama_build(test-inkling-f32-topk.cpp LINK ggml)
     add_test(NAME test-inkling-f32-topk-alias-cuda0 COMMAND test-inkling-f32-topk)
-    add_test(NAME test-inkling-f32-topk-alias-legacy-cuda0 COMMAND test-inkling-f32-topk)
-    set_tests_properties(test-inkling-f32-topk-moe-cuda0 test-inkling-f32-topk-alias-cuda0
-        test-inkling-f32-topk-alias-legacy-cuda0 PROPERTIES LABELS "main")
-    # the gqa_packed relative prefill tile and its unpacked kernel on the same small shapes (two KV heads, groups of 3 or
-    # 6 query heads a side, depths inside and past the f32 table's extent), each against the host reference: the packed
-    # one runs when GGML_CUDA_FATTN_REL_PACKED_PREFILL is set beside the f32 prefill switch
-    add_test(NAME test-inkling-rel-prefill-gqa-unpacked-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
-        -p "^hs=(128,nh=2,gqa=6,kv=(256,nb=33|2048,nb=35)|64,nh=2,gqa=6,kv=512,nb=64|128,nh=4,gqa=3,kv=1040,nb=31),n_stream=1,n_dist=1025,type_KV=f16,sinks=1,mask_bits=1,query_sinks=1,n_kv_max=0")
+    set_tests_properties(test-inkling-f32-topk-moe-cuda0 test-inkling-f32-topk-alias-cuda0 PROPERTIES LABELS "main")
+    # the gqa_packed relative prefill tile against the host reference
     add_test(NAME test-inkling-rel-prefill-gqa-packed-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
         -p "^hs=(128,nh=2,gqa=6,kv=(256,nb=33|2048,nb=35)|64,nh=2,gqa=6,kv=512,nb=64|128,nh=4,gqa=3,kv=1040,nb=31),n_stream=1,n_dist=1025,type_KV=f16,sinks=1,mask_bits=1,query_sinks=1,n_kv_max=0")
-    set_tests_properties(test-inkling-rel-prefill-gqa-unpacked-cuda0 PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_PREFILL_F32=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=0")
-    set_tests_properties(test-inkling-rel-prefill-gqa-packed-cuda0 PROPERTIES ENVIRONMENT
-        "GGML_CUDA_FATTN_REL_PREFILL_F32=1;GGML_CUDA_FATTN_REL_PACKED_PREFILL=1")
-    set_tests_properties(test-inkling-f32-topk-alias-legacy-cuda0 PROPERTIES ENVIRONMENT "GGML_CUDA_TOPK_MOE_WIDE_LEGACY=1")
-    # Inkling 2's routed-expert chain as fused launches (fuse-moe.cu, plan 17 C3): the chain's one launch, the gate/up
-    # product with the SITU in its epilogue and the down product with the weighted sum in its epilogue. The binary is run
-    # once with GGML_CUDA_MOE_FUSE=0 and once =1 and the two results must be the same bytes; each run also checks its arm
-    # against a double-precision CPU port (router logits, ids, weights, sampled SITU and one weighted-sum output) and sees
-    # the tensors a fused launch leaves unwritten keep their sentinel. The expert-row limit is the served 23 so that the
-    # reference arm runs the row kernels the fused launches copy.
+    # Inkling 2's routed-expert chain as fused launches (fuse-moe.cu): each run checks against a double-precision CPU
+    # port and verifies the tensors a fused launch leaves unwritten keep their sentinel.
     llama_build(test-inkling-moe-fuse.cpp LINK ggml Threads::Threads)
-    add_test(NAME inkling-fuse-chain-ref-cuda0 COMMAND test-inkling-moe-fuse ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-ref.bin)
     add_test(NAME inkling-fuse-chain-fused-cuda0 COMMAND test-inkling-moe-fuse ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-fused.bin)
-    add_test(NAME inkling-fuse-chain-exact COMMAND ${CMAKE_COMMAND} -E compare_files
-        ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-ref.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-fused.bin)
-    set_tests_properties(inkling-fuse-chain-ref-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MOE_FUSE=0;GGML_CUDA_MMQ_TMA=0;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
     set_tests_properties(inkling-fuse-chain-fused-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MOE_FUSE=1;GGML_CUDA_MMQ_TMA=0;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
-    set_tests_properties(inkling-fuse-chain-exact PROPERTIES LABELS "main"
-        DEPENDS "inkling-fuse-chain-ref-cuda0;inkling-fuse-chain-fused-cuda0")
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=0")
     add_test(NAME inkling-router-bake-fuse-cuda0 COMMAND test-inkling-moe-fuse ${CMAKE_CURRENT_BINARY_DIR}/inkling-bake-fused.bin --router-bake)
-    set_tests_properties(inkling-router-bake-fuse-cuda0 PROPERTIES LABELS "main"
-        ENVIRONMENT "LLAMA_INKLING2_ROUTER_BAKE=1;GGML_CUDA_MOE_FUSE=1;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
-    add_test(NAME inkling-fuse-chain-tma-ref-cuda0 COMMAND test-inkling-moe-fuse ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-tma-ref.bin)
+    set_tests_properties(inkling-router-bake-fuse-cuda0 PROPERTIES LABELS "main")
     add_test(NAME inkling-fuse-chain-tma-fused-cuda0 COMMAND test-inkling-moe-fuse ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-tma-fused.bin)
-    add_test(NAME inkling-fuse-chain-tma-exact COMMAND ${CMAKE_COMMAND} -E compare_files
-        ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-tma-ref.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-fuse-tma-fused.bin)
-    set_tests_properties(inkling-fuse-chain-tma-ref-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MOE_FUSE=0;GGML_CUDA_MMQ_TMA=1;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
     set_tests_properties(inkling-fuse-chain-tma-fused-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MOE_FUSE=1;GGML_CUDA_MMQ_TMA=1;GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_F32_FEW=1")
-    set_tests_properties(inkling-fuse-chain-tma-exact PROPERTIES LABELS "main"
-        DEPENDS "inkling-fuse-chain-tma-ref-cuda0;inkling-fuse-chain-tma-fused-cuda0")
-    # [fp8] the e4m3 hi+lo pair algebra and the block-scaled folds of GGML_CUDA_FATTN_FP8_ACCUM, on the device
-    # (campaign row inkling-fp8-accumulation; the primitives live in ggml/src/ggml-cuda/fattn-rel-fp8-pair.cuh):
-    # the RNE code held against CUDA's own fp8 conversion, the block encode's one ceil scale a warp, a
-    # single-lane fold bit-exact, the 32- and 256-partial folds against double sums, and the one-hot per-term
-    # fold; the binary skips (77) on a device below compute capability 12.0
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=1")
+    # [fp8] the e4m3 hi+lo pair algebra and block-scaled folds (fattn-rel-fp8-pair.cuh) on the device;
+    # skips (77) on a device below compute capability 12.0
     find_package(CUDAToolkit REQUIRED)
     set_source_files_properties(test-inkling-fp8-pair.cpp PROPERTIES LANGUAGE CUDA)
     llama_build(test-inkling-fp8-pair.cpp LINK ggml-base CUDA::cublas CUDA::cuda_driver)
@@ -978,14 +847,6 @@ if (GGML_CUDA)
     target_compile_options(test-inkling-fp8-pair PRIVATE -lineinfo)
     llama_test(test-inkling-fp8-pair NAME test-inkling-fp8-pair-cuda0)
     set_tests_properties(test-inkling-fp8-pair-cuda0 PROPERTIES LABELS "main" SKIP_RETURN_CODE 77)
-    # [fp8] the relative decode with the accumulator's pair planes: every partial writer (tile, one-cell and
-    # runs kernels) stores two-term slots and the merge folds them on the block-scaled MMA; e4m3 K/V rides the
-    # tile kernel so the KV type and the accumulator meet on one path, every relative case against the host
-    # (the same cases run switch-off elsewhere in the suite and hold the f32 planes there)
-    add_test(NAME test-inkling-kv-fp8acc-tile-cuda0 COMMAND test-backend-ops test -b CUDA0 -o FLASH_ATTN_EXT
-        -p "hs=128,.*type_KV=f8_e4m3")
-    set_tests_properties(test-inkling-kv-fp8acc-tile-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_FATTN_FP8_ACCUM=1;GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE=1")
     # [experts] the Blackwell sm_120 MMQ rows for the K-quants (mmq-config-blackwell.cuh, campaign row
     # blackwell-kquant-mmq): the six served prefill products (384 experts, top 8, 1,024 rows, gate/up and down in
     # Q3_K/Q4_K/Q5_K) through the CUDA backend against the CPU backend on the same bytes, within the quantized
@@ -995,38 +856,26 @@ if (GGML_CUDA)
     set_tests_properties(test-inkling-mmq-kquant PROPERTIES LABELS "main" TIMEOUT 3600)
     llama_test(test-inkling-mmq-kquant NAME test-inkling-mmq-tma-kquant-cuda0 ARGS --tma)
     set_tests_properties(test-inkling-mmq-tma-kquant-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_MMQ_TMA=1")
-    # Blackwell K-quant staged MMQ (kquant-staged-kernel) and 23-row TMA MoE parity across 0/3/8 repeated experts and 1024/1536/4608 shards
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=1")
+    # Blackwell K-quant staged MMQ and 23-row TMA MoE parity across 0/3/8 repeated experts and 1024/1536/4608 shards
     llama_build(test-inkling-kquant-tile.cpp LINK ggml Threads::Threads)
     add_test(NAME test-inkling-kquant-tile-staged-cuda0 COMMAND test-inkling-kquant-tile ${CMAKE_CURRENT_BINARY_DIR}/inkling-kquant-tile-staged.bin)
-    add_test(NAME test-inkling-kquant-tile-legacy-cuda0 COMMAND test-inkling-kquant-tile ${CMAKE_CURRENT_BINARY_DIR}/inkling-kquant-tile-legacy.bin)
-    add_test(NAME test-inkling-kquant-tile-exact COMMAND ${CMAKE_COMMAND} -E compare_files
-        ${CMAKE_CURRENT_BINARY_DIR}/inkling-kquant-tile-staged.bin ${CMAKE_CURRENT_BINARY_DIR}/inkling-kquant-tile-legacy.bin)
-    set_tests_properties(test-inkling-kquant-tile-staged-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMQ_KQUANT_STAGED_LEGACY=0")
-    set_tests_properties(test-inkling-kquant-tile-legacy-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMQ_KQUANT_STAGED_LEGACY=1")
-    set_tests_properties(test-inkling-kquant-tile-exact PROPERTIES LABELS "main"
-        DEPENDS "test-inkling-kquant-tile-staged-cuda0;test-inkling-kquant-tile-legacy-cuda0")
+    set_tests_properties(test-inkling-kquant-tile-staged-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600)
     llama_test(test-inkling-kquant-tile NAME test-inkling-moe-tma-23row-cuda0 ARGS --tma-23)
     set_tests_properties(test-inkling-moe-tma-23row-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_MMQ_TMA=1")
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=1")
     # one card's banks of the rotated expert split (gate/up N 1024 and 512, down K 512 and 256) at 23 and 512 rows, and
     # the fused TMA gate/up + SITU and down + weighted sum on the bonus bank's strided expert range
     llama_test(test-inkling-kquant-tile NAME test-inkling-moe-tma-rotated-cuda0 ARGS --rotated)
     set_tests_properties(test-inkling-moe-tma-rotated-cuda0 PROPERTIES LABELS "main" TIMEOUT 3600
-        ENVIRONMENT "GGML_CUDA_MMVQ_KQUANT_MMID_MAX=23;GGML_CUDA_MMQ_TMA=1")
+        ENVIRONMENT "GGML_CUDA_MMQ_TMA=1")
     # Blackwell K-quant-scoped J rule (kquant-j-rule): pins GLM IQ3_XXS selections unchanged and verifies live sm_120 dispatch
     set_source_files_properties(test-inkling-kquant-jrule.cpp PROPERTIES LANGUAGE CUDA)
     llama_build(test-inkling-kquant-jrule.cpp LINK ggml CUDA::cublas CUDA::cuda_driver)
     target_include_directories(test-inkling-kquant-jrule PRIVATE ${CUDAToolkit_INCLUDE_DIRS}
         ${PROJECT_SOURCE_DIR}/ggml/src ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda)
     add_test(NAME test-inkling-kquant-jrule-cuda0 COMMAND test-inkling-kquant-jrule ${CMAKE_CURRENT_BINARY_DIR}/inkling-kquant-jrule.jsonl)
-    add_test(NAME test-inkling-kquant-jrule-legacy-cuda0 COMMAND test-inkling-kquant-jrule ${CMAKE_CURRENT_BINARY_DIR}/inkling-kquant-jrule-legacy.jsonl)
-    set_tests_properties(test-inkling-kquant-jrule-cuda0 PROPERTIES LABELS "main"
-        ENVIRONMENT "GGML_CUDA_MMQ_KQUANT_SPREAD_LEGACY=0")
-    set_tests_properties(test-inkling-kquant-jrule-legacy-cuda0 PROPERTIES LABELS "main"
-        ENVIRONMENT "GGML_CUDA_MMQ_KQUANT_SPREAD_LEGACY=1")
+    set_tests_properties(test-inkling-kquant-jrule-cuda0 PROPERTIES LABELS "main")
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
@@ -1069,7 +918,6 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_test(test-cuda-graph-src-type NAME test-cuda-graph-moe-cpu ARGS --moe-cpu)
     llama_build_and_test(test-cuda-graph-cap.cpp)
     llama_test(test-cuda-graph-cap NAME test-cuda-graph-cap-nodes ARGS nodes)
-    llama_test(test-cuda-graph-cap NAME test-cuda-graph-cap-nodes-legacy ARGS nodes-legacy)
     llama_test(test-cuda-graph-cap NAME test-cuda-graph-cap-idle ARGS idle)
     llama_test(test-cuda-graph-cap NAME test-cuda-graph-cap-no-idle ARGS no-idle)
     llama_test(test-cuda-graph-cap NAME test-cuda-graph-cap-no-mem-stats ARGS no-mem-stats)
@@ -1116,10 +964,8 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-backend-meta-sourceless.cpp)
     llama_build_and_test(test-backend-meta-sampler.cpp)
     llama_build_and_test(test-backend-meta-capacity.cpp)
-    # each rank's compute buffer sized from its slice and not the merged tensor: both sizings run,
-    # one mode a process
+    # each rank's compute buffer sized from its slice and not the merged tensor
     llama_build_and_test(test-backend-meta-reserve.cpp)
-    llama_test(test-backend-meta-reserve NAME test-backend-meta-reserve-merged ARGS --legacy)
     llama_build_and_test(test-backend-meta-allreduce-copy.cpp)
     if (GGML_CUDA)
         # four ranks on the first GPUs, each reduction past the LL to owners and gathered from them

@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-resource-leases.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-state-async.h"
@@ -293,6 +294,18 @@ struct llama_context {
             int64_t                          ndata_in_loop,
             int64_t                          t_loop_start);
 
+    // Output readback lease guard (FSM #3): blocks output_reserve overwrite while CPU readers hold leases.
+    std::optional<llama_cpu_output_lease> acquire_output_read_lease();
+    bool                                  release_output_delivery_claim() noexcept;
+    bool                                  has_active_output_readers() const noexcept;
+    llama_output_slab_state               output_slab_state() const noexcept;
+    llama_resource_fit                    query_output_reserve_capacity(int32_t n_outputs) const noexcept;
+
+    llama_lease_book &               get_lease_book() noexcept { return lease_book; }
+    const llama_lease_book &         get_lease_book() const noexcept { return lease_book; }
+    llama_snapshot_pin_table &       get_snapshot_pin_table() noexcept { return snapshot_pin_table; }
+    const llama_snapshot_pin_table & get_snapshot_pin_table() const noexcept { return snapshot_pin_table; }
+
 private:
     //
     // output
@@ -432,6 +445,14 @@ private:
     llama_adapter_loras_ptr loras;
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
+
+    // Declared before memory and state_async so async snapshot workers release pins before teardown.
+    llama_snapshot_pin_table snapshot_pin_table;
+    llama_lease_book         lease_book;
+    uint64_t                 output_step_seq   = 0;
+    uint64_t                 output_active_gen = 0;
+    bool                     output_lease_init = false;
+    bool                     device_bank_init  = false;
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
@@ -667,7 +688,6 @@ private:
     // and what a scheduler writes to a device (its copies of them, the graph's kernels) is queued on the device behind
     // the graph computed before, its output reads and the draft index rows kept from it, as a prompt's passes, each
     // built in the main scheduler's buffer over the one before, already relied on. Not with pipeline parallelism.
-    // LLAMA_GRAPH_BUFFER_SHARED_LEGACY=1: a buffer a scheduler
     ggml_gallocr_shared_ptr graph_shared;
     std::vector<graph_slot> graph_slots;
     // The device memory a context leaves free: LLAMA_GRAPH_DEVICE_RESERVE_MIB, default 256; 0: none. It retains one
