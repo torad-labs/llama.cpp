@@ -63,3 +63,23 @@ private:
     bool stop = false;
     std::thread worker;
 };
+
+// A sequence's state laid out by one walk of its cells (llama_state_seq_plan_init): the parts of the state in wire
+// order, metadata bytes kept here and tensor ranges to copy, so a copy writes the state without a second walk.
+struct llama_state_seq_plan {
+    struct part {
+        ggml_tensor * tensor; // nullptr: the bytes meta[src, src + size)
+        size_t        src;    // the offset in the tensor or in meta
+        size_t        wire;   // the offset in the state
+        size_t        size;
+        bool          now;    // rows other sequences can move (write_tensor_now): copied before the call returns
+    };
+
+    const llama_context * ctx = nullptr;
+    uint64_t              epoch = 0;
+    llama_seq_id          seq_id = -1;
+    llama_state_seq_flags flags = 0;
+    size_t                n_bytes = 0;
+    std::vector<uint8_t>  meta;
+    std::vector<part>     parts;
+};

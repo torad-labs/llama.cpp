@@ -10,7 +10,8 @@
 // with a third call behind them, a call with row == NULL waits for its own copy, and a full state goes the blocking
 // way. Each check runs without and with rollback snapshots (n_rs_seq), where a state's row lies in one of several
 // planes, and with them once more on a state a rollback is pending for. A context without spare rows gives the
-// blocking copy and no row.
+// blocking copy and no row. A plan of the partial state (llama_state_seq_plan_init) gives the same bytes through the
+// staged copy, and through the blocking one without a spare row.
 
 #include "llama.h"
 
@@ -79,6 +80,15 @@ static std::vector<uint8_t> blocking(llama_context * ctx, llama_seq_id seq) {
 static bool staged(llama_context * ctx, llama_seq_id seq, std::vector<uint8_t> & buf, int32_t * row) {
     buf.assign(llama_state_seq_get_size_ext(ctx, seq, partial), 0xa5);
     return llama_state_seq_get_data_staged(ctx, buf.data(), buf.size(), seq, partial, row) == buf.size();
+}
+
+// staged, with a plan of the state
+static bool staged_plan(llama_context * ctx, llama_seq_id seq, std::vector<uint8_t> & buf, int32_t * row) {
+    llama_state_seq_plan * plan = llama_state_seq_plan_init(ctx, seq, partial);
+    buf.assign(llama_state_seq_plan_size(plan), 0xa5);
+    const bool ok = plan && llama_state_seq_get_data_plan_staged(ctx, plan, buf.data(), buf.size(), row) == buf.size();
+    llama_state_seq_plan_free(plan);
+    return ok;
 }
 
 static bool same(const char * what, const char * step, const std::vector<uint8_t> & got, const std::vector<uint8_t> & want) {
@@ -183,8 +193,8 @@ static bool check(llama_model * model, uint32_t n_rs_seq, bool spare) {
         later = blocking(ctx, 1);
     }
 
-    // every spare row taken, and one call more
-    if (!staged(ctx, 1, a, &row) || !staged(ctx, 1, b, &row_b) || !staged(ctx, 1, c, &row_c)) {
+    // every spare row taken, and one call more, the last with a plan
+    if (!staged(ctx, 1, a, &row) || !staged(ctx, 1, b, &row_b) || !staged_plan(ctx, 1, c, &row_c)) {
         fprintf(stderr, "%s: FAIL, a staged copy returned another size\n", what);
         goto done;
     }
@@ -206,6 +216,20 @@ static bool check(llama_model * model, uint32_t n_rs_seq, bool spare) {
         goto done;
     }
     if (!same(what, "the copy the call waited for", a, later)) {
+        goto done;
+    }
+
+    // a planned copy through a spare row, the other sequences decoded before it is waited for
+    if (!staged_plan(ctx, 1, a, &row) || (row >= 0) != spare) {
+        fprintf(stderr, "%s: FAIL, the planned staged copy took row %d\n", what, row);
+        goto done;
+    }
+    if (!dec.run({ 2 }, 1) || !dec.run({ 0, 2 }, 1)) {
+        fprintf(stderr, "%s: decode beside the planned copy failed\n", what);
+        goto done;
+    }
+    llama_state_staged_wait(ctx, row);
+    if (!same(what, "the planned staged copy", a, later)) {
         goto done;
     }
 

@@ -1042,6 +1042,38 @@ extern "C" {
            llama_state_seq_flags   flags,
                          int32_t * row);
 
+    // A sequence's state for host memory, laid out by one walk of its cells: the exact size, the metadata bytes and
+    // the tensor ranges to copy. llama_state_seq_get_data_plan* copy it without a second walk. A plan is valid until
+    // the context runs a graph or restores a state; a copy after that fails (returns 0). A llama_memory_* call that
+    // changes the sequence's cells also ends it, which the copy cannot see: make a new plan after such a call.
+    // Returns NULL on failure and for LLAMA_STATE_SEQ_FLAGS_ON_DEVICE.
+    struct llama_state_seq_plan;
+
+    LLAMA_API struct llama_state_seq_plan * llama_state_seq_plan_init(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags);
+
+    LLAMA_API void   llama_state_seq_plan_free(struct llama_state_seq_plan * plan);
+
+    // the bytes llama_state_seq_get_size_ext answers for the sequence
+    LLAMA_API size_t llama_state_seq_plan_size(const struct llama_state_seq_plan * plan);
+
+    // llama_state_seq_get_data_ext (async: llama_state_seq_get_data_async) and llama_state_seq_get_data_staged for a plan
+    LLAMA_API size_t llama_state_seq_get_data_plan(
+            struct llama_context * ctx,
+     const struct llama_state_seq_plan * plan,
+                         uint8_t * dst,
+                          size_t   size,
+                            bool   async);
+
+    LLAMA_API size_t llama_state_seq_get_data_plan_staged(
+            struct llama_context * ctx,
+     const struct llama_state_seq_plan * plan,
+                         uint8_t * dst,
+                          size_t   size,
+                         int32_t * row);
+
     LLAMA_API uint32_t llama_state_staged_rows   (const struct llama_context * ctx);
     LLAMA_API bool     llama_state_staged_pending(const struct llama_context * ctx, int32_t row);
     LLAMA_API void     llama_state_staged_wait   (const struct llama_context * ctx, int32_t row);

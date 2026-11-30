@@ -12,6 +12,9 @@
 // of the context copies the rows, and the save that follows waits for the copy. That save is a
 // llama_state_seq_get_data_async, with sequence 2 decoding again while the thread copies the rows out, and it is the saved
 // state byte for byte, as is the blocking save after it, which waits for both copies.
+// A plan of the sequence's state (llama_state_seq_plan_init) has the size of the blocking save and its copy is that
+// state byte for byte, at once and by the context's thread, for the fragmented sequence and for one whose cells it
+// shares with another (llama_memory_seq_cp). A plan made before a decode copies nothing.
 
 #include "llama.h"
 
@@ -52,6 +55,32 @@ static int64_t head_width(const llama_model * model, const char * length) {
     return llama_model_n_embd(model) / llama_model_n_head(model);
 }
 
+// the sequence's state as llama_state_seq_get_data_ext writes it, and as a plan copies it
+static bool check_plan(llama_context * ctx, llama_seq_id seq, const char * what) {
+    std::vector<uint8_t> want(llama_state_seq_get_size(ctx, seq));
+    if (want.empty() || llama_state_seq_get_data(ctx, want.data(), want.size(), seq) != want.size()) {
+        fprintf(stderr, "%s: saving sequence %d failed\n", what, seq);
+        return false;
+    }
+    for (const bool async : { false, true }) {
+        llama_state_seq_plan * plan = llama_state_seq_plan_init(ctx, seq, LLAMA_STATE_SEQ_FLAGS_NONE);
+        std::vector<uint8_t> got(llama_state_seq_plan_size(plan), 0xa5);
+        got.resize(plan ? llama_state_seq_get_data_plan(ctx, plan, got.data(), got.size(), async) : 0);
+        llama_state_seq_plan_free(plan);
+        llama_state_seq_async_wait(ctx, seq);
+        if (got.size() != want.size() || memcmp(got.data(), want.data(), want.size()) != 0) {
+            size_t i = 0;
+            while (i < std::min(got.size(), want.size()) && got[i] == want[i]) {
+                ++i;
+            }
+            fprintf(stderr, "%s: FAIL, the planned state of sequence %d%s differs (%zu and %zu bytes, first at byte %zu)\n",
+                    what, seq, async ? ", async" : "", want.size(), got.size(), i);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool check(llama_model * model, bool fa, ggml_type type, int turn, bool refill, bool async) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx           = 512;
@@ -90,6 +119,9 @@ static bool check(llama_model * model, bool fa, ggml_type type, int turn, bool r
     std::vector<uint8_t> saved, again, beside;
     if (llama_decode(ctx, batch) != 0) {
         fprintf(stderr, "%s: decode failed\n", what);
+        goto done;
+    }
+    if (!check_plan(ctx, 1, what)) {
         goto done;
     }
 
@@ -183,6 +215,76 @@ done:
     return ok;
 }
 
+// Sequence 1 shares the first half of sequence 0's cells and decodes on past them, between the runs of sequence 0.
+// A plan made before a decode copies nothing.
+static bool check_shared(llama_model * model) {
+    const char * what = "shared cells";
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx      = 512;
+    cparams.n_batch    = 512;
+    cparams.n_ubatch   = 512;
+    cparams.n_seq_max  = 2;
+    cparams.kv_unified = true;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (ctx == nullptr) {
+        fprintf(stderr, "%s: failed to create the context\n", what);
+        return false;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    llama_batch batch = llama_batch_init(n_tok, 0, 1);
+    bool ok = false;
+    llama_state_seq_plan * plan = nullptr;
+    std::vector<uint8_t> buf;
+
+    for (int p = 0; p < n_tok; ++p) {
+        add(batch, token_at(vocab, 0, p), p, 0);
+    }
+    batch.logits[batch.n_tokens - 1] = true;
+    if (llama_decode(ctx, batch) != 0) {
+        fprintf(stderr, "%s: decode failed\n", what);
+        goto done;
+    }
+    llama_memory_seq_cp(llama_get_memory(ctx), 0, 1, 0, n_tok/2);
+    for (int p0 = n_tok/2; p0 < n_tok; p0 += 5) {
+        batch.n_tokens = 0;
+        for (int p = p0; p < std::min(n_tok, p0 + 5); ++p) {
+            add(batch, token_at(vocab, 1, p), p, 1);
+            add(batch, token_at(vocab, 0, n_tok/2 + p), n_tok/2 + p, 0);
+        }
+        batch.logits[batch.n_tokens - 1] = true;
+        if (llama_decode(ctx, batch) != 0) {
+            fprintf(stderr, "%s: decode failed\n", what);
+            goto done;
+        }
+    }
+    if (!check_plan(ctx, 1, what) || !check_plan(ctx, 0, what)) {
+        goto done;
+    }
+
+    plan = llama_state_seq_plan_init(ctx, 1, LLAMA_STATE_SEQ_FLAGS_NONE);
+    buf.resize(llama_state_seq_plan_size(plan));
+    batch.n_tokens = 0;
+    add(batch, token_at(vocab, 0, 3*n_tok/2), 3*n_tok/2, 0);
+    batch.logits[0] = true;
+    if (plan == nullptr || llama_decode(ctx, batch) != 0) {
+        fprintf(stderr, "%s: planning or decoding failed\n", what);
+        goto done;
+    }
+    if (llama_state_seq_get_data_plan(ctx, plan, buf.data(), buf.size(), false) != 0) {
+        fprintf(stderr, "%s: FAIL, a plan made before a decode copied the state\n", what);
+        goto done;
+    }
+    fprintf(stderr, "%s: ok\n", what);
+    ok = true;
+
+done:
+    llama_state_seq_plan_free(plan);
+    llama_batch_free(batch);
+    llama_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     const char * path = nullptr;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -232,6 +334,9 @@ int main(int argc, char ** argv) {
             }
         }
     }
+
+    n_fail += check_shared(model) ? 0 : 1;
+    n_checked++;
 
     llama_model_free(model);
     llama_backend_free();
