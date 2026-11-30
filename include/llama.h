@@ -1300,6 +1300,7 @@ extern "C" {
         uint32_t n_sampled_logits;
         uint32_t n_sampled_probs;
         uint32_t n_candidates;
+        bool greedy_candidates; // strict greedy shortlist, not a top-k sampling distribution
     };
 
     // Read one sampling row after one synchronization, with or without backend samplers.
@@ -1678,7 +1679,7 @@ extern "C" {
     LLAMA_API bool llama_sampler_chain_coupled(const struct llama_sampler * chain);
 
     // Candidates sufficient for exact greedy selection: one plus the number of distinct static exclusions.
-    // Returns zero for a chain with any other active transform. The shortlist is sampled in token ID order.
+    // Allows temperature zero and argmax-preserving filters; returns zero for other chains.
     LLAMA_API int32_t llama_sampler_chain_greedy_candidates(const struct llama_sampler * chain);
     LLAMA_API float   llama_sampler_chain_pure_temp(const struct llama_sampler * chain);
 

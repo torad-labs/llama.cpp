@@ -390,14 +390,6 @@ struct common_sampler {
             for (uint32_t i = 0; i < sampled_logits_count; i++) {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
-            // Run static exclusions and strict greedy in the same token order as the whole row.
-            if (n_greedy_candidates > 0 && sampled_logits_count < (uint32_t) n_vocab) {
-                std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
-                    return a.id < b.id;
-                });
-                cur_p = { cur.data(), cur.size(), -1, false };
-                return;
-            }
             // a backend's top-k gives its candidates in no fixed order among equal logits: sorted by logit, ties by id,
             // as common_sampler_top_k_candidates sorts them, the chain draws from them as from the k the CPU takes (a
             // row the backend did not cut, its device lacking an op, stays as every token's)
@@ -794,7 +786,7 @@ struct common_sampler * common_sampler_init(
     // the CPU cuts a row, to the top-k and the window
     result->top_k_first  = window == 0 ? top_k : 0;
     result->n_candidates = top_k > 0 ? top_k + window : 0;
-    if (params.n_probs == 0 && params.top_k <= 0 && params.temp == 0.0f) {
+    if (params.n_probs == 0 && params.temp == 0.0f) {
         result->n_greedy_candidates = llama_sampler_chain_greedy_candidates(chain);
     }
     if (params.n_probs == 0 && !params.coupled && !sampler_coupled()) {
@@ -1065,7 +1057,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
     // A caller that reads no candidate has a row of every token's logit drawn in one pass, where the chain is one that
     // takes it. Not while something before the chain changes logits (every_token): the budget, when it does not force,
     // changes none.
-    if (token_only && !every_token && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
+    if (row.greedy_candidates) {
+        GGML_ASSERT(gsmpl->n_greedy_candidates > 0 && common_sampler_backend_passive(gsmpl));
+        id = llama_sampler_chain_sample_greedy_candidates(chain, row);
+    } else if (token_only && !every_token && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
             row.sampled_probs == nullptr) {
         id = llama_sampler_chain_sample_row(chain, row.logits, n_vocab);
     }

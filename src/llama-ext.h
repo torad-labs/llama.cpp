@@ -61,6 +61,9 @@ LLAMA_API bool llama_set_mtp_graph_reuse(struct llama_context * ctx, int32_t n_m
 // False for any other sampler, and for a grammar that constrains (triggered, or not lazy).
 LLAMA_API bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl);
 
+// Select from a greedy shortlist using a chain certified by llama_sampler_chain_greedy_candidates.
+LLAMA_API llama_token llama_sampler_chain_sample_greedy_candidates(const struct llama_sampler * chain, const llama_sampling_row & row);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

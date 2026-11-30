@@ -2385,6 +2385,7 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
         // a record is a token id under its logit's bits. A key orders them as common_sampler_top_k_candidates orders a
         // whole row, by the logit and then the id: the logit's bits in the order of its value (-0 as +0, a NaN below every
         // number) over the id's complement
+        bool saw_nan = false;
         auto & keys = cand.keys;
         keys.clear();
 
@@ -2400,7 +2401,9 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
                 id = model.output_draft_tokens[id];
             }
             uint32_t bits = (uint32_t) (record >> 32);
-            if (greedy && id == 0 && (bits & 0x7fffffffu) > 0x7f800000u) {
+            const bool is_nan = (bits & 0x7fffffffu) > 0x7f800000u;
+            saw_nan |= is_nan;
+            if (greedy && id == 0 && is_nan) {
                 // Strict greedy starts on token 0 and cannot replace a NaN.
                 keys.assign(1, UINT32_MAX);
                 break;
@@ -2408,8 +2411,13 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
             if (bits == 0x80000000u) {
                 bits = 0;
             }
-            const uint32_t rank = (bits & 0x7fffffffu) > 0x7f800000u ? 0 : (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
+            const uint32_t rank = is_nan ? 0 : (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
             keys.push_back((uint64_t) rank << 32 | (UINT32_MAX - id));
+        }
+
+        if (greedy && saw_nan) {
+            static const int nan_rows = ggml_ledger_slot("spec.compact.nan_rows");
+            ggml_ledger_add(nan_rows, 1);
         }
 
         if (draft) {
@@ -2434,13 +2442,14 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
         }
 
         cand.count[j] = (uint32_t) keys.size();
-        cand.state[j] = sample ? candidates_info::ROW_CUT_SAMPLE : candidates_info::ROW_CUT;
+        cand.state[j] = sample ? candidates_info::ROW_CUT_SAMPLE : greedy ? candidates_info::ROW_CUT_GREEDY : candidates_info::ROW_CUT;
     }
 
     row.sampled_logits   = logits_row;
     row.candidates       = ids_row;
     row.n_sampled_logits = cand.count[j];
     row.n_candidates     = cand.count[j];
+    row.greedy_candidates = cand.state[j] == candidates_info::ROW_CUT_GREEDY;
     if (cand.state[j] == candidates_info::ROW_CUT_SAMPLE && cand.count[j] > 0) {
         row.token = ids_row[0];
     }
