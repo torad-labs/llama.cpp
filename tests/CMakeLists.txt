@@ -1169,6 +1169,22 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
 
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml ggml-base)
+
+    # Hot-path runtime guard and Clang -Wthread-safety capability contracts (no GPU required)
+    llama_build_and_test(test-hot-guard.cpp  LABEL hot-contract  LINK ggml-base Threads::Threads)
+    llama_add_fsm_compile_flags(test-hot-guard)
+endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if (Python3_Interpreter_FOUND)
+    llama_test_cmd("${Python3_EXECUTABLE}"
+        NAME test-wait-audit-contracts
+        LABEL hot-contract
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+        ARGS -B "${PROJECT_SOURCE_DIR}/scripts/inkling2/wait_audit.py"
+             --contracts
+             --evidence "${PROJECT_SOURCE_DIR}/reports/inkling2-wait-audit.json"
+             --root "${PROJECT_SOURCE_DIR}")
 endif()
 
 llama_build(test-export-graph-ops.cpp)

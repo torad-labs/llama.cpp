@@ -1195,6 +1195,7 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
     ggml_tensor * t_mtp_index   = nullptr; // freshly scored pooled selection, before sparse attention's mask scatter
+    uint64_t      n_reuses      = 0;       // consecutive reuses of the built graph in this result slot
 
     std::vector<ggml_tensor *> t_layer_inp;
 

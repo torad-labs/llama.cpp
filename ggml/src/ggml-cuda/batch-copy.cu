@@ -1,6 +1,7 @@
 #include "batch-copy.cuh"
 #include "common.cuh"
 #include "ggml-cpp.h"
+#include "ggml-hot-guard.h"
 
 #include <algorithm>
 #include <climits>
@@ -633,11 +634,13 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
             }
         }
         if (st.recorded) {
+            ggml_hot_path_check_sync("ggml_cuda_set_tensor_n_async_stage_wait", __FILE__, __LINE__);
             CUDA_CHECK(cudaEventSynchronize(st.event));
             st.recorded = false;
         }
         if (st.cap < total_bytes) {
             const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(st.cap * 2, 64 * 1024)));
+            ggml_hot_path_check_alloc("ggml_cuda_set_tensor_n_async_pin_grow", new_cap, __FILE__, __LINE__);
             unsigned char * new_host = nullptr;
             if (cudaMallocHost((void **) &new_host, new_cap) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -653,6 +656,7 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
         }
         if (stage.dev_cap < total_bytes) {
             const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(stage.dev_cap * 2, 64 * 1024)));
+            ggml_hot_path_check_alloc("ggml_cuda_set_tensor_n_async_dev_grow", new_cap, __FILE__, __LINE__);
             unsigned char * new_dev = nullptr;
             if (cudaMalloc((void **) &new_dev, new_cap) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -661,6 +665,7 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
                 return;
             }
             if (stage.dev_buf != nullptr) {
+                ggml_hot_path_check_sync("ggml_cuda_set_tensor_n_async_dev_grow_sync", __FILE__, __LINE__);
                 CUDA_CHECK(cudaStreamSynchronize(stream));
                 CUDA_CHECK(cudaFree(stage.dev_buf));
             }

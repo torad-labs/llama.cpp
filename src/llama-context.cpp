@@ -31,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "ggml-hot-guard.h"
 #include "ggml-ledger.h"
 
 //
@@ -1710,6 +1711,7 @@ void llama_context::synchronize() {
 // sessions with nothing queued (four RTX PRO 6000, Nov 11, 2026).
 void llama_context::synchronize_outputs() {
     if (outputs_pending) {
+        GGML_HOT_ALLOW_HOST_DATA_SYNC("llama_context::synchronize_outputs");
         synchronize();
     }
 }
@@ -3012,7 +3014,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         n_reused++;
+        res->n_reuses++;
     } else {
+        ggml_hot_path_check_graph_instantiate("llama_context::process_ubatch_graph_miss", (size_t) ubatch.n_tokens, __FILE__, __LINE__);
         // Each retained shape owns its scheduler and input copies. Other shapes use the main scheduler. One more is
         // retained only while the devices keep their reserve (graph_devices_low); with none retained and none to add,
         // the shape uses the main scheduler too.
@@ -3100,6 +3104,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 gf_res_prev_active = nullptr;
             }
             res->reset();
+            res->n_reuses = 0;
             ggml_backend_sched_reset(sched_gf);
             if (!cparams.cb_eval && llama_loop_diag()) {
                 ggml_backend_sched_set_eval_callback(sched_gf, llama_loop_diag_eval, nullptr);
@@ -3150,6 +3155,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (lru == graph_slots.end()) {
                 return false;
             }
+            ggml_hot_path_check_graph_instantiate("llama_context::process_ubatch_graph_evict", graph_slots.size(), __FILE__, __LINE__);
             // its graph may still be on the devices
             for (ggml_backend_t backend : backend_ptrs) {
                 ggml_backend_synchronize(backend);
@@ -3287,9 +3293,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             (long long) us_slot, (long long) us_measure, (long long) us_build, (long long) us_alloc);
     }
 
+    const bool hot_strict = reuse && res->n_reuses >= 2 && ggml_hot_path_strict_enabled() && !ggml_hot_path_is_active();
+
     // set the input data for the input tensors
     {
         llama_decode_phase_timer t(LLAMA_DECODE_PHASE_SET_INPUTS);
+        const ggml_hot_path_guard hot_input_guard(
+                hot_strict ? (GGML_HOT_GUARD_NO_ALLOC | GGML_HOT_GUARD_NO_GRAPH_REBUILD) : GGML_HOT_GUARD_NONE,
+                "llama_context::decode_set_inputs_hot",
+                res->n_reuses);
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch, sched_gf);
@@ -3298,6 +3310,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ggml_status status;
     {
         llama_decode_phase_timer t(LLAMA_DECODE_PHASE_GRAPH_COMPUTE);
+        const ggml_hot_path_guard hot_submit_guard(
+                hot_strict ? GGML_HOT_GUARD_ALL : GGML_HOT_GUARD_NONE,
+                "llama_context::decode_submit_hot",
+                res->n_reuses);
         status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, sched_gf);
     }
     if (status != GGML_STATUS_SUCCESS) {
@@ -4421,6 +4437,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     // TODO: also consider shrinking the buffer
     if (!buf_output || prev_size < new_size) {
         if (buf_output) {
+            ggml_hot_path_check_alloc("llama_context::output_reserve_grow", new_size, __FILE__, __LINE__);
 #ifndef NDEBUG
             // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)
             LLAMA_LOG_DEBUG("%s: reallocating output buffer from size %.02f MiB to %.02f MiB\n", __func__, prev_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);

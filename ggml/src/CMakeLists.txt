@@ -195,6 +195,8 @@ add_library(ggml-base
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp
+            ../include/ggml-hot-guard.h
+            ggml-hot-guard.cpp
             ../include/ggml-ledger.h
             ggml-ledger.cpp
             ggml-opt.cpp

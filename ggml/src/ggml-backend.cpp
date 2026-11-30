@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
+#include "ggml-hot-guard.h"
 #include "ggml-impl.h"
 
 #include <assert.h>
@@ -42,6 +43,7 @@ ggml_backend_buffer_t ggml_backend_buft_alloc_buffer(ggml_backend_buffer_type_t 
         // return a dummy buffer for zero-sized allocations
         return ggml_backend_buffer_init(buft, {}, NULL, 0);
     }
+    ggml_hot_path_check_alloc("ggml_backend_buft_alloc_buffer", size, __FILE__, __LINE__);
     return buft->iface.alloc_buffer(buft, size);
 }
 
@@ -808,6 +810,7 @@ void ggml_backend_synchronize(ggml_backend_t backend) {
         return;
     }
 
+    ggml_hot_path_check_sync("ggml_backend_synchronize", __FILE__, __LINE__);
     backend->iface.synchronize(backend);
 }
 
@@ -990,6 +993,7 @@ void ggml_backend_event_synchronize(ggml_backend_event_t event) {
     GGML_ASSERT(event);
     GGML_ASSERT(event->device->iface.event_synchronize);
 
+    ggml_hot_path_check_sync("ggml_backend_event_synchronize", __FILE__, __LINE__);
     event->device->iface.event_synchronize(event->device, event);
 }
 
@@ -2938,6 +2942,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_hot_path_check_sync("ggml_backend_sched_synchronize", __FILE__, __LINE__);
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }

@@ -118,7 +118,8 @@ option(LLAMA_ALL_WARNINGS           "llama: enable all compiler warnings"       
 option(LLAMA_ALL_WARNINGS_3RD_PARTY "llama: enable all compiler warnings in 3rd party libs" OFF)
 
 # build
-option(LLAMA_FATAL_WARNINGS "llama: enable -Werror flag" OFF)
+option(LLAMA_FATAL_WARNINGS    "llama: enable -Werror flag"                                           OFF)
+option(LLAMA_FSM_STRICT_GUARDS "llama: enable strict -Werror=switch and include firewall for FSMs"    ON)
 
 # sanitizers
 option(LLAMA_SANITIZE_THREAD    "llama: enable thread sanitizer"    OFF)

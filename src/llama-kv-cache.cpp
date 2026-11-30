@@ -1,5 +1,6 @@
 #include "llama-kv-cache.h"
 
+#include "ggml-hot-guard.h"
 #include "gguf.h"
 
 #include "../ggml/src/ggml-quants.h"
@@ -3198,11 +3199,13 @@ struct llama_kv_delta_buf {
         }
         auto & sl = slots[cur_slot];
         if (sl.upload_pending && sl.uploaded) {
+            ggml_hot_path_check_sync("llama_kv_delta_buf::begin_upload_slot_wait", __FILE__, __LINE__);
             ggml_backend_event_synchronize(sl.uploaded);
             sl.upload_pending = false;
         }
         if (need_bytes > sl.stage_cap) {
             const size_t new_cap = std::max<size_t>(need_bytes, std::max<size_t>(std::max(sl.stage_cap * 2, max_stage_cap), 262144));
+            ggml_hot_path_check_alloc("llama_kv_delta_buf::begin_upload_stage_grow", new_cap, __FILE__, __LINE__);
             max_stage_cap = std::max(max_stage_cap, new_cap);
             if (sl.stage_buf) {
                 ggml_backend_buffer_free(sl.stage_buf);
@@ -3244,6 +3247,7 @@ struct llama_kv_delta_buf {
             dst_stage = sl.stage_ptr + aligned;
             stage_used = aligned + nbytes;
         } else {
+            ggml_hot_path_check_alloc("llama_kv_delta_buf::upload_to_spill", nbytes, __FILE__, __LINE__);
             sl.spill.emplace_back(nbytes);
             dst_stage = sl.spill.back().data();
         }
@@ -3290,6 +3294,7 @@ struct llama_kv_delta_buf {
             sl.upload_pending = true;
             cur_slot = (cur_slot + 1) % n_slots;
         } else {
+            ggml_hot_path_check_sync("llama_kv_delta_buf::record_upload_no_event_sync", __FILE__, __LINE__);
             ggml_backend_synchronize(upload_backend);
             stage_used = 0;
             sl.spill.clear();

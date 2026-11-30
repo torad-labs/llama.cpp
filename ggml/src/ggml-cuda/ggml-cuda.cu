@@ -1,4 +1,5 @@
 #include "ggml-cuda.h"
+#include "ggml-hot-guard.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -437,6 +438,7 @@ static int ggml_cuda_op_offload_min_batch() {
 }
 
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+    ggml_hot_path_check_alloc("ggml_cuda_device_malloc", size, __FILE__, __LINE__);
     ggml_cuda_set_device(device);
     cudaError_t err;
     if (ggml_cuda_unified_memory_enabled()) {
@@ -891,6 +893,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             const size_t cached_bytes = pool_size;
             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: alloc of %.2f MiB failed, flushing %.2f MiB of cached buffers and retrying\n",
                            device, look_ahead_size/1024.0/1024.0, cached_bytes/1024.0/1024.0);
+            ggml_hot_path_check_sync("ggml_cuda_pool_leg_oom_sync", __FILE__, __LINE__);
             CUDA_CHECK(cudaDeviceSynchronize());
             clear_pool();
             invalidate_cuda_graphs();
@@ -991,6 +994,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             GGML_ASSERT(pool_size + reserve_size <= max_size);
 
             // allocate more physical memory
+            ggml_hot_path_check_alloc("ggml_cuda_pool_vmm_grow", reserve_size, __FILE__, __LINE__);
             CUmemAllocationProp prop = {};
             prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -1509,6 +1513,7 @@ static bool ggml_cuda_mapped_transfer(const ggml_tensor * tensor, std::condition
     auto * ctx = (ggml_backend_cuda_buffer_context *) root->buffer->context;
     char * host = (char *) ctx->host_ptr + ((uintptr_t) tensor->data - (uintptr_t) ctx->dev_ptr) + offset;
     // Host-to-host CUDA copies do not order host access after pending kernel writes.
+    ggml_hot_path_check_sync("ggml_cuda_mapped_transfer", __FILE__, __LINE__);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     for (size_t i = 0; i < copies; ++i) {
         if constexpr (write) { memcpy(host + i*tensor_stride, (const char *) data + i*host_stride, size); }
@@ -1623,6 +1628,7 @@ static void ggml_cuda_q8_transfer(ggml_backend_cuda_buffer_context & ctx, const 
     const size_t capacity = ggml_cuda_q8_transfer_workspace::capacity;
     cudaError_t err = cudaSuccess;
     if (!workspace.data) {
+        ggml_hot_path_check_alloc("ggml_cuda_q8_transfer_workspace_alloc", capacity, __FILE__, __LINE__);
         err = cudaMalloc(&workspace.data, capacity);
         if (err == cudaSuccess) { CUDA_CHECK(cudaEventCreateWithFlags(&workspace.ready, cudaEventDisableTiming)); }
     }
@@ -1672,7 +1678,10 @@ static void ggml_cuda_q8_transfer(ggml_backend_cuda_buffer_context & ctx, const 
     }
     CUDA_CHECK(cudaEventRecord(workspace.ready, stream));
     workspace.recorded = true;
-    if (!async) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
+    if (!async) {
+        ggml_hot_path_check_sync("ggml_cuda_q8_transfer_sync", __FILE__, __LINE__);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
 }
 
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -2079,6 +2088,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     cudaError_t err;
     if (buft_ctx->host_mapped) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        ggml_hot_path_check_alloc("ggml_cuda_host_alloc_mapped", std::max(size, size_t(1)), __FILE__, __LINE__);
         err = cudaHostAlloc(&host_ptr, std::max(size, size_t(1)), cudaHostAllocMapped | cudaHostAllocPortable);
         if (err == cudaSuccess) {
             err = cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0);
@@ -2790,6 +2800,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_hot_path_check_alloc("ggml_cuda_host_free", 0, __FILE__, __LINE__);
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -2798,6 +2809,7 @@ static void * ggml_cuda_host_malloc(size_t size) {
         return nullptr;
     }
 
+    ggml_hot_path_check_alloc("ggml_cuda_host_malloc", size, __FILE__, __LINE__);
     void * ptr = nullptr;
     cudaError_t err = cudaMallocHost((void **) &ptr, size);
     if (err != cudaSuccess) {
@@ -5191,6 +5203,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     std::vector<char> ids_host(ggml_nbytes(ids));
     CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids->data, ggml_nbytes(ids), cudaMemcpyDeviceToHost, stream));
+    ggml_hot_path_check_sync("ggml_cuda_mul_mat_id_host_fallback", __FILE__, __LINE__);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     for (int64_t i02 = 0; i02 < ne02; ++i02) { // expert matrices
@@ -5995,6 +6008,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    ggml_hot_path_check_sync("ggml_backend_cuda_synchronize", __FILE__, __LINE__);
     ggml_cuda_set_device(cuda_ctx->device);
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
@@ -6235,6 +6249,7 @@ static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
         graph->instance_source = graph->graph;
         {
             const ggml_ledger_timer ledger_timer(ggml_ledger_on() ? ggml_cuda_ledger(cuda_ctx->device).instantiate : -1);
+            ggml_hot_path_check_graph_instantiate("ggml_cuda_graph_instantiate", graph->num_nodes, __FILE__, __LINE__);
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
         }
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
@@ -6283,6 +6298,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
+        ggml_hot_path_check_graph_instantiate("ggml_cuda_graph_cluster_reinstantiate", graph->num_nodes, __FILE__, __LINE__);
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
         cuda_ctx->cuda_graph_account(graph);
@@ -6310,6 +6326,7 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         // The pre-existing graph exec cannot be updated due to violated constraints
         // so instead clear error and re-instantiate
         (void)cudaGetLastError();
+        ggml_hot_path_check_graph_instantiate("ggml_cuda_graph_update_reinstantiate", graph->num_nodes, __FILE__, __LINE__);
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
         cuda_ctx->cuda_graph_account(graph);
@@ -12151,6 +12168,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
             }
             if (!use_cuda_graph && graph->instance != nullptr) {
                 // The property snapshot already describes this call, not the old executable.
+                ggml_hot_path_check_graph_instantiate("ggml_cuda_graph_warmup_reset", graph->num_nodes, __FILE__, __LINE__);
                 CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
                 graph->instance = nullptr;
                 cuda_ctx->cuda_graph_account(graph);
@@ -12344,10 +12362,12 @@ static void * ggml_backend_cuda_capture_end(ggml_backend_t backend) {
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
     CUDA_CHECK(cudaEventCreateWithFlags(&oe->done, cudaEventDisableTiming));
     const int64_t t_start_us = ggml_time_us();
+    ggml_hot_path_check_graph_instantiate("ggml_cuda_outer_graph_instantiate", n_nodes, __FILE__, __LINE__);
     cudaError_t inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
     if (inst_err == cudaErrorMemoryAllocation && !cuda_ctx->outer_donors.empty()) {
         (void) cudaGetLastError();
         cuda_ctx->outer_donors.clear();
+        ggml_hot_path_check_graph_instantiate("ggml_cuda_outer_graph_instantiate_oom_retry", n_nodes, __FILE__, __LINE__);
         inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
     }
     CUDA_CHECK(inst_err);
@@ -13882,6 +13902,7 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
+    ggml_hot_path_check_sync("ggml_backend_cuda_device_event_synchronize", __FILE__, __LINE__);
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 

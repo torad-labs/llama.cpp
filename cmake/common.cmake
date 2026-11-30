@@ -56,3 +56,61 @@ function(llama_add_compile_flags)
         endif()
     endif()
 endfunction()
+
+# Exhaustive switch, fallthrough, nodiscard, and Clang -Wthread-safety checks for pure-CPU FSM targets.
+function(llama_add_fsm_compile_flags target)
+    if (NOT LLAMA_FSM_STRICT_GUARDS)
+        return()
+    endif()
+
+    if (CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang|IntelLLVM)$")
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-Werror=switch;-Werror=switch-enum;-Werror=implicit-fallthrough;-Werror=unused-result>")
+    elseif (MSVC)
+        target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/we4061;/we4062>")
+    endif()
+
+    if (CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-Wthread-safety;-Werror=thread-safety>")
+    endif()
+endfunction()
+
+# Enforce the pure-CPU include firewall via wait_audit.py as a mandatory build prerequisite of target.
+function(llama_add_fsm_include_firewall target)
+    if (NOT LLAMA_FSM_STRICT_GUARDS)
+        return()
+    endif()
+
+    set(options STRICT_HEADERS)
+    set(oneValueArgs)
+    set(multiValueArgs SOURCES)
+    cmake_parse_arguments(FSM_FW "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
+
+    if (NOT FSM_FW_SOURCES)
+        return()
+    endif()
+
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(audit_script "${CMAKE_SOURCE_DIR}/scripts/inkling2/wait_audit.py")
+    set(stamp_file   "${CMAKE_CURRENT_BINARY_DIR}/${target}-fsm-includes.ok")
+
+    set(strict_flag "")
+    if (FSM_FW_STRICT_HEADERS)
+        set(strict_flag "--fsm-strict-headers")
+    endif()
+
+    add_custom_command(
+        OUTPUT  "${stamp_file}"
+        COMMAND "${Python3_EXECUTABLE}" -B "${audit_script}"
+                --fsm-includes ${strict_flag}
+                --root "${CMAKE_SOURCE_DIR}"
+                --fsm-files ${FSM_FW_SOURCES}
+        COMMAND "${CMAKE_COMMAND}" -E touch "${stamp_file}"
+        DEPENDS "${audit_script}" ${FSM_FW_SOURCES}
+        COMMENT "Verifying FSM include firewall for ${target}"
+        VERBATIM
+    )
+    add_custom_target("${target}-fsm-includes" DEPENDS "${stamp_file}")
+    add_dependencies(${target} "${target}-fsm-includes")
+endfunction()

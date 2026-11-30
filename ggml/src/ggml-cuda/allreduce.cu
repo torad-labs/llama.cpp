@@ -4,6 +4,7 @@
 
 #include "allreduce-q8.cuh"
 #include "convert.cuh"
+#include "ggml-hot-guard.h"
 #include "ggml-impl.h"
 #include "prefill-sp.h"
 
@@ -1180,6 +1181,7 @@ struct ggml_cuda_ar_host_mapping {
     uint8_t * dev  = nullptr;   // device-side pointer for kernels / cudaMemset
 
     cudaError_t alloc(size_t bytes) {
+        ggml_hot_path_check_alloc("ggml_cuda_ar_host_mapping::alloc", bytes, __FILE__, __LINE__);
         cudaError_t rc = cudaHostAlloc(reinterpret_cast<void **>(&host), bytes,
                                        cudaHostAllocPortable | cudaHostAllocMapped);
         if (rc != cudaSuccess) {
@@ -1197,6 +1199,7 @@ struct ggml_cuda_ar_host_mapping {
 
     void free() {
         if (host) {
+            ggml_hot_path_check_alloc("ggml_cuda_ar_host_mapping::free", 0, __FILE__, __LINE__);
             CUDA_CHECK(cudaFreeHost(host));
             host = nullptr;
             dev  = nullptr;
@@ -1389,6 +1392,7 @@ static int ggml_cuda_ar_acquire_slot(ggml_cuda_ar_pipeline * p, bool stream_orde
         if (p->counter_sync_legacy) {
             if (pool_lapped && !stream_ordered) {
                 for (int i = 0; i < p->n_devices; ++i) {
+                    ggml_hot_path_check_sync("ggml_cuda_ar_acquire_slot_legacy", __FILE__, __LINE__);
                     ggml_cuda_set_device(p->devices[i]);
                     CUDA_CHECK(cudaEventSynchronize(p->ev_pool[i][slot].ker));
                 }
@@ -1723,6 +1727,7 @@ static void ggml_cuda_ar_peer_free(ggml_cuda_ar_pipeline * p, int i, ggml_cuda_a
 #if defined(GGML_USE_VMM)
         // Both cards may still read or store it from a compute stream, which the pipeline's own drain does not cover.
         for (int k = 0; k < p->n_devices; ++k) {
+            ggml_hot_path_check_sync("ggml_cuda_ar_peer_free", __FILE__, __LINE__);
             ggml_cuda_set_device(p->devices[k]);
             cudaDeviceSynchronize();
         }
@@ -1751,6 +1756,7 @@ static bool ggml_cuda_ar_peer_alloc(ggml_cuda_ar_pipeline * p, int i, size_t byt
         const int id = ggml_cuda_info().devices[p->devices[rank]].physical_device;
         if (std::find(physical.begin(), physical.end(), id) == physical.end()) { physical.push_back(id); }
     }
+    ggml_hot_path_check_alloc("ggml_cuda_ar_peer_alloc", bytes, __FILE__, __LINE__);
     ggml_cuda_set_device(p->devices[i]);
     if (physical.size() == 1) {
         void * ptr = nullptr;
@@ -1844,6 +1850,7 @@ static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p) {
         }
     }
     for (int i = 0; i < p->n_devices; ++i) {
+        ggml_hot_path_check_sync("ggml_cuda_ar_p2p_init", __FILE__, __LINE__);
         ggml_cuda_set_device(p->devices[i]);
         if (cudaStreamSynchronize(p->streams[i]) != cudaSuccess) {
             GGML_LOG_WARN("%s: P2P probe failed on device %d: no card to card reduction\n", __func__, p->devices[i]);
@@ -2306,6 +2313,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     // Drain all in-flight kernels and copies before tearing down resources.
     for (int i = 0; i < p->n_devices; ++i) {
         if (p->streams[i]) {
+            ggml_hot_path_check_sync("ggml_cuda_ar_pipeline_free", __FILE__, __LINE__);
             ggml_cuda_set_device(p->devices[i]);
             CUDA_CHECK(cudaStreamSynchronize(p->streams[i]));
         }

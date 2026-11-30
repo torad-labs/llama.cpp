@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include "ggml-hot-guard.h"
 #include "ggml-ledger.h"
 #include "ggml-attn-mask.h"
 
@@ -373,6 +374,7 @@ static void ggml_backend_meta_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_meta_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
+    ggml_hot_path_check_sync("ggml_backend_meta_device_event_synchronize", __FILE__, __LINE__);
     const ggml_backend_meta_event_context * event_ctx = (const ggml_backend_meta_event_context *) event->context;
     for (ggml_backend_event_t simple_event : event_ctx->simple_events) {
         ggml_backend_event_synchronize(simple_event);
@@ -4136,6 +4138,9 @@ struct ggml_backend_meta_context {
             }
         }
         if (changed) {
+            if (!capture.graphs.empty()) {
+                ggml_hot_path_check_graph_instantiate("ggml_backend_meta_capture_epoch_invalidate", capture.graphs.size(), __FILE__, __LINE__);
+            }
             for (auto & entry : capture.graphs) {
                 capture_free(entry.second);
             }
@@ -4274,6 +4279,7 @@ struct ggml_backend_meta_context {
         if (gen == capture.generations.end()) {
             return;
         }
+        ggml_hot_path_check_graph_instantiate("ggml_backend_meta_retire_graph", gen->second.fragments.size(), __FILE__, __LINE__);
         for (uint64_t retired_uid : gen->second.fragments) {
             if (uid == retired_uid) {
                 steps_put();
@@ -4306,6 +4312,7 @@ struct ggml_backend_meta_context {
         std::condition_variable                    cv_start;
         std::condition_variable                    cv_done;
         const std::vector<void *> *                execs     = nullptr; // the replay's graphs, one a device
+        ggml_hot_path_state                        hot_state = {};
         uint64_t                                   n_started = 0;       // replays started; replay g is numbered g
         bool                                       stop      = false;
 
@@ -4341,6 +4348,7 @@ struct ggml_backend_meta_context {
             while (true) {
                 uint64_t                    g;
                 const std::vector<void *> * ex;
+                ggml_hot_path_state         st;
                 {
                     std::unique_lock<std::mutex> lock(mtx);
                     cv_start.wait(lock, [&] { return stop || n_started != n_seen; });
@@ -4349,12 +4357,14 @@ struct ggml_backend_meta_context {
                     }
                     n_seen = g = n_started;
                     ex         = execs;
+                    st         = hot_state;
                 }
                 // A thread can wake after launch_all(g) returned and the replayed graphs were freed, so it reads them only
                 // once it took device j: then launch_all(g) has not returned, as it fails its own take of j or waits for
                 // n_taking, raised before the take.
                 n_taking++;
                 if (take(j, g)) {
+                    const ggml_hot_path_inherit_guard hot_guard(st, (int32_t) j);
                     launch(backends[j], (*ex)[j]);
                 }
                 if (--n_taking == 0) {
@@ -4365,15 +4375,18 @@ struct ggml_backend_meta_context {
         }
 
         void launch_all(const std::vector<void *> & e) {
+            const ggml_hot_path_state st = ggml_hot_path_capture();
             uint64_t g;
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                execs = &e;
-                g     = ++n_started;
+                execs     = &e;
+                hot_state = st;
+                g         = ++n_started;
             }
             cv_start.notify_all();
             for (size_t j = 0; j < backends.size(); j++) {
                 if (take(j, g)) {
+                    const ggml_hot_path_inherit_guard hot_guard(st, (int32_t) j);
                     launch(backends[j], e[j]);
                 }
             }
@@ -4415,8 +4428,9 @@ struct ggml_backend_meta_context {
         std::condition_variable  cv_done;
         std::atomic<uint64_t>    n_started{0}; // calls started; each thread runs each of them once
         std::atomic<int>         n_left{0};    // threads whose call has not returned
-        const fn_t *             fn   = nullptr;
-        bool                     stop = false;
+        const fn_t *             fn        = nullptr;
+        ggml_hot_path_state      hot_state = {};
+        bool                     stop      = false;
 
         explicit device_threads(size_t n_devices) {
             for (size_t j = 1; j < n_devices; j++) {
@@ -4451,7 +4465,10 @@ struct ggml_backend_meta_context {
                 // run_all waits for every thread, so a thread misses no call: the next one is n_seen + 1, and fn was set
                 // before n_started counted it
                 n_seen++;
-                (*fn)(j);
+                {
+                    const ggml_hot_path_inherit_guard hot_guard(hot_state, (int32_t) j);
+                    (*fn)(j);
+                }
                 if (n_left.fetch_sub(1) == 1) {
                     std::lock_guard<std::mutex> lock(mtx);
                     cv_done.notify_one();
@@ -4460,14 +4477,19 @@ struct ggml_backend_meta_context {
         }
 
         void run_all(const fn_t & f) {
+            const ggml_hot_path_state st = ggml_hot_path_capture();
             {
                 std::lock_guard<std::mutex> lock(mtx);
-                fn = &f;
+                fn        = &f;
+                hot_state = st;
                 n_left.store((int) threads.size());
                 n_started.fetch_add(1);
             }
             cv_start.notify_all();
-            f(0);
+            {
+                const ggml_hot_path_inherit_guard hot_guard(st, 0);
+                f(0);
+            }
             for (int i = 0; i < 2000 && n_left.load() != 0; i++) {
                 std::this_thread::yield();
             }
@@ -4869,6 +4891,7 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
 }
 
 static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
+    ggml_hot_path_check_sync("ggml_backend_meta_synchronize", __FILE__, __LINE__);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     for (size_t i = 0; i < n_backends; i++) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
@@ -5720,6 +5743,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             GGML_LOG_DEBUG("%s: %s: graph %llu not captured: step %d of %zu cannot be\n",
                 __func__, backend_ctx->name.c_str(), (unsigned long long) cgraph->uid, step, backend_ctx->n_subgraphs);
         } else {
+            ggml_hot_path_check_graph_instantiate("ggml_backend_meta_capture_begin", (size_t) cgraph->n_nodes, __FILE__, __LINE__);
             for (size_t j = 0; j < n_backends; j++) {
                 cap.begin(backend_ctx->backend_configs[j].backend);
             }
