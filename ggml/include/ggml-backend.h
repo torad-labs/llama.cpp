@@ -242,6 +242,25 @@ extern "C" {
     typedef bool   (*ggml_backend_comm_reduce_owned_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors,
                                                               const int64_t * begin, const int64_t * len);
 
+    // One copy between a tensor and host memory as ggml_backend_tensor_get_2d_async and ggml_backend_tensor_set_2d_async
+    // make it: rows rows of size bytes, at offset + r*stride_tensor in the tensor and at data + r*stride_data in host memory.
+    struct ggml_backend_tensor_copy_2d {
+        struct ggml_tensor * tensor;
+        void *               data;
+        size_t               offset;
+        size_t               size;
+        size_t               rows;
+        size_t               stride_tensor;
+        size_t               stride_data;
+    };
+    // "ggml_backend_tensor_copy_n_async": copies[0..n), of tensors on the backend's device, queued on the backend's stream to
+    // the tensors (write) or from them, the small ones as one batch. They run in no set order, so no two of them write the
+    // same bytes: of a tensor on a write, of host memory on a read. The host memory of every copy is pinned memory the
+    // device can address, and so is scratch, of n*sizeof(struct ggml_backend_tensor_copy_2d) bytes aligned to 16: both
+    // stay until the stream has passed the copies. copies itself can go once the call returns. false: nothing was queued.
+    typedef bool   (*ggml_backend_tensor_copy_n_async_t)(ggml_backend_t backend, const struct ggml_backend_tensor_copy_2d * copies,
+            size_t n, bool write, void * scratch);
+
     // Capture of a whole evaluation across backends, into one graph a backend replayed with one launch (meta backend):
     // begin starts capturing what is queued on the backend, the graphs computed on it meanwhile included, and end returns
     // the executable (NULL if the capture failed), which launch replays and free destroys. graph_capturable tells whether

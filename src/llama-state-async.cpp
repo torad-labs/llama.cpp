@@ -738,7 +738,89 @@ std::shared_ptr<llama_state_async::ordered> llama_state_async::queue_ordered(
             synced = true;
         }
     };
-    now->buffer = buft ? pinned_take(buft, total) : nullptr;
+
+    // The stream that decodes into a buffer, if the job's thread can wait for its events (llama_state_fence_device), and
+    // its batched copy. Two ranks of a split can share a device, so the stream goes with the buffer.
+    struct device_stream {
+        ggml_backend_t backend = nullptr;
+        ggml_backend_tensor_copy_n_async_t copy_n = nullptr;
+    };
+    std::map<ggml_backend_buffer_t, device_stream> streams;
+    const auto stream = [&](ggml_backend_buffer_t parent, ggml_backend_buffer_t buffer) -> device_stream {
+        auto it = streams.find(buffer);
+        if (it == streams.end()) {
+            const auto dev = llama_state_copy_device(buffer);
+            device_stream ds;
+            bool fenced = dev && ggml_backend_buffer_get_type(buffer) == ggml_backend_dev_buffer_type(dev) &&
+                    llama_state_fence_device(dev);
+            if (fenced) {
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(dev, &props);
+                fenced = props.caps.async && props.caps.events;
+            }
+            if (fenced) {
+                ds.backend = stream_of(parent, buffer);
+                // the batched copy addresses the pinned memory itself, so it has to be this device's host memory
+                if (ds.backend && ggml_backend_dev_host_buffer_type(dev) == buft) {
+                    ds.copy_n = reinterpret_cast<ggml_backend_tensor_copy_n_async_t>(ggml_backend_reg_get_proc_address(
+                            ggml_backend_dev_backend_reg(dev), "ggml_backend_tensor_copy_n_async"));
+                }
+            }
+            it = streams.emplace(buffer, ds).first;
+        }
+        return it->second;
+    };
+
+    // the pieces the devices copy, a split tensor's one for each rank, at their place in the state
+    struct piece {
+        copy                  c;
+        ggml_backend_buffer_t parent;
+        size_t                span;
+    };
+    std::vector<piece> pieces;
+    std::vector<copy> parts;
+    size_t span = 0;
+    for (const auto & c : sorted) {
+        while (c.ptr >= now->spans[span].host + now->spans[span].size) {
+            ++span;
+        }
+        parts.clear();
+        llama_state_copy_plan p = { parts, c.ptr };
+        if (!ggml_backend_meta_tensor_ranges(c.tensor, c.offset, c.size, /*read =*/ !to_device, llama_state_plan_range, &p) &&
+                !llama_state_plan_split_rows(c, parts)) {
+            parts.push_back(c);
+        }
+        for (const auto & d : parts) {
+            pieces.push_back({ d, llama_state_copy_buffer(c), span });
+        }
+    }
+
+    // A stream with a batched copy takes all its pieces in one call: a scattered hot ring is thousands of pieces, which
+    // one call each would hold this thread a few microseconds apiece. Its scratch follows the state in the pinned memory.
+    struct batch {
+        device_stream ds;
+        std::vector<size_t> pieces;
+    };
+    std::vector<batch> batches;
+    std::vector<size_t> singles;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+        const auto ds = stream(pieces[i].parent, llama_state_copy_buffer(pieces[i].c));
+        if (!ds.copy_n) {
+            singles.push_back(i);
+            continue;
+        }
+        auto it = std::find_if(batches.begin(), batches.end(), [&](const batch & b) { return b.ds.backend == ds.backend; });
+        if (it == batches.end()) {
+            batches.push_back({ ds, {} });
+            it = batches.end() - 1;
+        }
+        it->pieces.push_back(i);
+    }
+    constexpr size_t scratch_align = 64;
+    const size_t state_bytes   = (total + scratch_align - 1)/scratch_align*scratch_align;
+    const size_t scratch_bytes = (pieces.size() - singles.size())*sizeof(ggml_backend_tensor_copy_2d);
+
+    now->buffer = buft ? pinned_take(buft, state_bytes + scratch_bytes) : nullptr;
     if (!now->buffer) {
         // tensors in host memory, or no pinned memory: the copies are made here
         sync_once();
@@ -751,7 +833,8 @@ std::shared_ptr<llama_state_async::ordered> llama_state_async::queue_ordered(
         }
         return nullptr;
     }
-    auto * pinned = static_cast<uint8_t *>(ggml_backend_buffer_get_base(now->buffer));
+    auto * base   = static_cast<uint8_t *>(ggml_backend_buffer_get_base(now->buffer));
+    auto * pinned = base;
     for (auto & s : now->spans) {
         s.pinned = pinned;
         pinned  += s.size;
@@ -759,61 +842,55 @@ std::shared_ptr<llama_state_async::ordered> llama_state_async::queue_ordered(
     if (to_device) {
         llama_state_copy_spans(now->spans, /*to_pinned =*/ true);
     }
-
-    // The stream that decodes into a buffer, if the job's thread can wait for its events (llama_state_fence_device). Two
-    // ranks of a split can share a device, so the stream goes with the buffer.
-    std::map<ggml_backend_buffer_t, ggml_backend_t> streams;
-    const auto stream = [&](ggml_backend_buffer_t parent, ggml_backend_buffer_t buffer) -> ggml_backend_t {
-        auto it = streams.find(buffer);
-        if (it == streams.end()) {
-            const auto dev = llama_state_copy_device(buffer);
-            bool fenced = dev && ggml_backend_buffer_get_type(buffer) == ggml_backend_dev_buffer_type(dev) &&
-                    llama_state_fence_device(dev);
-            if (fenced) {
-                ggml_backend_dev_props props;
-                ggml_backend_dev_get_props(dev, &props);
-                fenced = props.caps.async && props.caps.events;
-            }
-            it = streams.emplace(buffer, fenced ? stream_of(parent, buffer) : nullptr).first;
-        }
-        return it->second;
+    const auto at_pinned = [&](const piece & p) {
+        const auto & s = now->spans[p.span];
+        return s.pinned + (p.c.ptr - s.host);
     };
 
     std::vector<ggml_backend_t> used;
-    std::vector<copy> parts;
-    size_t span = 0;
-    for (const auto & c : sorted) {
-        while (c.ptr >= now->spans[span].host + now->spans[span].size) {
-            ++span;
+    const auto use = [&](ggml_backend_t backend) {
+        if (std::find(used.begin(), used.end(), backend) == used.end()) {
+            used.push_back(backend);
         }
-        const auto & s = now->spans[span];
-        const copy whole = { c.tensor, s.pinned + (c.ptr - s.host), c.size, c.offset };
-        parts.clear();
-        llama_state_copy_plan p = { parts, whole.ptr };
-        if (!ggml_backend_meta_tensor_ranges(c.tensor, c.offset, c.size, /*read =*/ !to_device, llama_state_plan_range, &p) &&
-                !llama_state_plan_split_rows(whole, parts)) {
-            parts.push_back(whole);
-        }
-        for (const auto & d : parts) {
-            const auto backend = stream(llama_state_copy_buffer(c), llama_state_copy_buffer(d));
-            if (backend) {
-                if (to_device) {
-                    ggml_backend_tensor_set_2d_async(backend, d.tensor, d.ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
-                } else {
-                    ggml_backend_tensor_get_2d_async(backend, d.tensor, d.ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
-                }
-                if (std::find(used.begin(), used.end(), backend) == used.end()) {
-                    used.push_back(backend);
-                }
-                continue;
-            }
-            sync_once();
+    };
+    const auto single = [&](ggml_backend_t backend, const piece & p) {
+        const auto & d = p.c;
+        uint8_t * ptr = at_pinned(p);
+        if (backend) {
             if (to_device) {
-                ggml_backend_tensor_set_2d(d.tensor, d.ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
+                ggml_backend_tensor_set_2d_async(backend, d.tensor, ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
             } else {
-                ggml_backend_tensor_get_2d(d.tensor, d.ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
+                ggml_backend_tensor_get_2d_async(backend, d.tensor, ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
+            }
+            use(backend);
+            return;
+        }
+        sync_once();
+        if (to_device) {
+            ggml_backend_tensor_set_2d(d.tensor, ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
+        } else {
+            ggml_backend_tensor_get_2d(d.tensor, ptr, d.offset, d.size, d.rows, d.tensor_stride, d.data_stride);
+        }
+    };
+    for (const size_t i : singles) {
+        single(stream(pieces[i].parent, llama_state_copy_buffer(pieces[i].c)).backend, pieces[i]);
+    }
+    auto * scratch = base + state_bytes;
+    std::vector<ggml_backend_tensor_copy_2d> list;
+    for (const auto & b : batches) {
+        list.clear();
+        for (const size_t i : b.pieces) {
+            const auto & d = pieces[i].c;
+            list.push_back({ d.tensor, at_pinned(pieces[i]), d.offset, d.size, d.rows, d.tensor_stride, d.data_stride });
+        }
+        if (b.ds.copy_n(b.ds.backend, list.data(), list.size(), to_device, scratch)) {
+            use(b.ds.backend);
+        } else {
+            for (const size_t i : b.pieces) {
+                single(b.ds.backend, pieces[i]);
             }
         }
+        scratch += list.size()*sizeof(ggml_backend_tensor_copy_2d);
     }
     for (auto * backend : used) {
         ggml_backend_event_ptr event(ggml_backend_event_new(ggml_backend_get_device(backend)));
