@@ -1,18 +1,16 @@
-// A recurrent state saved and restored with llama_state_seq_get_data_async and llama_state_seq_set_data_async: its
-// rows are copied before the call returns, since the next decode moves a sequence's state to another row or writes the
-// row it had, a decode of other sequences included (with LLAMA_GRAPH_ANY_SEQS=1, the second registration of this test,
-// a decode gathers its sequences at the first rows).
+// A recurrent state saved and restored with llama_state_seq_get_data_async and llama_state_seq_set_data_async: the
+// next decode moves a sequence's state to another row or writes the row it had, a decode of other sequences included
+// (with LLAMA_GRAPH_ANY_SEQS=1, the second registration of this test, a decode gathers its sequences at the first
+// rows), so its rows are copied on the devices' decode streams ahead of that decode.
 //
 // Three sequences are decoded into one unified cache. Sequence 1's partial state, which is its recurrent state alone,
-// is saved with the blocking call and then with the async one: no copy is pending for it when the call returns, and
-// the bytes are the blocking ones before anything is waited for. Its full state is saved with the async call and the
-// other sequences are decoded, alone and together, before the copy is waited for: the bytes are the blocking ones.
-// The sequence is then removed and restored with the async call from the partial state and from the full one, the
-// others decoding before the copy is waited for, and saved again: the state is the saved one, and no copy of a
-// partial state is pending when its restore returns.
+// is saved with the blocking call and then with the async one, and so is its full state: after each async save the
+// other sequences are decoded, alone and together, before the copy is waited for, and the bytes are the blocking ones.
+// The sequence is then removed and restored with the async call from the full state and from the partial one, the
+// others decoding before the copy is waited for, and saved again: the state is the saved one.
 //
-// A plan of the state (llama_state_seq_plan_init) copies the blocking bytes, partial and full, at once and by the
-// context's thread, the live recurrent rows read before the other sequences are decoded.
+// A plan of the state (llama_state_seq_plan_init) copies the blocking bytes, partial and full, with the blocking call
+// and with the async one, the other sequences decoded before an async copy is waited for.
 //
 // check_dropped: a placement that leaves a state to move and is followed by no move (what a state restore did until
 // e7598775e) drops the sequences it was for, the one that kept its row included, and the one it displaced.
@@ -157,14 +155,18 @@ static bool check(llama_model * model, uint32_t n_rs_seq) {
         goto done;
     }
 
-    // a partial state is the recurrent one alone: it is in the buffer when the call returns
+    // a partial state is the recurrent one alone, whose rows the decodes after the save move and write
     buf.assign(ref_partial.size(), 0xa5);
-    if (llama_state_seq_get_data_async(ctx, buf.data(), buf.size(), 1, partial) != buf.size() ||
-            llama_state_seq_async_pending(ctx, 1)) {
-        fprintf(stderr, "%s: FAIL, a copy of the partial state is pending after its save returned\n", what);
+    if (llama_state_seq_get_data_async(ctx, buf.data(), buf.size(), 1, partial) != buf.size()) {
+        fprintf(stderr, "%s: FAIL, the async save of the partial state returned another size\n", what);
         goto done;
     }
-    if (!same(what, "the partial state when its async save returned", buf, ref_partial)) {
+    if (!dec.run({ 0, 2 }, 2) || !dec.run({ 2 }, 1)) {
+        fprintf(stderr, "%s: decode beside the partial save failed\n", what);
+        goto done;
+    }
+    llama_state_seq_async_wait(ctx, 1);
+    if (!same(what, "the partial state saved beside decodes of the other sequences", buf, ref_partial)) {
         goto done;
     }
 
@@ -183,7 +185,7 @@ static bool check(llama_model * model, uint32_t n_rs_seq) {
         goto done;
     }
 
-    // the sequence removed and restored from the partial state: nothing is pending when the restore returns
+    // the sequence removed and restored from the full state, then from the partial one
     llama_memory_seq_rm(mem, 1, -1, -1);
     if (!dec.run({ 0, 2 }, 1)) {
         fprintf(stderr, "%s: decode after the removal failed\n", what);
@@ -200,9 +202,8 @@ static bool check(llama_model * model, uint32_t n_rs_seq) {
     if (!same(what, "the full state restored beside decodes of the other sequences", blocking(ctx, 1, all), ref_all)) {
         goto done;
     }
-    if (llama_state_seq_set_data_async(ctx, ref_partial.data(), ref_partial.size(), 1, partial) != ref_partial.size() ||
-            llama_state_seq_async_pending(ctx, 1)) {
-        fprintf(stderr, "%s: FAIL, a copy of the partial state is pending after its restore returned\n", what);
+    if (llama_state_seq_set_data_async(ctx, ref_partial.data(), ref_partial.size(), 1, partial) != ref_partial.size()) {
+        fprintf(stderr, "%s: FAIL, the async restore of the partial state failed\n", what);
         goto done;
     }
     if (!dec.run({ 2 }, 1) || !dec.run({ 0, 2 }, 1)) {
