@@ -363,7 +363,10 @@ public:
 
     void set_output_candidates(int32_t k);
     void set_seq_candidates(llama_seq_id seq_id, bool enable);
+    bool supports_seq_greedy_candidates() const;
     bool set_seq_greedy_candidates(llama_seq_id seq_id);
+    void set_output_skip(int32_t n);
+    void set_seq_greedy_skip(llama_seq_id seq_id, const llama_token * ids, int32_t n_ids);
     bool set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_t seed);
     void set_seq_sample_seed(llama_seq_id seq_id, uint32_t seed);
 
@@ -524,25 +527,33 @@ private:
     // output rows as their largest logits (llama_set_output_candidates): a decode reads the records
     // ggml_top_k_candidates packed for a row, and the row's first reader cuts them to the k largest
     struct candidates_info {
-        enum : uint8_t { ROW_WHOLE, ROW_RECORDS, ROW_DRAFT_RECORDS, ROW_GREEDY_RECORDS, ROW_SAMPLE_RECORDS, ROW_DSPARK_DRAW, ROW_CUT, ROW_CUT_SAMPLE };
+        enum : uint8_t { ROW_WHOLE, ROW_RECORDS, ROW_DRAFT_RECORDS, ROW_GREEDY_RECORDS, ROW_SKIP_RECORDS, ROW_SAMPLE_RECORDS, ROW_DSPARK_DRAW, ROW_CUT, ROW_CUT_GREEDY, ROW_CUT_SAMPLE };
         enum seq_mode : uint8_t { SEQ_TOP_K, SEQ_GREEDY, SEQ_TEMP_SAMPLE };
 
         buffer_view<int64_t>     records = {nullptr, 0}; // [n_outputs][n_record]
-        buffer_view<float>       logits  = {nullptr, 0}; // [n_outputs][k], the largest first
-        buffer_view<llama_token> ids     = {nullptr, 0}; // [n_outputs][k]
+        buffer_view<float>       logits  = {nullptr, 0}; // [n_outputs][width], the largest first
+        buffer_view<llama_token> ids     = {nullptr, 0}; // [n_outputs][width]
         buffer_view<float> draft_draw = {nullptr, 0}; // [n_outputs][1 + 3*k]
 
         std::vector<uint32_t> count; // candidates of a cut row
         std::vector<uint8_t>  state; // of each output row
+        // where a row's records start and how many it has: a ubatch's rows are packed at its own width (top-k or skip)
+        std::vector<size_t>   rec_off;
+        std::vector<uint32_t> rec_n;
 
         uint32_t k        = 0;
-        uint32_t n_record = 0; // records a row: k a device that holds a share of the vocab
+        uint32_t n_record = 0; // records room a row: the widest of k and the skip records, a device that holds a share
+        uint32_t width    = 0; // candidates room a row: k, or every skip record and each part's best
 
         std::vector<uint64_t> keys; // scratch of a cut
 
         std::map<llama_seq_id, seq_mode>            seqs;
         std::map<llama_seq_id, llm_cand_draw_entry> draw;
+        std::map<llama_seq_id, std::vector<llama_token>> skip; // llama_set_seq_greedy_skip
     };
+
+    // a greedy sequence's rows come as records: with skip lists, only while its list fits
+    bool cand_greedy(llama_seq_id seq_id) const;
 
     candidates_info cand;
 

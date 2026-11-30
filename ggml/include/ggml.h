@@ -2295,10 +2295,13 @@ extern "C" {
     // draw_params[0, r] = bitcast float inv_temp, draw_params[1, r] = uint32 seed.
     // Rows with inv_temp > 0 return a single exact Gumbel-Max (score, global_id) record per shard;
     // rows with inv_temp == 0 run standard top-k / greedy candidate selection.
+    // With mirrored I32 skip_ids[A_max,rows] (-1 padding), use k=1, first_nan=true and no draw_params. I64[A_max+2,parts,rows] holds the best non-skipped record, a 0/1 NaN flag, then one record per input slot.
+    // Records are (uint64_t(float_bits) << 32) | global_id; UINT32_MAX alone means absent, including padding, out-of-shard IDs and no eligible winner.
     GGML_API struct ggml_tensor * ggml_top_k_candidates_sample(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * draw_params,
+            struct ggml_tensor  * skip_ids,
             int                   k,
             int                   n_parts,
             int                   n_vocab,

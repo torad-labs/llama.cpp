@@ -5362,8 +5362,8 @@ void common_speculative_sample_and_accept_batch(
         for (size_t i = next.fetch_add(1); i < seqs.size(); i = next.fetch_add(1)) {
             auto & seq = seqs[i];
             try {
-                GGML_ASSERT(seq.rows.size() == seq.draft->size() + 1 && "a sequence has one row more than its draft");
                 const size_t n_check = common_speculative_n_check(seq.draft->size(), seq.n_remaining);
+                GGML_ASSERT(seq.rows.size() >= n_check + 1 && "a sequence needs one row more than it checks");
                 if (seq.draft_q && n_check == seq.draft->size()) {
                     seq.accepted = common_sampler_sample_and_accept_n_rejection(seq.smpl, vocab, seq.rows.data(), *seq.draft, *seq.draft_q);
                 } else if (seq.draft_q) {

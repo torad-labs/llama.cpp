@@ -1276,6 +1276,9 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // Wait for the current decode's outputs if they are still pending.
+    LLAMA_API void llama_synchronize_outputs(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
@@ -1354,6 +1357,7 @@ extern "C" {
         uint32_t n_sampled_logits;
         uint32_t n_sampled_probs;
         uint32_t n_candidates;
+        bool greedy_candidates; // strict greedy shortlist, not a top-k sampling distribution
     };
 
     // Read one sampling row after one synchronization, with or without backend samplers.
@@ -1366,6 +1370,16 @@ extern "C" {
     // token id, with logits NULL. k is one number a context and 0 turns it off; rows of other sequences stay whole.
     LLAMA_API void llama_set_output_candidates(struct llama_context * ctx, int32_t k);
     LLAMA_API void llama_set_seq_candidates(struct llama_context * ctx, llama_seq_id seq_id, bool enable);
+
+    LLAMA_API bool llama_supports_seq_greedy_candidates(const struct llama_context * ctx);
+
+    // Width of the skip list of compact greedy rows, fixed for the context (0: off). With it on, each vocab part of a
+    // greedy row returns its best token outside the sequence's list and the raw logits of the listed tokens.
+    LLAMA_API void llama_set_output_skip(struct llama_context * ctx, int32_t n);
+
+    // The token IDs a greedy sequence's next rows return as raw logits: every ID its sampler can change. With skip lists
+    // on, the rows of a greedy sequence with no list, or a list wider than the context's, are read whole.
+    LLAMA_API void llama_set_seq_greedy_skip(struct llama_context * ctx, llama_seq_id seq_id, const llama_token * ids, int32_t n_ids);
 
     // Mark a sequence for strict greedy sampling from a bounded shortlist. Returns false if the context does not
     // support it. A batch uses the compact head only when every output sequence has opted in.
@@ -1732,7 +1746,7 @@ extern "C" {
     LLAMA_API bool llama_sampler_chain_coupled(const struct llama_sampler * chain);
 
     // Candidates sufficient for exact greedy selection: one plus the number of distinct static exclusions.
-    // Returns zero for a chain with any other active transform. The shortlist is sampled in token ID order.
+    // Allows temperature zero and argmax-preserving filters; returns zero for other chains.
     LLAMA_API int32_t llama_sampler_chain_greedy_candidates(const struct llama_sampler * chain);
     LLAMA_API float   llama_sampler_chain_pure_temp(const struct llama_sampler * chain);
 
