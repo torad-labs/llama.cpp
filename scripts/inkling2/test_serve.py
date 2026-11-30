@@ -292,6 +292,30 @@ class OptionTest(unittest.TestCase):
     def test_graph_retention(self):
         env = plan()[1]
         self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
+
+    def test_saved_graph_counts_win_over_the_profile(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, tuned = Path(root), Path(root) / "tuned.json"
+            (out / "best.json").write_text(json.dumps({"settings": {"LLAMA_GRAPH_SLOTS": "48", "GGML_META_CAPTURE_GRAPHS": "62"},
+                                                       "tokens_per_second": 100, "baseline_tokens_per_second": 99}))
+            subprocess.run([sys.executable, str(serve.ROOT / "scripts/inkling2/search.py"), "apply", "--out", root,
+                            "--tuned", str(tuned)], check=True, stdout=subprocess.DEVNULL)
+            env = plan("--tuned", str(tuned))[1]
+            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("48", "62"))
+            cli = plan("--tuned", str(tuned), "--keep-graphs", "32")[1]
+            self.assertNotIn("LLAMA_GRAPH_SLOTS", cli)
+            self.assertNotIn("GGML_META_CAPTURE_GRAPHS", cli)
+            tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "48"}}))
+            self.assertEqual(plan("--tuned", str(tuned))[1]["GGML_META_CAPTURE_GRAPHS"], "62")
+            tuned.write_text(json.dumps({"tensor-4": {"--keep-graphs": "40", "--ubatch-size": "512"}}))
+            argv, env = plan("--tuned", str(tuned))
+            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("40", "54"))
+            self.assertEqual(argv[argv.index("-ub") + 1], "512")
+            cli_argv = plan("--tuned", str(tuned), "-ub", "1024")[0]
+            self.assertEqual(cli_argv[cli_argv.index("-ub") + 1], "1024")
+            tuned.write_text("{}")
+            env = plan("--tuned", str(tuned))[1]
+            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
         env = plan("--keep-graphs", "32")[1]
         self.assertEqual(env, plan("--kept-graphs", "32")[1])
         self.assertNotIn("LLAMA_GRAPH_SLOTS", env)

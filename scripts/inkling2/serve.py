@@ -153,7 +153,7 @@ def arguments(argv=None):
                              "(tensor-4 default; neutral greedy chains with static exclusions only)")
     parser.add_argument("--reference-sinks", action="store_true",
                         help="Use the padded, shifted relative-position table for comparison with the original attention")
-    parser.add_argument("--ubatch-size", type=int,
+    parser.add_argument("--ubatch-size", "-ub", type=int,
                         help=f"Maximum target tokens in one physical microbatch (1..{BATCH_SIZE}, default: the profile's, {BATCH_SIZE}); "
                              f"the draft keeps its own {DRAFT_UBATCH_SIZE}")
     parser.add_argument("--keep-graphs", "--kept-graphs", type=int, metavar="N",
@@ -249,6 +249,7 @@ def arguments(argv=None):
     args.explicit = explicit
     args.tuned_env = {name: value for name, value in tuned.items() if not name.startswith("--")}
     profile = PROFILES[args.profile]
+    args.from_profile = set()
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
                           ("mean_mask_decode", True), ("reduction_route", "host"),
                           ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("dspark_trim_block", True),
@@ -263,6 +264,11 @@ def arguments(argv=None):
                           ("ar_copy_capture", True), ("prompt_step", 256)):
         if getattr(args, key) is None:
             setattr(args, key, profile.get(key, fallback))
+            args.from_profile.add(key)
+    # a saved graph count is the search's setting, so the meta capture count follows it, not the profile's
+    saved_slots = args.tuned_env.get("LLAMA_GRAPH_SLOTS", "")
+    if "keep_graphs" in args.from_profile and saved_slots.isdigit() and int(saved_slots) > 0:
+        args.keep_graphs = int(saved_slots)
     if args.draft is None and args.model is None:
         args.draft = profile.get("draft", False)
     args.kv_mixed_explicit = args.kv_mixed is not None
@@ -464,12 +470,14 @@ def make_plan(args):
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
         meta_graphs = args.keep_graphs + prompt_headroom + args.checkpoint_rows
+        # the profile's count only fills what neither the command line nor a saved search set
+        put = env.setdefault if "keep_graphs" in args.from_profile else env.__setitem__
         if args.keep_graphs != 32:
-            env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
+            put("LLAMA_GRAPH_SLOTS", str(args.keep_graphs))
         elif "keep_graphs" in args.explicit:
             env.pop("LLAMA_GRAPH_SLOTS", None)
         if meta_graphs != 46:
-            env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
+            put("GGML_META_CAPTURE_GRAPHS", str(meta_graphs))
         elif "keep_graphs" in args.explicit:
             env.pop("GGML_META_CAPTURE_GRAPHS", None)
         set_default_on("LLAMA_GRAPH_PROMPT_KEPT", args.keep_prompt_graphs, "keep_prompt_graphs")
