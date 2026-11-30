@@ -131,6 +131,7 @@ struct llama_context {
 
     // a row read as candidates (llama_set_output_candidates): its k largest logits into row, false for a row read whole
     bool get_candidates_ith(int32_t idx, llama_sampling_row & row);
+    llama_sampling_row_route get_sampling_row_route_ith(int32_t idx);
 
     bool get_causal_attn() const;
 
@@ -371,7 +372,7 @@ public:
     void set_output_candidates(int32_t k);
     void set_seq_candidates(llama_seq_id seq_id, bool enable);
     bool supports_seq_greedy_candidates() const;
-    bool set_seq_greedy_candidates(llama_seq_id seq_id);
+    bool set_seq_greedy_candidates(llama_seq_id seq_id, bool top_k_fallback = false);
     void set_output_skip(int32_t n);
     void set_seq_greedy_skip(llama_seq_id seq_id, const llama_token * ids, int32_t n_ids);
     bool set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_t seed);
@@ -534,8 +535,8 @@ private:
     // output rows as their largest logits (llama_set_output_candidates): a decode reads the records
     // ggml_top_k_candidates packed for a row, and the row's first reader cuts them to the k largest
     struct candidates_info {
-        enum : uint8_t { ROW_WHOLE, ROW_RECORDS, ROW_DRAFT_RECORDS, ROW_GREEDY_RECORDS, ROW_SKIP_RECORDS, ROW_SAMPLE_RECORDS, ROW_DSPARK_DRAW, ROW_CUT, ROW_CUT_GREEDY, ROW_CUT_SAMPLE };
-        enum seq_mode : uint8_t { SEQ_TOP_K, SEQ_GREEDY, SEQ_TEMP_SAMPLE };
+        enum : uint8_t { ROW_WHOLE, ROW_RECORDS, ROW_DRAFT_RECORDS, ROW_GREEDY_RECORDS, ROW_SKIP_RECORDS, ROW_SAMPLE_RECORDS, ROW_DSPARK_DRAW, ROW_CUT, ROW_CUT_GREEDY, ROW_CUT_SKIP, ROW_CUT_SAMPLE };
+        enum seq_mode : uint8_t { SEQ_TOP_K, SEQ_GREEDY, SEQ_GREEDY_TOP_K, SEQ_TEMP_SAMPLE };
 
         buffer_view<int64_t>     records = {nullptr, 0}; // [n_outputs][n_record]
         buffer_view<float>       logits  = {nullptr, 0}; // [n_outputs][width], the largest first

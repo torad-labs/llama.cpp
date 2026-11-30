@@ -1365,6 +1365,17 @@ extern "C" {
     // Pointers borrow the context output storage and must not be kept across operations that change it.
     LLAMA_API struct llama_sampling_row llama_get_sampling_row_ith(struct llama_context * ctx, int32_t i);
 
+    enum llama_sampling_row_route {
+        LLAMA_SAMPLING_ROW_WHOLE,
+        LLAMA_SAMPLING_ROW_TOP_K,
+        LLAMA_SAMPLING_ROW_COMPACT,
+        LLAMA_SAMPLING_ROW_SKIP,
+        LLAMA_SAMPLING_ROW_OTHER,
+    };
+
+    // Inspect a row after synchronizing outputs, without unpacking its candidate records.
+    LLAMA_API enum llama_sampling_row_route llama_get_sampling_row_route_ith(struct llama_context * ctx, int32_t i);
+
     // Read the output rows of a sequence as the k largest of their logits in place of the rows.
     // llama_get_sampling_row_ith gives them as the row's candidates and sampled logits, the largest first and ties by
     // token id, with logits NULL. k is one number a context and 0 turns it off; rows of other sequences stay whole.
@@ -1384,6 +1395,9 @@ extern "C" {
     // Mark a sequence for strict greedy sampling from a bounded shortlist. Returns false if the context does not
     // support it. A batch uses the compact head only when every output sequence has opted in.
     LLAMA_API bool llama_set_seq_greedy_candidates(struct llama_context * ctx, llama_seq_id seq_id);
+
+    // Like greedy candidates, but use the ordinary top-k route when this row's ubatch cannot use skip records.
+    LLAMA_API bool llama_set_seq_greedy_skip_candidates(struct llama_context * ctx, llama_seq_id seq_id, bool top_k_fallback);
 
     // Mark a sequence for distributed sharded-vocab GPU temperature sampling (exact Gumbel-Max per shard).
     // Returns false if the context does not support it. Call llama_set_seq_sample_seed() before each decode step.

@@ -3695,7 +3695,7 @@ private:
             const bool candidates_enabled = !common_output_candidates_legacy();
             static const bool compact_greedy = ggml_env_switch("LLAMA_INKLING2_COMPACT_GREEDY");
             const bool compact_verify = compact_greedy && candidates_enabled && slot.can_speculate() &&
-                    llama_supports_seq_greedy_candidates(ctx_tgt);
+                    !(task.params.sampling.temp > 0.0f) && llama_supports_seq_greedy_candidates(ctx_tgt);
             bool use_backend_sampling = task.params.sampling.backend_sampling && !compact_verify;
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
@@ -3732,6 +3732,8 @@ private:
             // slot has asked for. LLAMA_OUTPUT_CANDIDATES_LEGACY=1: off
             const bool can_cut = candidates_enabled && !slot.backend_sampler && !need_pre_sample_logits &&
                     pull_k.empty() && !lens_on && common_sampler_backend_passive(slot.smpl.get());
+            const int32_t top_k_cand = can_cut ? common_sampler_n_candidates(slot.smpl.get()) : 0;
+            const bool top_k_fallback = top_k_cand > 0 && top_k_cand <= cand_k_max;
             const bool synthetic = slot.can_speculate() && !common_speculative_get_synth_probs(spec.get()).empty();
             // A greedy chain with a bias and penalties reads each row as its parts' best tokens outside a skip list plus
             // the raw logits of the list: the IDs the chain can change, with this step's draft. The width covers the
@@ -3742,7 +3744,8 @@ private:
                     llama_supports_seq_greedy_candidates(ctx_tgt) ? common_sampler_greedy_adjusted_max(slot.smpl.get()) : -1;
             // token 0 is always listed: the sampler then reads its raw logit, NaN or not, and each part's best is a number
             const int32_t n_skip = n_adjust + 1 + (slot.can_speculate() ? common_speculative_n_max(&params_base.speculative) : 0);
-            slot.cand_skip = n_adjust >= 0 && n_skip <= cand_k_max && llama_set_seq_greedy_candidates(ctx_tgt, slot.id);
+            slot.cand_skip = n_adjust >= 0 && n_skip <= cand_k_max &&
+                    llama_set_seq_greedy_skip_candidates(ctx_tgt, slot.id, top_k_fallback);
             if (slot.cand_skip && n_skip > skip_k) {
                 skip_k = n_skip;
                 llama_set_output_skip(ctx_tgt, skip_k);
@@ -3751,8 +3754,8 @@ private:
                     common_sampler_n_greedy_candidates(slot.smpl.get()) : 0;
             const bool greedy = slot.cand_skip || (n_greedy > 0 && n_greedy <= cand_k_max &&
                     llama_set_seq_greedy_candidates(ctx_tgt, slot.id));
-            // Speculative Inkling slots use exact compact greedy or whole rows, not a truncated distribution.
-            int32_t n_cand = can_cut && !compact_verify && !greedy ? common_sampler_n_candidates(slot.smpl.get()) : 0;
+            // The greedy verify gate must not disable the exact top-k route for stochastic chains.
+            int32_t n_cand = !compact_verify && !greedy ? top_k_cand : 0;
             slot.cand_rows = n_cand > 0 && n_cand <= cand_k_max;
             const float pure_temp = candidates_enabled && !slot.backend_sampler && !slot.cand_rows && !greedy &&
                     !slot.can_speculate() && !need_pre_sample_logits && pull_k.empty() && !lens_on &&
@@ -3761,7 +3764,7 @@ private:
                     llama_set_seq_temp_sample(ctx_tgt, slot.id, pure_temp, 0);
             slot.cand_temp_sample = temp_sample;
             if (greedy) {
-                n_cand = n_greedy;
+                n_cand = slot.cand_skip && top_k_fallback ? top_k_cand : n_greedy;
                 slot.cand_rows = true;
             } else if (temp_sample) {
                 n_cand = 1;
@@ -8083,6 +8086,38 @@ private:
         return verify;
     }
 
+    void ledger_verify_rows(int32_t off, int32_t n_batch_tokens) {
+        if (!spec || !ggml_ledger_on()) {
+            return;
+        }
+        static const int counters[2][LLAMA_SAMPLING_ROW_OTHER] = {
+            { ggml_ledger_slot("spec.verify_rows.greedy.whole"),    ggml_ledger_slot("spec.verify_rows.greedy.topk"),
+              ggml_ledger_slot("spec.verify_rows.greedy.compact"),  ggml_ledger_slot("spec.verify_rows.greedy.skip") },
+            { ggml_ledger_slot("spec.verify_rows.temp.whole"),      ggml_ledger_slot("spec.verify_rows.temp.topk"),
+              ggml_ledger_slot("spec.verify_rows.temp.compact"),    ggml_ledger_slot("spec.verify_rows.temp.skip") },
+        };
+        int64_t counts[2][LLAMA_SAMPLING_ROW_OTHER] = {};
+        for (const auto & slot : slots) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.spec_draft.empty() || slot.spec_i_batch.empty() ||
+                    slot.spec_i_batch.front() < off || slot.spec_i_batch.front() >= off + n_batch_tokens) {
+                continue;
+            }
+            for (const auto i : slot.spec_i_batch) {
+                const auto route = llama_get_sampling_row_route_ith(ctx_tgt, i - off);
+                if (route != LLAMA_SAMPLING_ROW_OTHER) {
+                    ++counts[slot.task->params.sampling.temp > 0.0f][route];
+                }
+            }
+        }
+        for (int t = 0; t < 2; ++t) {
+            for (int route = 0; route < LLAMA_SAMPLING_ROW_OTHER; ++route) {
+                if (counts[t][route] > 0) {
+                    ggml_ledger_add(counters[t][route], counts[t][route]);
+                }
+            }
+        }
+    }
+
     void verify_cpu_batch(spec_verify_batch & verify, int32_t off, uint64_t trace_id) {
         auto & ids = verify.ids;
         auto & seqs = verify.seqs;
@@ -8278,6 +8313,7 @@ private:
         });
 
         // speculative decoding - main model sample and accept
+        ledger_verify_rows(off, n_batch_tokens);
         verify_cpu_batch(verify, off, trace_id);
         std::vector<server_slot *> spec_slots_to_release;
         iterate(slots, [&](server_slot & slot) {

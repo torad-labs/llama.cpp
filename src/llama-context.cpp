@@ -2319,7 +2319,8 @@ void llama_context::set_seq_greedy_skip(llama_seq_id seq_id, const llama_token *
 
 bool llama_context::cand_greedy(llama_seq_id seq_id) const {
     const auto it = cand.seqs.find(seq_id);
-    if (it == cand.seqs.end() || it->second != candidates_info::SEQ_GREEDY) {
+    if (it == cand.seqs.end() ||
+            (it->second != candidates_info::SEQ_GREEDY && it->second != candidates_info::SEQ_GREEDY_TOP_K)) {
         return false;
     }
     if (cparams.n_out_skip <= 0) {
@@ -2335,11 +2336,11 @@ bool llama_context::supports_seq_greedy_candidates() const {
             cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && cap > 0.0f && std::isfinite(cap);
 }
 
-bool llama_context::set_seq_greedy_candidates(llama_seq_id seq_id) {
+bool llama_context::set_seq_greedy_candidates(llama_seq_id seq_id, bool top_k_fallback) {
     if (!supports_seq_greedy_candidates()) {
         return false;
     }
-    cand.seqs[seq_id] = candidates_info::SEQ_GREEDY;
+    cand.seqs[seq_id] = top_k_fallback ? candidates_info::SEQ_GREEDY_TOP_K : candidates_info::SEQ_GREEDY;
     cand.draw.erase(seq_id);
     cand.skip.erase(seq_id);
     return true;
@@ -2362,6 +2363,27 @@ void llama_context::set_seq_sample_seed(llama_seq_id seq_id, uint32_t seed) {
     const auto it = cand.draw.find(seq_id);
     if (it != cand.draw.end()) {
         it->second.seed = seed;
+    }
+}
+
+llama_sampling_row_route llama_context::get_sampling_row_route_ith(int32_t idx) {
+    output_reorder();
+    const auto j = (size_t) output_resolve_row(idx);
+    if (j >= cand.state.size() || cand.state[j] == candidates_info::ROW_WHOLE) {
+        return logits.data ? LLAMA_SAMPLING_ROW_WHOLE : LLAMA_SAMPLING_ROW_OTHER;
+    }
+    switch (cand.state[j]) {
+        case candidates_info::ROW_RECORDS:
+        case candidates_info::ROW_CUT:
+            return LLAMA_SAMPLING_ROW_TOP_K;
+        case candidates_info::ROW_GREEDY_RECORDS:
+        case candidates_info::ROW_CUT_GREEDY:
+            return LLAMA_SAMPLING_ROW_COMPACT;
+        case candidates_info::ROW_SKIP_RECORDS:
+        case candidates_info::ROW_CUT_SKIP:
+            return LLAMA_SAMPLING_ROW_SKIP;
+        default:
+            return LLAMA_SAMPLING_ROW_OTHER;
     }
 }
 
@@ -2413,7 +2435,7 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
             ggml_ledger_add(nan_rows, 1);
         }
         cand.count[j] = n;
-        cand.state[j] = candidates_info::ROW_CUT_GREEDY;
+        cand.state[j] = candidates_info::ROW_CUT_SKIP;
     }
 
     if (cand.state[j] == candidates_info::ROW_DSPARK_DRAW) {
@@ -2508,7 +2530,7 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
     row.candidates       = ids_row;
     row.n_sampled_logits = cand.count[j];
     row.n_candidates     = cand.count[j];
-    row.greedy_candidates = cand.state[j] == candidates_info::ROW_CUT_GREEDY;
+    row.greedy_candidates = cand.state[j] == candidates_info::ROW_CUT_GREEDY || cand.state[j] == candidates_info::ROW_CUT_SKIP;
     if (cand.state[j] == candidates_info::ROW_CUT_SAMPLE && cand.count[j] > 0) {
         row.token = ids_row[0];
     }
@@ -4278,6 +4300,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
             rows_cand  = true;
             const bool compact_only = model.arch == LLM_ARCH_INKLING2 && !t_logits;
             uint32_t n_greedy = 0;
+            const bool track_mix = !skip && model.arch == LLM_ARCH_INKLING2 && ggml_ledger_on();
+            bool saw_top_k = false, saw_skip_slot = false;
             uint32_t row = n_outputs_prev;
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
                 if (!ubatch.output[i]) {
@@ -4289,8 +4313,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
                     (compact_only || (model.arch == LLM_ARCH_INKLING2 && ubatch.n_seq_id[i] == 1));
                 const bool is_sample = !skip && has_seq && seq->second == candidates_info::SEQ_TEMP_SAMPLE &&
                     (compact_only || (model.arch == LLM_ARCH_INKLING2 && ubatch.n_seq_id[i] == 1));
-                const bool as_cand = is_greedy || is_sample ||
-                    (!skip && has_seq && seq->second == candidates_info::SEQ_TOP_K && !compact_only);
+                const bool is_top_k = !skip && has_seq && !compact_only &&
+                    (seq->second == candidates_info::SEQ_TOP_K || seq->second == candidates_info::SEQ_GREEDY_TOP_K);
+                const bool as_cand = is_greedy || is_sample || is_top_k;
                 cand.rec_off[row] = (size_t) n_outputs_prev*cand.n_record + (size_t) (row - n_outputs_prev)*width;
                 cand.rec_n[row]   = width;
                 cand.state[row++] = !as_cand ? candidates_info::ROW_WHOLE :
@@ -4301,6 +4326,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool * completed) {
                     res->t_logits_draft ? candidates_info::ROW_DRAFT_RECORDS : candidates_info::ROW_RECORDS;
                 rows_whole |= !as_cand;
                 n_greedy += is_greedy;
+                if (track_mix && has_seq) {
+                    saw_top_k |= is_top_k && seq->second == candidates_info::SEQ_TOP_K;
+                    saw_skip_slot |= cparams.n_out_skip > 0 && ubatch.n_seq_id[i] == 1 && cand_greedy(seq->first);
+                }
+            }
+            if (saw_top_k && saw_skip_slot) {
+                static const int mixed_top_k = ggml_ledger_slot("spec.compact.topk_mixed_ubatches");
+                ggml_ledger_add(mixed_top_k, 1);
             }
             if (n_greedy > 0) {
                 static const int rows = ggml_ledger_slot("spec.compact.rows");
@@ -5246,18 +5279,24 @@ llm_graph_params llama_context::graph_params(
     }
     if (model.arch == LLM_ARCH_INKLING2 && cparams.n_out_candidates > 0 && sampling.samplers.empty() &&
             n_outputs > 0 && ubatch.output && ubatch.seq_id && ubatch.n_seq_id && !cand.seqs.empty()) {
-        bool any_greedy = false, any_draw = false;
+        bool any_greedy = false, any_draw = false, any_top_k = false;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            if (ubatch.output[i] && ubatch.n_seq_id[i] == 1) {
-                const auto seq = cand.seqs.find(ubatch.seq_id[i][0]);
-                any_greedy |= cand_greedy(ubatch.seq_id[i][0]);
-                any_draw   |= seq != cand.seqs.end() && seq->second == candidates_info::SEQ_TEMP_SAMPLE;
+            if (!ubatch.output[i]) {
+                continue;
             }
+            const auto seq_id = ubatch.seq_id[i][0];
+            const auto seq    = cand.seqs.find(seq_id);
+            if (seq == cand.seqs.end()) {
+                continue;
+            }
+            const bool greedy = ubatch.n_seq_id[i] == 1 && cand_greedy(seq_id);
+            any_greedy |= greedy;
+            any_draw   |= ubatch.n_seq_id[i] == 1 && seq->second == candidates_info::SEQ_TEMP_SAMPLE;
+            any_top_k  |= seq->second == candidates_info::SEQ_TOP_K ||
+                          (!greedy && seq->second == candidates_info::SEQ_GREEDY_TOP_K);
         }
-        // skip records serve greedy rows only, and the other rows of such a ubatch are read whole. A seeded
-        // temperature row keeps its device draw, so its ubatch takes no skip records and reads the greedy rows that
-        // need them whole: the token a seed draws does not depend on the requests batched beside it
-        const bool skip = cparams.n_out_skip > 0 && any_greedy && !any_draw;
+        // One graph produces one record format: preserve ordinary top-k and seeded draws beside greedy slots.
+        const bool skip = cparams.n_out_skip > 0 && any_greedy && !any_draw && !any_top_k;
         const bool greedy_cut = cparams.n_out_skip <= 0 || skip;
         bool all_compact = true, any_sample = false, any_cand = false;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -7526,6 +7565,10 @@ bool llama_set_seq_greedy_candidates(llama_context * ctx, llama_seq_id seq_id) {
     return ctx->set_seq_greedy_candidates(seq_id);
 }
 
+bool llama_set_seq_greedy_skip_candidates(llama_context * ctx, llama_seq_id seq_id, bool top_k_fallback) {
+    return ctx->set_seq_greedy_candidates(seq_id, top_k_fallback);
+}
+
 bool llama_set_seq_temp_sample(llama_context * ctx, llama_seq_id seq_id, float temp, uint32_t seed) {
     return ctx->set_seq_temp_sample(seq_id, temp, seed);
 }
@@ -7553,6 +7596,10 @@ llama_sampling_row llama_get_sampling_row_ith(llama_context * ctx, int32_t i) {
         row.logits = ctx->get_logits_ith(i);
     }
     return row;
+}
+
+llama_sampling_row_route llama_get_sampling_row_route_ith(llama_context * ctx, int32_t i) {
+    return ctx->get_sampling_row_route_ith(i);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
