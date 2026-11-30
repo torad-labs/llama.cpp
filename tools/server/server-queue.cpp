@@ -145,8 +145,9 @@ bool server_queue::pop_deferred_task(
             }
             const bool pinned_ready = ready_slots == nullptr || it->id_slot == -1 || ready_slots->count(it->id_slot) > 0;
             const bool parent_ready = it->is_parent() && ready_slots != nullptr && ready_slots->count(it->id_slot) > 0;
-            if (first_any == queue_tasks_deferred.end() &&
-                    (it->id_slot == -1 || (it->deferred_need_children && pinned_ready) || parent_ready)) {
+            if ((it->id_slot == -1 || (it->deferred_need_children && pinned_ready) || parent_ready) &&
+                    (first_any == queue_tasks_deferred.end() ||
+                        (first_any->type == SERVER_TASK_TYPE_PREFIX_PIN_CREATE && it->type != SERVER_TASK_TYPE_PREFIX_PIN_CREATE))) {
                 first_any = it;
             }
         }

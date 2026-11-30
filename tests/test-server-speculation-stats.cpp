@@ -114,6 +114,30 @@ static bool test_prefix_pins_survive_ordinary_evictions() {
     return true;
 }
 
+static bool test_cache_charges_shared_checkpoint_once() {
+    using access = server_prompt_cache_test_access;
+    auto checkpoint = std::make_shared<common_prompt_checkpoint>();
+    checkpoint->data_tgt.resize(80);
+    server_prompt_cache cache(0, 0, 2);
+    cache.limit_size = 280;
+    for (llama_token token : {1, 2}) {
+        server_prompt_cache_state state;
+        state.prompt.tokens.push_back(token);
+        state.prompt.checkpoints.push_back(checkpoint);
+        state.data->main.resize(100);
+        state.pin_id = token == 1 ? 11 : 0;
+        access::insert(cache, std::move(state));
+    }
+    cache.update();
+    if (cache.size() != 280 || cache.pin_bytes() != 180 || cache.n_entries() != 2 ||
+            !cache.drop_pin(11) || cache.size() != 180 || cache.pin_bytes() != 0) {
+        fprintf(stderr, "FAIL: shared checkpoint bytes must stay charged until the last cache owner leaves\n");
+        return false;
+    }
+    access::erase_front(cache);
+    return cache.size() == 0;
+}
+
 static bool test_idle_refusal_invalidation() {
     server_prompt_cache cache(1, 100);
     server_prompt empty;
@@ -329,6 +353,7 @@ int main() {
     if (!test_is_cached_checkpoints()) { return 8; }
     if (!test_prompt_cache_lru()) { return 9; }
     if (!test_prefix_pins_survive_ordinary_evictions()) { return 10; }
+    if (!test_cache_charges_shared_checkpoint_once()) { return 11; }
 
     server_slot_stats stats;
     // Nine delivered decode tokens over three verification rounds. The first

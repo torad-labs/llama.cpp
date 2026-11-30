@@ -895,13 +895,23 @@ private:
     friend struct server_prompt_cache_test_access;
 
     std::list<server_prompt_cache_state> states;
-    size_t total_bytes = 0;
+    struct checkpoint_budget {
+        size_t bytes = 0;
+        std::unordered_map<const common_prompt_checkpoint *, size_t> refs;
+
+        void add(size_t payload, const server_prompt & prompt);
+        void remove(size_t payload, const server_prompt & prompt);
+        bool fits(size_t limit, size_t payload, const server_prompt & prompt) const;
+    };
+
+    checkpoint_budget published_bytes;
+    checkpoint_budget reserved_bytes; // published snapshots and saves in flight
+    checkpoint_budget pinned_bytes;
     size_t total_tokens = 0;
     uint64_t revision = 0;
     const size_t pin_limit;
     uint64_t next_pin_id = 1;
     size_t total_pins = 0;
-    size_t total_pin_bytes = 0;
     size_t total_pin_tokens = 0;
 
     using state_iterator = std::list<server_prompt_cache_state>::iterator;
@@ -947,7 +957,7 @@ private:
     std::list<server_prompt_cache_state>::const_iterator find_cached(
             const server_prompt & prompt, llama_pos pos_min, const llama_context * ctx_dft) const;
     void insert_state(server_prompt_cache_state && state);
-    std::list<server_prompt_cache_state>::iterator erase_state(std::list<server_prompt_cache_state>::iterator it, bool for_space = false);
+    state_iterator erase_state(state_iterator it, bool for_space = false, server_prompt * consume = nullptr);
 
 public:
     // in bytes, 0 = no limit
@@ -963,9 +973,10 @@ public:
     bool contains(const std::weak_ptr<const server_prompt_data> & snapshot) const;
 
     size_t n_pins() const { return total_pins; }
-    size_t pin_bytes() const { return total_pin_bytes; }
+    size_t pin_bytes() const { return pinned_bytes.bytes; }
     server_prompt_cache_state * find_pin(uint64_t id);
-    server_prompt_cache_state * find_pin(const server_prompt & prompt);
+    server_prompt_cache_state * find_pin(const server_prompt & prompt, bool touch = false);
+    void touch_pins(const server_prompt & prompt, size_t reused);
     json list_pins() const;
     bool drop_pin(uint64_t id);
 

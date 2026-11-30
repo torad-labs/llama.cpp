@@ -590,6 +590,7 @@ struct server_slot {
     std::weak_ptr<const server_prompt_data> offloaded_snapshot;
     bool prompt_from_ram = false;
     bool copied_prefix_for_pin = false;
+    int32_t pin_fork = -1;
     bool pin_seed_waiting = false;
 
     // Copies inherit the same group. Trims may stop actual sharing before the group is cleared.
@@ -757,6 +758,7 @@ struct server_slot {
         // clear alora start
         alora_invocation_start = -1;
         copied_prefix_for_pin = false;
+        pin_fork = -1;
         pin_seed_waiting = false;
 
         // clear multimodal state
@@ -3241,7 +3243,7 @@ private:
     }
 
     server_prompt_cache_result save_prefix_pin(server_slot & slot) {
-        if (prompt_cache->find_pin(slot.prompt)) {
+        if (prompt_cache->find_pin(slot.prompt, true)) {
             return server_prompt_cache_result::already_cached;
         }
         server_prompt prefix { slot.prompt.tokens.clone(), {}, slot.prompt.n_tokens(), slot.prompt.lora };
@@ -5036,6 +5038,42 @@ private:
     }
 
     // returns false to decline the task, it is offered again after the decode is done
+    void preempt_prefix_prefill(const server_task & task) {
+        const auto can_preempt = [](const server_slot & slot) {
+            return (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) &&
+                   slot.task->type == SERVER_TASK_TYPE_PREFIX_PIN_CREATE;
+        };
+        const auto preempt = [&](server_slot & slot) {
+            server_task retry(SERVER_TASK_TYPE_PREFIX_PIN_CREATE);
+            retry.id = slot.task->id;
+            retry.t_enqueue = slot.task->t_enqueue;
+            retry.tokens = slot.task->tokens.clone();
+            slot.prompt_clear();
+            slot.release();
+            queue_tasks.defer(std::move(retry));
+        };
+        if (task.id_slot >= 0) {
+            auto & named = slots[task.id_slot];
+            if (can_preempt(named)) {
+                preempt(named);
+            } else if (named.is_processing()) {
+                return;
+            }
+        }
+        const size_t needed = 1 + task.child_tasks.size();
+        size_t ready = std::count_if(slots.begin(), slots.end(), [&](const auto & slot) { return is_slot_ready(slot.id); });
+        if (ready < needed) {
+            for (auto & slot : slots) {
+                if (can_preempt(slot)) {
+                    preempt(slot);
+                    if (++ready == needed) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
@@ -5096,6 +5134,9 @@ private:
 
                     const int id_task = task.id;
 
+                    if (prefix_pins_enabled()) {
+                        preempt_prefix_prefill(task);
+                    }
                     bool saved_prompt = false;
                     server_slot * slot = get_available_slot(task, saved_prompt);
 
@@ -5312,7 +5353,7 @@ private:
                         break;
                     }
                     const server_prompt prefix { task.tokens.clone(), {}, task.n_tokens(), lora };
-                    if (const auto * pin = prompt_cache->find_pin(prefix)) {
+                    if (const auto * pin = prompt_cache->find_pin(prefix, true)) {
                         reply_prefix_pin(task.id, pin->pin_json());
                         break;
                     }
@@ -6574,7 +6615,6 @@ private:
                     }
 
                     const auto & input_tokens = slot.task->tokens;
-                    bool pin_checkpoint_restored = false;
 
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
@@ -6856,7 +6896,6 @@ private:
                                                 slot.prompt.tokens.pos_next(cur.n_tokens) == cur.pos_max + 1) {
                                             pos_next = cur.pos_max + 1;
                                             n_past = cur.n_tokens;
-                                            pin_checkpoint_restored = true;
                                         }
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB, %.2f ms)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_past, (float) cur.size() / 1024 / 1024, ms_restore);
                                     }
@@ -6908,6 +6947,17 @@ private:
                             slot.prompt_from_ram = false;
                         }
 
+                        if (slot.copied_prefix_for_pin) {
+                            const int32_t fork = std::min(n_lcp, slot.task->n_tokens() - 1);
+                            if (fork >= 256 && slot.alora_invocation_start < 0 && !input_tokens.has_media()) {
+                                slot.pin_fork = fork;
+                            }
+                            slot.copied_prefix_for_pin = false;
+                        }
+                        if (prefix_pins_enabled()) {
+                            prompt_cache->touch_pins(slot.prompt, n_past);
+                        }
+
                         slot.prompt.tokens.keep_first(n_past);
 
                         // this is to signal the client that the request has started processing
@@ -6938,17 +6988,11 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    const bool pin_at_boundary = slot.copied_prefix_for_pin && slot.prompt.n_tokens() >= 256 &&
-                        slot.alora_invocation_start < 0 && !slot.prompt.tokens.has_media() &&
-                        (pin_checkpoint_restored ||
-                         llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == p0 ||
-                         (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART && n_swa == 0 && !ctx_dft && !spec));
                     slot.mem.seq_rm(slot.id, p0, -1);
 
-                    if (slot.copied_prefix_for_pin) {
-                        slot.copied_prefix_for_pin = false;
-                        if (pin_at_boundary) {
-                            slot.prompt.n_tokens_input = slot.prompt.n_tokens();
+                    if (slot.pin_fork == slot.prompt.n_tokens()) {
+                        slot.pin_fork = -1;
+                        if (llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1 == p0) {
                             save_prefix_pin(slot);
                             if (slot.copy_pending()) {
                                 return;
@@ -7085,7 +7129,7 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
-                    size_t prefix_end = slot.task->n_tokens();
+                    size_t prefix_end = slot.pin_fork >= 0 ? slot.pin_fork : slot.task->n_tokens();
                     for (const auto & other : slots) {
                         if (other.state == SLOT_STATE_WAIT_OTHER && other.prefix_source.slot == slot.id &&
                                 other.prefix_source.task == slot.task->id &&
@@ -9799,7 +9843,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_prefix_pin(const ser
         const json body = json::parse(req.body);
         llama_tokens tokens;
         if (body.contains("content") && body.at("content").is_string() && !body.contains("tokens")) {
-            tokens = common_tokenize(ctx_server.vocab, body.at("content").get<std::string>(), true, true);
+            const auto text = body.at("content").get<std::string>();
+            if (text.empty()) {
+                throw std::invalid_argument("Prefix text must be nonempty");
+            }
+            tokens = common_tokenize(ctx_server.vocab, text, true, true);
         } else if (body.contains("tokens") && body.at("tokens").is_array() && !body.contains("content")) {
             for (const auto & value : body.at("tokens")) {
                 if (!value.is_number_integer() || value.get<uint64_t>() >= (uint64_t) llama_vocab_n_tokens(ctx_server.vocab)) {
