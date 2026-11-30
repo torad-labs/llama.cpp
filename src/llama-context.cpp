@@ -4264,6 +4264,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (ggml_tensor * t_cand = res->get_cand(); t_cand && n_outputs > 0) {
             // a skip graph gives skip records for greedy rows only, and every other row of its ubatch is read whole
             const bool skip = t_cand->src[2] != nullptr;
+            // a context in skip mode cuts greedy rows only in a skip graph (the graph params above)
+            const bool greedy_cut = cparams.n_out_skip <= 0 || skip;
             const uint32_t width = (uint32_t) (t_cand->ne[0]*t_cand->ne[1]);
             GGML_ASSERT(cand.records.has_data() && (skip || t_cand->ne[0] == cand.k) && width <= cand.n_record &&
                     t_cand->ne[2] == n_outputs);
@@ -4279,7 +4281,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 }
                 const auto seq = cand.seqs.find(ubatch.seq_id[i][0]);
                 const bool has_seq   = seq != cand.seqs.end();
-                const bool is_greedy = has_seq && cand_greedy(seq->first) &&
+                const bool is_greedy = greedy_cut && has_seq && cand_greedy(seq->first) &&
                     (compact_only || (model.arch == LLM_ARCH_INKLING2 && ubatch.n_seq_id[i] == 1));
                 const bool is_sample = !skip && has_seq && seq->second == candidates_info::SEQ_TEMP_SAMPLE &&
                     (compact_only || (model.arch == LLM_ARCH_INKLING2 && ubatch.n_seq_id[i] == 1));
@@ -5236,12 +5238,19 @@ llm_graph_params llama_context::graph_params(
     }
     if (model.arch == LLM_ARCH_INKLING2 && cparams.n_out_candidates > 0 && sampling.samplers.empty() &&
             n_outputs > 0 && ubatch.output && ubatch.seq_id && ubatch.n_seq_id && !cand.seqs.empty()) {
-        bool any_greedy = false;
-        for (uint32_t i = 0; i < ubatch.n_tokens && !any_greedy; ++i) {
-            any_greedy = ubatch.output[i] && ubatch.n_seq_id[i] == 1 && cand_greedy(ubatch.seq_id[i][0]);
+        bool any_greedy = false, any_draw = false;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.output[i] && ubatch.n_seq_id[i] == 1) {
+                const auto seq = cand.seqs.find(ubatch.seq_id[i][0]);
+                any_greedy |= cand_greedy(ubatch.seq_id[i][0]);
+                any_draw   |= seq != cand.seqs.end() && seq->second == candidates_info::SEQ_TEMP_SAMPLE;
+            }
         }
-        // skip records serve greedy rows only: the other rows of such a ubatch are read whole
-        const bool skip = cparams.n_out_skip > 0 && any_greedy;
+        // skip records serve greedy rows only, and the other rows of such a ubatch are read whole. A seeded
+        // temperature row keeps its device draw, so its ubatch takes no skip records and reads the greedy rows that
+        // need them whole: the token a seed draws does not depend on the requests batched beside it
+        const bool skip = cparams.n_out_skip > 0 && any_greedy && !any_draw;
+        const bool greedy_cut = cparams.n_out_skip <= 0 || skip;
         bool all_compact = true, any_sample = false, any_cand = false;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
             if (!ubatch.output[i]) {
@@ -5249,14 +5258,14 @@ llm_graph_params llama_context::graph_params(
             }
             const auto seq = cand.seqs.find(ubatch.seq_id[i][0]);
             const bool eligible  = seq != cand.seqs.end();
-            const bool is_greedy = ubatch.n_seq_id[i] == 1 && eligible && cand_greedy(seq->first);
+            const bool is_greedy = greedy_cut && ubatch.n_seq_id[i] == 1 && eligible && cand_greedy(seq->first);
             const bool is_sample = !skip && ubatch.n_seq_id[i] == 1 && eligible && seq->second == candidates_info::SEQ_TEMP_SAMPLE;
             all_compact &= (is_greedy || is_sample);
             any_sample  |= is_sample;
             any_cand    |= eligible;
         }
         params.candidates_only      = all_compact;
-        params.candidates_first_nan = any_greedy;
+        params.candidates_first_nan = any_greedy && greedy_cut;
         params.candidates_sample    = any_sample;
         params.cand_draw            = any_sample ? &cand.draw : nullptr;
         params.cand_skip            = skip ? &cand.skip : nullptr;

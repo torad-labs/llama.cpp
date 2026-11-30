@@ -753,3 +753,56 @@ def test_inkling_dspark_tp4_compact_verify_keeps_whole_row_outputs(inkling_tp4, 
     print(f"INKLING_DSPARK_COMPACT {sum(map(len, compact))} identical tokens, "
           f"whole accepted {whole_accepted}/{whole_drafted}, compact accepted {compact_accepted}/{compact_drafted}, "
           f"{rows} compact rows ({whole_bytes} -> {nbytes} bytes), {mixed} mixed ubatches")
+
+
+@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
+def test_inkling_tp4_seeded_draw_ignores_skip_neighbors(inkling_tp4, monkeypatch):
+    # a seeded temperature slot draws on the device; greedy slots with a penalty read skip records. The seed's tokens
+    # must not depend on whether greedy slots share its ubatches
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    monkeypatch.setenv("LLAMA_INKLING2_COMPACT_GREEDY", "1")
+    s = ServerProcess()
+    s.model_hf_repo = None
+    s.model_hf_file = None
+    s.model_file = inkling_tp4[0]
+    s.n_gpu_layer = int(os.environ.get("N_GPU_LAYERS", 99))
+    s.n_slots = 4
+    s.n_ctx = 4 * 256
+    s.n_batch = s.n_ubatch = 256
+    s.fa = "on"
+    s.kv_unified = True
+    s.server_continuous_batching = True
+    s.start()
+
+    def draw():
+        res = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT, "id_slot": 0, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+            "seed": 45, "n_predict": 12, "ignore_eos": True, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    def greedy(i):
+        res = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT * 2 + [31 + i], "id_slot": i, "temperature": 0.0, "top_k": 40, "top_p": 0.95,
+            "min_p": 0.05, "repeat_penalty": 1.1, "repeat_last_n": 256, "n_predict": 32, "ignore_eos": True,
+            "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    try:
+        alone = draw()
+        ready = Barrier(4)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(lambda: (ready.wait(), draw())[1])]
+            futures += [pool.submit(lambda i=i: (ready.wait(), greedy(i))[1]) for i in (1, 2, 3)]
+            beside = futures[0].result()
+            for f in futures[1:]:
+                f.result()
+        ledger = s.make_request("GET", "/ledger")
+        assert ledger.status_code == 200
+        assert ledger.body["slots"]["spec.compact.rows"]["sum"] > 0
+        assert beside == alone
+    finally:
+        s.stop()
