@@ -741,3 +741,38 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
     return true;
 #endif
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+template <int width>
+static __device__ __forceinline__ void ggml_cuda_copy_2d_rows(const ggml_cuda_copy_2d_descriptor & c) {
+    const size_t per_row = c.size / width;
+    const size_t n = per_row * c.rows;
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const size_t row = i / per_row;
+        const size_t at  = (i - row * per_row) * width;
+        ggml_cuda_memcpy_1<width>(c.dst + row * c.dst_stride + at, c.src + row * c.src_stride + at);
+    }
+}
+
+// One block a copy: its threads go over all its rows, 16 or 4 bytes at a time where the pointers, the row size and the
+// strides allow it. The descriptors are read from pinned host memory, once a block.
+static __global__ void ggml_cuda_copy_2d_kernel(const ggml_cuda_copy_2d_descriptor * copies) {
+    const ggml_cuda_copy_2d_descriptor c = copies[blockIdx.x];
+    const size_t alignment = (uintptr_t) c.src | (uintptr_t) c.dst | c.size | c.src_stride | c.dst_stride;
+    if (alignment % 16 == 0) {
+        ggml_cuda_copy_2d_rows<16>(c);
+    } else if (alignment % 4 == 0) {
+        ggml_cuda_copy_2d_rows<4>(c);
+    } else {
+        ggml_cuda_copy_2d_rows<1>(c);
+    }
+}
+
+void ggml_cuda_copy_2d_batch(cudaStream_t stream, const ggml_cuda_copy_2d_descriptor * copies, size_t n) {
+    for (size_t first = 0; first < n; first += INT_MAX) {
+        const unsigned int count = (unsigned int) std::min<size_t>(n - first, INT_MAX);
+        ggml_cuda_copy_2d_kernel<<<count, 128, 0, stream>>>(copies + first);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+#endif
