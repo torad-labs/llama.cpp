@@ -868,8 +868,8 @@ static __global__ void topk_gumbel_max_kernel(
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
 
-    const float    inv_temp = __int_as_float(draw[2*row + 0]);
-    const uint32_t seed     = (uint32_t) draw[2*row + 1];
+    const float    inv_temp = draw ? __int_as_float(draw[2*row + 0]) : 0.0f;
+    const uint32_t seed     = draw ? (uint32_t) draw[2*row + 1] : 0u;
     if (only_sampled && !(inv_temp > 0.0f)) {
         return;
     }
@@ -1035,9 +1035,9 @@ void ggml_cuda_op_top_k_candidates(ggml_backend_cuda_context & ctx, ggml_tensor 
     const int count = std::min(k, ncols);
     const float * values = (const float *) src->data;
     cudaStream_t stream = ctx.stream();
-    if (draw != nullptr && k == 1 && nrows > 0) {
+    if (k == 1 && nrows > 0) {
         topk_gumbel_max_kernel<false><<<nrows, 256, 0, stream>>>(
-            values, (const int32_t *) draw->data, (uint64_t *) dst->data,
+            values, draw ? (const int32_t *) draw->data : nullptr, (uint64_t *) dst->data,
             stride, ncols, k, dst->ne[1], offset, first_nan, inv_cap, softcap);
         return;
     }

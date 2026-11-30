@@ -1909,8 +1909,8 @@ static bool test_candidates_sample(ggml_backend_dev_t device) {
             GGML_ASSERT(buffer);
             ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
-        ggml_tensor * dp = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, rows);
-        ggml_set_input(dp);
+        ggml_tensor * dp = draw_params.empty() ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, rows);
+        if (dp) { ggml_set_input(dp); }
         const int parts = sharded ? 4 : 1;
         ggml_tensor * out = ggml_top_k_candidates_sample(ctx, logits, dp, k, parts, valid, true);
         ggml_set_output(out);
@@ -1920,11 +1920,11 @@ static bool test_candidates_sample(ggml_backend_dev_t device) {
         ggml_backend_t backends[] = {backend, cpu};
         ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
         ggml_backend_sched_set_tensor_backend(sched, logits, backend);
-        ggml_backend_sched_set_tensor_backend(sched, dp, backend);
+        if (dp) { ggml_backend_sched_set_tensor_backend(sched, dp, backend); }
         ggml_backend_sched_set_tensor_backend(sched, out, backend);
         GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
         ggml_backend_tensor_set(logits, values.data(), 0, ggml_nbytes(logits));
-        ggml_backend_tensor_set(dp, draw_params.data(), 0, ggml_nbytes(dp));
+        if (dp) { ggml_backend_tensor_set(dp, draw_params.data(), 0, ggml_nbytes(dp)); }
         GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
         ggml_backend_synchronize(backend);
         out_records.resize(size_t(k)*parts*rows);
@@ -1985,6 +1985,13 @@ static bool test_candidates_sample(ggml_backend_dev_t device) {
         run_once(device,  false, vocab, valid, rows, k, shards, values, dp, single_recs);
         run_once(device,  true,  vocab, valid, rows, k, shards, values, dp, meta_recs);
         bool k_ok = true;
+        if (k == 1) {
+            std::vector<uint64_t> greedy;
+            run_once(device, true, vocab, valid, rows, k, shards, values, {}, greedy);
+            for (int r = 0; r < rows; r += 3) {
+                k_ok &= std::equal(greedy.begin() + 4*r, greedy.begin() + 4*r + 4, meta_recs.begin() + 4*r);
+            }
+        }
         for (int r = 0; r < rows; ++r) {
             const bool sampled_row = (r % 3) != 0;
             const int32_t id_cpu  = pick_winner(cpu_recs,    r, k, 1, sampled_row);
