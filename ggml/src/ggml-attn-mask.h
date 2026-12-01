@@ -56,7 +56,12 @@ static inline void ggml_flash_attn_ext_set_swa_runs(struct ggml_tensor * op, boo
 }
 
 static inline bool ggml_flash_attn_ext_is_swa_runs(const struct ggml_tensor * op) {
-    return op->op == GGML_OP_FLASH_ATTN_EXT && op->op_params[8] != 0;
+    return op->op == GGML_OP_FLASH_ATTN_EXT && op->op_params[8] == 1;
+}
+
+// src[8] is one (base, capacity, oldest position, newest position) per group of queries, not cell positions.
+static inline bool ggml_flash_attn_ext_is_swa_ring(const struct ggml_tensor * op) {
+    return op->op == GGML_OP_FLASH_ATTN_EXT && op->op_params[8] == 2;
 }
 
 // Attach a per-layer F16 hot KV pool to relative attention (reuses src[5], which rel_pos leaves free).

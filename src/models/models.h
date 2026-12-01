@@ -2674,6 +2674,7 @@ struct llama_model_inkling2 : public llama_model_base {
         // the relative bias inside the attention kernel (cparams.fused_rel_pos), with the sinks it takes
         bool fused_rel    = false;
         bool direct_sinks = false;
+        bool swa_ring = false;
         // a graph that writes the state and has no outputs
         bool state_only   = false;
 

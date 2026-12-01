@@ -1070,6 +1070,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_REL_SHORT  = 510,
     BEST_FATTN_KERNEL_REL_PREFILL = 520,
     BEST_FATTN_KERNEL_REL_ROWS    = 530,
+    BEST_FATTN_KERNEL_SWA_RING    = 540,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1377,6 +1378,13 @@ static bool ggml_cuda_fattn_may_use_rel_prefill(int device, const ggml_tensor * 
 
 // The vector and MMA kernels add a relative position bias over a mask without ALiBi, one Q head a tile, as the mask's cells
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
+    if (ggml_flash_attn_ext_is_swa_ring(dst)) {
+        const auto * q = dst->src[0], * k = dst->src[1], * v = dst->src[2];
+        const auto type = k->type;
+        return ggml_cuda_fattn_swa_ring_supported(device, type) &&
+                type == v->type && q->type == GGML_TYPE_F32 && q->ne[0] == 128 && k->ne[0] == 128 && v->ne[0] == 128 &&
+                q->ne[2]/k->ne[2] <= 8 && q->ne[3] == 1 && dst->src[9] ? BEST_FATTN_KERNEL_SWA_RING : BEST_FATTN_KERNEL_NONE;
+    }
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel_impl(device, dst);
     if (!ggml_cuda_fattn_rel_pos(dst)) {
         return kernel;
@@ -1480,6 +1488,7 @@ static size_t ggml_cuda_flash_attn_ext_device_alloc_size(int device, const ggml_
         case BEST_FATTN_KERNEL_REL_PREFILL:
             return fattn_rel_prefill_alloc_size(dst);
         case BEST_FATTN_KERNEL_REL_SHORT:
+        case BEST_FATTN_KERNEL_SWA_RING:
             return ggml_nbytes(dst);
         case BEST_FATTN_KERNEL_REL_ROWS:
             return fattn_rel_rows_alloc_size(device, dst);
@@ -1514,12 +1523,12 @@ static size_t ggml_cuda_flash_attn_ext_device_alloc_size(int device, const ggml_
 // The relative decode names the kernel it hands the step to: REL_RUNS, REL_MMA or REL_DECODE (one cell a warp).
 enum ggml_cuda_fattn_note {
     FATTN_NOTE_TILE, FATTN_NOTE_VEC, FATTN_NOTE_MMA_F16, FATTN_NOTE_REL_SHORT, FATTN_NOTE_REL_PREFILL, FATTN_NOTE_REL_ROWS,
-    FATTN_NOTE_REL_RUNS, FATTN_NOTE_REL_MMA, FATTN_NOTE_REL_DECODE,
+    FATTN_NOTE_REL_RUNS, FATTN_NOTE_REL_MMA, FATTN_NOTE_REL_DECODE, FATTN_NOTE_SWA_RING,
 };
 
 static void ggml_cuda_fattn_note_kernel(const ggml_cuda_fattn_note note, const ggml_type type) {
     static const char * names[] = {
-        "TILE", "VEC", "MMA_F16", "REL_SHORT", "REL_PREFILL", "REL_ROWS", "REL_RUNS", "REL_MMA", "REL_DECODE"};
+        "TILE", "VEC", "MMA_F16", "REL_SHORT", "REL_PREFILL", "REL_ROWS", "REL_RUNS", "REL_MMA", "REL_DECODE", "SWA_RING"};
     static std::atomic<uint16_t> seen[GGML_TYPE_COUNT];
     const uint16_t mask = uint16_t(1u << note);
     if ((int) type < 0 || (int) type >= GGML_TYPE_COUNT || (seen[type].load(std::memory_order_relaxed) & mask) ||
@@ -1542,6 +1551,10 @@ static void ggml_cuda_flash_attn_ext_device(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_set_device(ctx.device);
     const ggml_type kt = dst->src[1]->type;
     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+        case BEST_FATTN_KERNEL_SWA_RING:
+            ggml_cuda_fattn_note_kernel(FATTN_NOTE_SWA_RING, kt);
+            ggml_cuda_fattn_rel_runs(ctx, dst);
+            break;
         case BEST_FATTN_KERNEL_REL_PREFILL:
             ggml_cuda_fattn_note_kernel(FATTN_NOTE_REL_PREFILL, kt);
             ggml_cuda_flash_attn_ext_rel_prefill(ctx, dst);
@@ -1667,4 +1680,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
+}
+
+bool ggml_cuda_fattn_swa_ring_supported(int device, ggml_type type) {
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return cc == GGML_CUDA_CC_BLACKWELL && blackwell_mma_available(cc) &&
+            (type == GGML_TYPE_F16 || type == GGML_TYPE_Q4_0 || fattn_rel_elem_one_byte(type));
+#else
+    GGML_UNUSED_VARS(device, type);
+    return false;
+#endif
 }

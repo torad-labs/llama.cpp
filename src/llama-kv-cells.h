@@ -137,7 +137,22 @@ class llama_kv_cells {
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
+    void enable_ring(uint32_t stride) {
+        assert(used.empty() && stride);
+        ring_stride = stride;
+        ring_misses.resize(LLAMA_MAX_SEQ);
+    }
+
+    uint32_t ring_capacity() const { return ring_stride; }
+
+    bool ring_dense(llama_seq_id s, llama_pos visible = 0) const {
+        const auto & sp = seq_pos[s];
+        return ring_stride && !sp.empty() && ring_misses[s].highest < visible && sp.size() == seq_pd[s] &&
+            int64_t(sp.rbegin()->first) - sp.begin()->first + 1 == int64_t(sp.size());
+    }
+
     void reset() {
+        std::fill(ring_misses.begin(), ring_misses.end(), ring_miss{});
         for (uint32_t i = 0; i < pos.size(); ++i) {
             pos[i]   = -1;
             ext[i].reset();
@@ -889,6 +904,14 @@ private:
 
     // seq_pd[s]: the different positions among the cells of sequence s (seq_pos_distinct)
     uint32_t seq_pd[LLAMA_MAX_SEQ] = {};
+    uint32_t ring_stride = 0;
+    // A fork can read the ring again once its foreign prefix is outside the window.
+    struct ring_miss { uint32_t count = 0; llama_pos highest = -1; };
+    std::vector<ring_miss> ring_misses;
+
+    bool outside_ring(llama_seq_id s, uint32_t i) const {
+        return ring_stride && (i/ring_stride != uint32_t(s) || i%ring_stride != uint32_t(pos[i])%ring_stride);
+    }
 
     llama_kv_cells_log chg;
     llama_kv_cells_log pos_chg;
@@ -949,6 +972,7 @@ private:
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
+        if (outside_ring(s, i) && --ring_misses[s].count == 0) { ring_misses[s].highest = -1; }
         const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
         GGML_UNUSED(n);
@@ -961,6 +985,10 @@ private:
     }
 
     void seq_pos_inc(llama_seq_id s, uint32_t i) {
+        if (outside_ring(s, i)) {
+            ++ring_misses[s].count;
+            ring_misses[s].highest = std::max(ring_misses[s].highest, pos[i]);
+        }
         if (!seq_pos_has(s, pos[i])) {
             seq_pd[s]++;
         }

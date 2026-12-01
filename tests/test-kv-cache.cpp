@@ -186,6 +186,22 @@ int main() {
         GGML_ASSERT(kv.seq_rm(0, 5, 6));
         GGML_ASSERT(kv.seq_pos_max(0) == 4);
 
+        llama_kv_cache ring(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 2, 4, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+        ring.enable_swa_ring(8);
+        GGML_ASSERT(add_to(ring, 1, 4, 4) == 12);
+        GGML_ASSERT(add_to(ring, 1, 8, 4) == 8);
+        GGML_ASSERT(add_to(ring, 1, 12, 3) == 12);
+        GGML_ASSERT(ring.get_cells(1).ring_dense(1) && ring.seq_pos_min(1) == 7);
+        GGML_ASSERT(ring.seq_rm(1, 13, -1));
+        GGML_ASSERT(add_to(ring, 1, 13, 1) == 13);
+        ring.seq_cp(1, 0, 9, 13);
+        GGML_ASSERT(!ring.get_cells(0).ring_dense(0) && ring.get_cells(1).ring_dense(1));
+        GGML_ASSERT(ring.seq_rm(1, 10, 11) && !ring.get_cells(1).ring_dense(1));
+        GGML_ASSERT(ring.get_cells(0).seq_n_cells(0) == 4);
+        ring.clear(false);
+        GGML_ASSERT(add_to(ring, 0, 3, 2) == 3 && ring.get_cells(0).ring_dense(0));
+
         llama_kv_cache swa(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
                 false, false, true, 8, 2, 4, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
         add_to(swa, 0, 0, 4);

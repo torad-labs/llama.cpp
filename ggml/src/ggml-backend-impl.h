@@ -111,6 +111,7 @@ extern "C" {
     uint64_t ggml_gallocr_measure_begin(void);
     void     ggml_gallocr_measure_end(uint64_t prev);
 
+    GGML_API bool ggml_backend_dev_supports_swa_ring(ggml_backend_dev_t dev, enum ggml_type type);
     GGML_API bool ggml_backend_is_meta       (ggml_backend_t backend);
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);

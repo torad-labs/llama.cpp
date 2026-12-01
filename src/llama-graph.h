@@ -1624,6 +1624,7 @@ struct llm_graph_context {
         bool swa_runs = false;
         ggml_tensor * hot_kv = nullptr;  // F16 hot KV pool [hd, nk, 2*(hot_rows + 1), ns]
         int32_t hot_extent = 0;
+        bool swa_ring = false;
     };
 
     ggml_tensor * build_attn_mha(

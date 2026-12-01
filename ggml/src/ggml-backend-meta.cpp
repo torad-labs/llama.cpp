@@ -6211,3 +6211,16 @@ bool ggml_backend_ignores_src(ggml_backend_t backend, const ggml_tensor * node, 
     auto ignores = reg ? (ggml_backend_ignores_src_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ignores_src") : nullptr;
     return ignores && ignores(dev, node, src);
 }
+
+bool ggml_backend_dev_supports_swa_ring(ggml_backend_dev_t dev, ggml_type type) {
+    if (ggml_backend_dev_is_meta(dev)) {
+        for (size_t i = 0; i < ggml_backend_meta_dev_n_devs(dev); ++i) {
+            if (!ggml_backend_dev_supports_swa_ring(ggml_backend_meta_dev_simple_dev(dev, i), type)) { return false; }
+        }
+        return true;
+    }
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    using capability = bool (*)(ggml_backend_dev_t, ggml_type);
+    auto supports = reg ? (capability) ggml_backend_reg_get_proc_address(reg, "ggml_backend_swa_ring") : nullptr;
+    return supports && supports(dev, type);
+}

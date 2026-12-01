@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-model.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
 #include <cassert>
@@ -71,10 +72,26 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
     };
 
     const uint32_t size_base = kv_size;
+    const auto kt = type_k_swa == GGML_TYPE_COUNT ? type_k : type_k_swa;
+    const auto vt = type_v_swa == GGML_TYPE_COUNT ? type_v : type_v_swa;
+    const uint64_t stride = uint64_t(hparams.n_swa) + n_ubatch;
+    bool ring = model.arch == LLM_ARCH_INKLING2 && offload && unified && !swa_full && !v_trans && !mem_other &&
+            hparams.n_swa == 1024 && hparams.n_relative_extent == hparams.n_swa && model.n_seq_devices() == 1 &&
+            kt == vt && (kt == GGML_TYPE_F16 || kt == GGML_TYPE_Q8_0 || kt == GGML_TYPE_F8_E4M3 || kt == GGML_TYPE_Q4_0) &&
+            stride*n_seq_max <= std::min<uint32_t>(size_base, INT32_MAX - 255) &&
+            !ggml_env_switch("LLAMA_INKLING2_SWA_RING_LEGACY") && !ggml_env_switch("LLAMA_INKLING2_REL_POS_LEGACY") &&
+            !ggml_env_switch("LLAMA_INKLING2_SHIFT_SINKS") && !ggml_env_switch("LLAMA_KV_ROWS");
+    for (uint32_t il = 0; ring && il < hparams.n_layer(); ++il) {
+        if (!filter_swa(il)) { continue; }
+        ring = hparams.n_embd_head_k(il) == 128 && hparams.n_embd_head_v(il) == 128 &&
+                hparams.n_head(il)/hparams.n_head_kv(il) <= 8 && ggml_backend_dev_supports_swa_ring(model.dev_layer(il), kt);
+    }
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
     uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+
+    if (ring) { size_swa = GGML_PAD(uint32_t(stride*n_seq_max), 256); }
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {
@@ -108,6 +125,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             type_v_swa == GGML_TYPE_COUNT ? type_v : type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+    if (ring) { kv_swa->enable_swa_ring(stride); }
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
