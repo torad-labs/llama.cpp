@@ -159,9 +159,9 @@ static void ggml_cuda_fattn_rel_rows(ggml_backend_cuda_context & ctx, ggml_tenso
         ? (const int32_t *) ((const char *) dst->src[8]->data + dst->src[8]->nb[2]) : nullptr;
     fattn_rel_rows_kernel(dst)<<<dim3(n_streams, k->ne[2], q->ne[1]), WARP_SIZE, 0, ctx.stream()>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data,
-            (const uint32_t *) dst->src[3]->data, (const float *) dst->src[6]->data,
+            (const uint32_t *) dst->src[3]->data, fattn_rel_bias_from(dst),
             (const int32_t *) dst->src[7]->data, (const int32_t *) dst->src[8]->data, shift ? sinks : nullptr, partial,
-            scale, k->ne[1], dst->src[6]->ne[0], q->ne[2]/k->ne[2], 1, 0,
+            scale, k->ne[1], fattn_rel_bias_extent(dst), q->ne[2]/k->ne[2], 1, 0,
             q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
             hot_kv ? (const char *) hot_kv->data : nullptr, hot_kv ? hot_kv->nb[1] : 0, hot_kv ? hot_kv->nb[2] : 0, hot_map);
     fattn_rel_launch_merge(ctx, dst, partial, n_streams, shift ? nullptr : sinks, (float *) dst->data);

@@ -781,6 +781,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     loop_diag_kv.clear();
     fused_rel    = cparams.flash_attn && cparams.fused_rel_pos;
     direct_sinks = fused_rel && !ggml_env_switch("LLAMA_INKLING2_SHIFT_SINKS");
+    inline_bias  = direct_sinks && hparams.n_relative == 16 && !ggml_env_switch("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY");
     // The unfused graph adds the relative bias to a dense mask before attention.
     auto * inp = build_inp_mem_hybrid_iswa(fused_rel);
     attn      = inp->get_attn();
@@ -1015,7 +1016,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const int64_t streams = mask->ne[3];
     const int64_t n_kv = rel_idx[swa]->ne[0];
     auto * bias_weight = direct_sinks ? l.attn_rel_bias : ggml_pad(ctx0, l.attn_rel_bias, 0, 1, 0, 0);
-    auto * table = ggml_mul_mat(ctx0, bias_weight, r);
+    const bool project_bias = inline_bias && bias_weight->ne[1] == 1024 && bias_weight->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(bias_weight);
+    auto * table = project_bias ? r : ggml_mul_mat(ctx0, bias_weight, r);
     if (!direct_sinks && cparams.flash_attn) {
         // Shift all logits by the query's sink so flash attention can use a static zero sink.
         table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, nh, n_tokens));
@@ -1026,6 +1029,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         llm_graph_context::rel_pos rel_bias = {table, positions, rel_idx[swa], direct_sinks ? sinks : nullptr, direct_sinks ? n_kv_max[swa] : 0, low_mean[swa],
                 kv_runs[swa], swa};
         rel_bias.swa_ring = swa && swa_ring;
+        rel_bias.weights = project_bias ? bias_weight : nullptr;
         attn_out = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, direct_sinks ? nullptr : sinks, nullptr, 1.0f/sqrtf(hd), il, nullptr, &rel_bias);
     } else {
         if (!cparams.flash_attn) {

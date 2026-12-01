@@ -48,7 +48,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            11
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -568,8 +568,6 @@ extern "C" {
         char name[GGML_MAX_NAME];
 
         void * extra; // extra things e.g. for ggml-cuda.cu
-
-        char padding[8];
     };
 
     static const size_t GGML_TENSOR_SIZE = sizeof(struct ggml_tensor);
@@ -2475,6 +2473,9 @@ extern "C" {
 
     // Use one sink per query [n_head, n_batch, 1, ne3]. All table entries are distances; the bias outside the table is zero.
     GGML_API void ggml_flash_attn_ext_add_rel_pos_sinks(struct ggml_tensor * a, struct ggml_tensor * sinks);
+
+    // With query sinks, project src[6] features [16, heads, queries, streams] with weights [16, distances].
+    GGML_API void ggml_flash_attn_ext_set_rel_pos_weights(struct ggml_tensor * a, struct ggml_tensor * weights);
 
     // a hint that every row of the mask attends a prefix of the KV cells (one sequence per stream, causal, no window), so a
     // backend that scans the mask for tiles to skip finds none at a decode-sized batch; the mask applies as always

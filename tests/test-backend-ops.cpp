@@ -12800,14 +12800,18 @@ struct test_flash_attn_ext_rel_pos : public test_case {
     const int64_t lead;
     const int64_t shared; // when set, every row reads these first cells and then its own runs, as sessions that share a prompt
 
+    enum projection { precomputed, inline_dot, matmul } bias = precomputed;
+
+    bool run_whole_graph() override { return bias != precomputed; }
+
     std::string vars() override {
         const std::string base = VARS_TO_STR12(hs, nh, gqa, kv, nb, n_stream, n_dist, type_KV, sinks, mask_bits, query_sinks, n_kv_max);
-        return (run == 16 ? base : base + "," + VAR_TO_STR(run)) + (low_mean ? "," + VAR_TO_STR(low_mean) : "") +
+        return (bias == inline_dot ? "projection=inline," : bias == matmul ? "projection=matmul," : "") + (run == 16 ? base : base + "," + VAR_TO_STR(run)) + (low_mean ? "," + VAR_TO_STR(low_mean) : "") +
             (group ? "," + VAR_TO_STR(group) : "") + (lead ? "," + VAR_TO_STR(lead) : "") + (shared ? "," + VAR_TO_STR(shared) : "");
     }
 
     double max_nmse_err() override {
-        return 5e-4;
+        return bias == precomputed ? 5e-4 : 1e-5;
     }
 
     test_flash_attn_ext_rel_pos(int64_t hs = 128, int64_t nh = 8, int64_t gqa = 6, int64_t kv = 2048, int64_t nb = 32,
@@ -12828,7 +12832,9 @@ struct test_flash_attn_ext_rel_pos : public test_case {
         ggml_tensor * m = mask_bits ? ggml_new_tensor_4d(ctx, GGML_TYPE_I16, kv/16, nb, 1, n_stream)
                                     : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
         ggml_set_name(m, "m");
-        ggml_tensor * table = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_dist, nh*gqa, nb, n_stream);
+        auto * weights = bias != precomputed ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, n_dist) : nullptr;
+        auto * rows = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, weights ? 16 : n_dist, nh*gqa, nb, n_stream);
+        auto * table = bias == matmul ? ggml_mul_mat(ctx, weights, rows) : rows;
         ggml_tensor * q_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nb, n_stream);
         ggml_set_name(q_pos, "q_pos");
         ggml_tensor * kv_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_stream);
@@ -12843,6 +12849,9 @@ struct test_flash_attn_ext_rel_pos : public test_case {
             auto * sink = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh*gqa, nb, 1, n_stream);
             ggml_set_name(sink, "q_sinks");
             ggml_flash_attn_ext_add_rel_pos_sinks(out, sink);
+        }
+        if (bias == inline_dot) {
+            ggml_flash_attn_ext_set_rel_pos_weights(out, weights);
         }
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_flash_attn_ext_set_low_mean_mask(out, low_mean);
@@ -12916,6 +12925,17 @@ struct test_flash_attn_ext_rel_pos : public test_case {
     }
 };
 
+static void add_rel_projection_cases(std::vector<std::unique_ptr<test_case>> & cases) {
+    for (auto bias : {test_flash_attn_ext_rel_pos::inline_dot, test_flash_attn_ext_rel_pos::matmul}) {
+        for (const auto & shape : {std::array<int, 3>{1, 256, 1}, {23, 8192, 1}, {184, 2048, 1}, {7, 1536, 2}}) {
+            std::unique_ptr<test_flash_attn_ext_rel_pos> tc(new test_flash_attn_ext_rel_pos(128, 2, 6, shape[1], shape[0],
+                    shape[2], 1024, GGML_TYPE_F16, true, true, true, shape[1] == 8192 ? 1024 : 0));
+            tc->bias = bias;
+            cases.emplace_back(std::move(tc));
+        }
+    }
+}
+
 // GGML_OP_FLASH_ATTN_EXT with a relative bias, query sinks and the runs of cells each row reads
 // (ggml_flash_attn_ext_set_kv_runs): one row a session at its tip, 2 KV heads, K/V of type_KV, a pool laid out as a server
 // lays it. Past 37 empty cells comes the prefix every session shares, then pair more cells sessions 1 and 2 share, then each
@@ -12927,6 +12947,7 @@ struct test_flash_attn_ext_rel_runs : public test_case {
     const int64_t gqa, nb, shared, own, chunk, decode, fork, pair;
     const ggml_type type_KV;
     const bool mixed;
+    bool project_bias = false;
     std::vector<int32_t> cell_pos; // -1: empty
     std::vector<int32_t> cell_row; // the session that owns the cell, -2 the shared prefix, -3 the pair's, -1 none
     std::vector<int32_t> hot_map;
@@ -12934,7 +12955,7 @@ struct test_flash_attn_ext_rel_runs : public test_case {
     int64_t kv = 0, n_entries = 0, n_hot = 0;
 
     std::string vars() override {
-        return "kv_runs," + VARS_TO_STR10(gqa, nb, shared, own, chunk, decode, fork, pair, kv, type_KV) + (mixed ? ",mixed=1" : "");
+        return "kv_runs," + VARS_TO_STR10(gqa, nb, shared, own, chunk, decode, fork, pair, kv, type_KV) + (mixed ? ",mixed=1" : "") + (project_bias ? ",projection=inline" : "");
     }
 
     double err(const float * actual, const float * reference, size_t n) override {
@@ -13084,7 +13105,7 @@ struct test_flash_attn_ext_rel_runs : public test_case {
         ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, 1);
         ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_I16, kv/16, nb, 1, 1);
         ggml_set_name(m, "m");
-        ggml_tensor * table = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1024, nh*gqa, nb, 1);
+        ggml_tensor * table = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, project_bias ? 16 : 1024, nh*gqa, nb, 1);
         ggml_tensor * q_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, nb, 1);
         ggml_set_name(q_pos, "q_pos");
         ggml_tensor * kv_pos = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, kv, 1, mixed ? 2 : 1);
@@ -13097,6 +13118,9 @@ struct test_flash_attn_ext_rel_runs : public test_case {
         ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
         ggml_flash_attn_ext_add_rel_pos(out, table, q_pos, kv_pos);
         ggml_flash_attn_ext_add_rel_pos_sinks(out, sink);
+        if (project_bias) {
+            ggml_flash_attn_ext_set_rel_pos_weights(out, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 1024));
+        }
         // as the model marks a low-mean step, so GGML_CUDA_FATTN_REL_RUNS_LEGACY=1 reads the same op on the mask kernel
         ggml_flash_attn_ext_set_low_mean_mask(out, true);
         ggml_flash_attn_ext_set_kv_runs(out, r);
@@ -18471,6 +18495,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, { 8, 1}, 4096, 4, true, false, 8.0f, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));
 
+    add_rel_projection_cases(test_cases);
+
     // flash attention with a relative position bias (Inkling 2): the global table of the served model past its extent,
     // the sliding window's short table, several streams, quantized K/V
     for (int64_t nb : {1, 7, 64, 512}) {
@@ -18589,6 +18615,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the global decode by runs of cells: 23 sessions that share a prefix and own cells in chunks and decode cells, a
     // session just forked (its near cells in the prefix), two sessions that share more, cells a session owns one in 23
     // (a stride), 2 and 8 query heads a KV head, 32 sessions, and the served shape (196,608 shared, 65,536 a session)
+    {
+        auto tc = std::make_unique<test_flash_attn_ext_rel_runs>(6, 23, 4096, 2049, 128, 8, 31, 0, GGML_TYPE_F16, true);
+        tc->project_bias = true;
+        test_cases.emplace_back(std::move(tc));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_rel_runs(6, 23, 16384, 2048, 128, 40));
     test_cases.emplace_back(new test_flash_attn_ext_rel_runs(6, 23, 16384, 2048, 128, 40, 300));
     test_cases.emplace_back(new test_flash_attn_ext_rel_runs(6, 23, 16384, 2048, 512, 8, 700, 2000));
@@ -19826,6 +19857,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+    add_rel_projection_cases(test_cases);
     add_small_get_rows_cases(test_cases);
     add_glm_q8_cases(test_cases);
     add_glm_moe_cases(test_cases);

@@ -339,6 +339,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         # prefill of one sequence a rank, a decode step after it, and a chunk that ends mid-sequence, two and four ranks
         llama_test(test-llama-archs NAME test-inkling2-data-2ranks ARGS --inkling-data CUDA0,CUDA0 -s 1234)
         llama_test(test-llama-archs NAME test-inkling2-data-4ranks ARGS --inkling-data CUDA0,CUDA0,CUDA0,CUDA0 -s 1234)
+        llama_test(test-llama-archs NAME test-inkling-rel-bias-table-cuda0-decode
+            ARGS --inkling-path rel-bias-table/decode --inkling-path-device CUDA0 -s 1234)
+        llama_test(test-llama-archs NAME test-inkling-rel-bias-table-tp4
+            ARGS --inkling-split rel-bias-table --inkling-split-device CUDA0,CUDA0,CUDA0,CUDA0 -s 1234)
         # the synthetic Inkling 2 against the host with its router and relative-bias table on the split-K and short-K
         # kernels
         llama_test(test-llama-archs NAME test-inkling-f32-model ARGS -a inkling2 -s 1234)

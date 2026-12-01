@@ -6,6 +6,7 @@
 //   rel    the relative position bias added inside flash attention (ggml_flash_attn_ext_add_rel_pos) against the bias
 //          gathered for every cell and added to the mask (LLAMA_INKLING2_REL_POS_LEGACY=1)
 //   rel-packed   the same comparison with packed masks requested, including on the legacy path
+//   rel-bias-table   flash attention reads the bias weight and 16 features instead of a MUL_MAT result
 //   group  with packed masks, a drafted step classed by its sequences, whose rows of a sequence read each cell once
 //          together on the decode kernel, against a dense step on the prefill kernel (LLAMA_INKLING2_REL_GROUP_LEGACY=1)
 //   decode-rows   with packed masks, decode steps of fewer than 8 rows, a long sequence's among them, reading only
@@ -116,7 +117,24 @@ struct feature {
     double vs_host = 0.0;         // when set, the bar against the same path on the CPU, run on a device
     std::function<void(gguf_context *)> fixture = nullptr; // a change to the fixture model
     std::vector<std::string> kernels = {}; // on a device, the CUDA kernels the optimized path must take ('|' separates alternatives)
+    const char * legacy_kind = nullptr; // when set, this node must run on the legacy path only
 };
+
+std::string rel_bias_table_kind(const ggml_tensor * t) {
+    const auto is_bias_weight = [](const ggml_tensor * w) {
+        return w && strstr(w->name, ".attn_rel_bias.weight");
+    };
+    if (t->op == GGML_OP_MUL_MAT && is_bias_weight(t->src[0])) {
+        return "bias table MUL_MAT";
+    }
+    if (t->op != GGML_OP_FLASH_ATTN_EXT) {
+        return "";
+    }
+    const auto * w = t->src[10];
+    const auto * r = t->src[6];
+    return is_bias_weight(w) && w->ne[0] == 16 && w->ne[1] == extent &&
+        r && r->type == GGML_TYPE_F32 && r->ne[0] == 16 ? "inline bias attention" : "non-inline attention";
+}
 
 // an attention node by the types of the cache it reads
 std::string kv_kind(const ggml_tensor * t) {
@@ -291,6 +309,21 @@ const std::map<std::string, feature> & features() {
         {"rel", {"LLAMA_INKLING2_REL_POS_LEGACY", {"attention with the bias"}, [](const ggml_tensor * t) {
             return t->op == GGML_OP_FLASH_ATTN_EXT && t->src[6] && t->src[9] ? "attention with the bias" : "";
         }}},
+        {"rel-bias-table", {nullptr, {"inline bias attention"}, rel_bias_table_kind,
+            [](llama_context_params & params, bool legacy) {
+                params.attn_mask_bits = true;
+                // Keep the switch in effect through graph construction and decode, not only context init.
+                if (legacy) {
+                    setenv("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY", "1", 1);
+                } else {
+                    unsetenv("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY");
+                }
+            }, 1e-6, tolerance, [](gguf_context * gguf) {
+                served_heads(gguf);
+                gguf_set_val_u32(gguf, llama_arch_kv_name(LLM_ARCH_INKLING2, LLM_KV_ATTENTION_RELATIVE_LENGTH).c_str(), 16);
+                // The common fixture sets the global extent; sliding layers take theirs from the window.
+                gguf_set_val_u32(gguf, llama_arch_kv_name(LLM_ARCH_INKLING2, LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), extent);
+            }, {"inline bias"}, "bias table MUL_MAT"}},
         {"rel-packed", {"LLAMA_INKLING2_REL_POS_LEGACY", {"packed attention with the bias"}, [](const ggml_tensor * t) {
             return t->op == GGML_OP_FLASH_ATTN_EXT && t->src[6] && t->src[3]->type == GGML_TYPE_I16 ? "packed attention with the bias" : "";
         }, [](llama_context_params & params, bool) {
@@ -1122,6 +1155,16 @@ int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t 
     const bool same = expected.size() == actual.size() && !expected.empty();
     const double d = same ? nmse(expected, actual) : INFINITY;
     fprintf(stderr, "inkling2 %s: %zu logits, NMSE %g (at most %g)\n", path.c_str(), expected.size(), d, f.vs_legacy);
+    if (f.legacy_kind) {
+        const int n = seen_legacy.ran[f.legacy_kind];
+        ran = ran && n > 0;
+        float max_abs = same ? 0.0f : INFINITY;
+        for (size_t i = 0; same && i < expected.size(); ++i) {
+            const float diff = std::fabs(expected[i] - actual[i]);
+            max_abs = std::isfinite(diff) ? std::max(max_abs, diff) : INFINITY;
+        }
+        fprintf(stderr, "inkling2 %s: legacy ran %d %s nodes; max abs logit difference %g\n", path.c_str(), n, f.legacy_kind, max_abs);
+    }
     if (same) {
         // the token greedy decoding picks at each output row, against the path replaced
         const size_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));

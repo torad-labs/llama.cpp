@@ -19,9 +19,63 @@
 // The macro on the following line shifts it by a factor of 2**3=8, as was needed to fix https://github.com/ggml-org/llama.cpp/issues/18606 .
 #define FATTN_KQ_MAX_OFFSET (3.0f*0.6931f)
 
+// A materialized row holds one bias per distance. A projected row holds the query's 16 features.
+struct fattn_rel_bias_row {
+    const float * __restrict__ values;
+    const float * __restrict__ weights;
+
+    __device__ __forceinline__ void load_features(float4 (&rv)[4]) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            rv[i] = ((const float4 *) values)[i];
+        }
+    }
+
+    __device__ __forceinline__ float at(int d, const float4 * __restrict__ rv) const {
+        if (!weights) {
+            return values[d];
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 w = ((const float4 *) weights)[int64_t(d)*4 + i];
+            const float4 r = rv[i];
+            sum = fmaf(w.x, r.x, sum);
+            sum = fmaf(w.y, r.y, sum);
+            sum = fmaf(w.z, r.z, sum);
+            sum = fmaf(w.w, r.w, sum);
+        }
+        return sum;
+    }
+
+    __device__ __forceinline__ float operator[](int d) const {
+        return at(d, (const float4 *) values);
+    }
+};
+
+struct fattn_rel_bias {
+    const float * values;
+    const float * weights;
+    int stride;
+
+    __device__ __forceinline__ fattn_rel_bias_row row(int64_t i) const {
+        return {values + i*stride, weights};
+    }
+};
+
+static inline fattn_rel_bias fattn_rel_bias_from(const ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[6], * weights = dst->src[10];
+    return {(const float *) rows->data, weights ? (const float *) weights->data : nullptr, (int) rows->ne[0]};
+}
+
+static inline int fattn_rel_bias_extent(const ggml_tensor * dst) {
+    return dst->src[10] ? dst->src[10]->ne[1] : dst->src[6]->ne[0];
+}
+
 // Relative position bias (ggml_flash_attn_ext_add_rel_pos): the logit of Q row i of head h at KV cell j gets
 // table[d, h, i, seq] with d = q_pos[i, seq] - kv_pos[j, seq % ne81]. The out-of-range bias is the sentinel or zero.
 struct fattn_rel_pos {
+    const float   * weights = nullptr;
     const float   * table = nullptr; // nullptr: no bias
     const int32_t * q_pos = nullptr;
     const int32_t * kv_pos = nullptr;
@@ -48,6 +102,7 @@ static inline bool ggml_cuda_fattn_shift_query_sinks() {
 
 // The bias of one Q head of one sequence: rows and cells index it as they index the mask.
 struct fattn_rel_pos_head {
+    const float   * weights = nullptr;
     const float   * table = nullptr;
     const float   * shift = nullptr;
     const int32_t * q_pos = nullptr;
@@ -62,7 +117,7 @@ struct fattn_rel_pos_head {
     __device__ __forceinline__ float operator()(const int row, const int cell) const {
         const int32_t q = q_pos[row], k = kv_pos[cell];
         const uint32_t d = uint32_t(q) - uint32_t(k);
-        const float * entries = table + int64_t(row)*s_row;
+        const fattn_rel_bias_row entries = {table + int64_t(row)*s_row, weights};
         return q >= k && d < uint32_t(extent) ? entries[d] : (sink_stride ? 0.0f : entries[extent]);
     }
 };
@@ -70,6 +125,7 @@ struct fattn_rel_pos_head {
 static __device__ __forceinline__ fattn_rel_pos_head fattn_rel_pos_at(const fattn_rel_pos & rel, const int head, const int sequence) {
     fattn_rel_pos_head r;
     if (rel.table) {
+        r.weights = rel.weights;
         r.table  = rel.table + sequence*rel.s_seq + int64_t(head)*rel.s_head;
         r.q_pos  = rel.q_pos + int64_t(sequence)*rel.s_q_pos;
         r.kv_pos = rel.kv_pos + int64_t(sequence % rel.ne81)*rel.s_kv_pos;
@@ -2085,11 +2141,12 @@ void launch_fattn(
         const ggml_tensor * q_pos  = dst->src[7];
         const ggml_tensor * kv_pos = dst->src[8];
         GGML_ASSERT(ncols2 == 1 && !kv_rows && !use_sparse); // one Q head a tile, cells as the mask's columns
+        rel.weights  = dst->src[10] ? (const float *) dst->src[10]->data : nullptr;
         rel.table    = (const float *) table->data;
         rel.q_pos    = (const int32_t *) q_pos->data;
         rel.kv_pos   = (const int32_t *) kv_pos->data;
         rel.sink_stride = dst->src[9] ? dst->src[9]->ne[0] : 0;
-        rel.extent   = table->ne[0] - (rel.sink_stride ? 0 : 1);
+        rel.extent   = fattn_rel_bias_extent(dst) - (rel.sink_stride ? 0 : 1);
         rel.shift_sinks = rel.sink_stride && ggml_cuda_fattn_shift_query_sinks();
         rel.s_head   = table->nb[1] / sizeof(float);
         rel.s_row    = table->nb[2] / sizeof(float);

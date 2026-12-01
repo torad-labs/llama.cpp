@@ -2675,6 +2675,7 @@ struct llama_model_inkling2 : public llama_model_base {
         bool fused_rel    = false;
         bool direct_sinks = false;
         bool swa_ring = false;
+        bool inline_bias  = false;
         // a graph that writes the state and has no outputs
         bool state_only   = false;
 
