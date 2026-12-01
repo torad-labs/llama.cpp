@@ -313,6 +313,7 @@ public:
 struct llm_cand_draw_entry {
     float    inv_temp = 0.0f;
     uint32_t seed     = 0;
+    uint32_t row_off  = 0;
 };
 
 class llm_graph_input_cand_draw : public llm_graph_input_i {

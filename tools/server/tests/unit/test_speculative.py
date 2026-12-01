@@ -802,6 +802,169 @@ def test_inkling_dspark_stochastic_verify_reads_top_k(inkling_pair, monkeypatch)
     assert counts.get("temp.whole", 0) == 0, counts
 
 
+def test_inkling_dspark_pure_temp_verify_uses_sample_route(inkling_pair, monkeypatch):
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    s = create_inkling_server(inkling_pair, "greedy")
+    s.start()
+    n_replies = int(os.environ.get("INKLING_DSPARK_PURE_TEMP_REPLIES", 1000))
+    replies = []
+    obs_pos0 = {}
+    try:
+        for seed in range(n_replies):
+            body = inkling_reply(s, seed, 1.0)
+            toks = body["tokens"]
+            assert len(toks) == 4
+            replies.append(tuple(toks))
+            obs_pos0[toks[0]] = obs_pos0.get(toks[0], 0) + 1
+        assert tuple(inkling_reply(s, 0, 1.0)["tokens"]) == replies[0]
+        assert len(set(replies)) > 1
+
+        # Multi-round verification exercises multi-row seed derivation across steps.
+        long_res = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+            "seed": 7, "n_predict": 24, "ignore_eos": True, "return_tokens": True,
+        })
+        assert long_res.status_code == 200
+        assert len(long_res.body["tokens"]) == 24
+        assert len(set(long_res.body["tokens"])) > 1
+
+        drafted, accepted, _ = spec_counts(s)
+        reject_rows = spec_reject_rows(s)
+        ledger = s.make_request("GET", "/ledger")
+        assert ledger.status_code == 200
+        counts = {name.removeprefix("spec.verify_rows."): entry["sum"]
+                  for name, entry in ledger.body["slots"].items() if name.startswith("spec.verify_rows.")}
+
+        # n_probs > 0 must fall back to full logits for both pre- and post-sampling probabilities.
+        ref_probs = {}
+        for post in (False, True):
+            res = s.make_request("POST", "/completion", data={
+                "prompt": INKLING_PROMPT, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+                "seed": 11, "n_predict": 4, "n_probs": 128 if not post else 8,
+                "post_sampling_probs": post, "return_tokens": True,
+            })
+            assert res.status_code == 200
+            cprobs = res.body["completion_probabilities"]
+            assert len(cprobs) == 4
+            key = "top_probs" if post else "top_logprobs"
+            assert len(cprobs[0][key]) >= (128 if not post else 8)
+            if not post:
+                for cand in cprobs[0]["top_logprobs"]:
+                    ref_probs[cand["id"]] = math.exp(cand["logprob"])
+
+        ledger_after = s.make_request("GET", "/ledger")
+        assert ledger_after.status_code == 200
+        counts_after = {name.removeprefix("spec.verify_rows."): entry["sum"]
+                        for name, entry in ledger_after.body["slots"].items() if name.startswith("spec.verify_rows.")}
+    finally:
+        s.stop()
+
+    assert drafted > 0 and accepted > 0 and reject_rows == 0
+    assert counts.get("temp.sample", 0) > 0, counts
+    assert counts.get("temp.whole", 0) == 0, counts
+    assert counts_after.get("temp.whole", 0) > 0, counts_after
+
+    chi2, cells, pooled_e, pooled_o = 0.0, 0, 0.0, 0
+    for tok, p in ref_probs.items():
+        e = p * n_replies
+        o = obs_pos0.get(tok, 0)
+        if e < 5.0:
+            pooled_e += e
+            pooled_o += o
+            continue
+        chi2 += (o - e) ** 2 / e
+        cells += 1
+    if pooled_e >= 5.0:
+        chi2 += (pooled_o - pooled_e) ** 2 / pooled_e
+        cells += 1
+    dof = cells - 1
+    assert dof > 0, f"expected multiple chi-square cells, got {cells}"
+    bound = dof + 6.0 * math.sqrt(2.0 * dof)
+    print(f"INKLING_PURE_TEMP_VERIFY: chi2={chi2:.1f}/{dof} (bound {bound:.1f}), "
+          f"drafted={drafted:.0f} accepted={accepted:.0f}, counts={counts}")
+    assert chi2 < bound, f"chi-square {chi2:.1f} over {dof} dof"
+
+
+def test_inkling_ngram_multi_ubatch_pure_temp_draws_differ(tmp_path, monkeypatch):
+    # Zero output.weight gives every row identical uniform logits so any repeated RNG seed across
+    # physical microbatches would draw the exact same token on ubatch 0 row 0 and ubatch 1 row 0.
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    target = fx.write_model(str(tmp_path), seed=1234)
+    kv, tensors = fx.read_gguf(target)
+    head = tensors["output.weight"].copy()
+    head.fill(0)
+    tensors["output.weight"] = head
+    fx.write_gguf(target, {}, tensors, list(kv.values()))
+
+    def make_server(n_ubatch):
+        s = ServerProcess()
+        s.model_hf_repo = None
+        s.model_hf_file = None
+        s.model_file = target
+        s.spec_type = "ngram-simple"
+        s.spec_draft_n_max = 4
+        s.spec_draft_n_min = 1
+        s.spec_draft_p_min = 0
+        s.n_ctx = 256
+        s.n_batch = 128
+        s.n_ubatch = n_ubatch
+        s.n_slots = 1
+        s.n_gpu_layer = int(os.environ.get("N_GPU_LAYERS", 99))
+        s.server_metrics = True
+        return s
+
+    def run_req(s, prompt, n_predict, seed):
+        res = s.make_request("POST", "/completion", data={
+            "prompt": prompt, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+            "seed": seed, "n_predict": n_predict, "ignore_eos": True,
+            "cache_prompt": False, "return_tokens": True,
+        })
+        assert res.status_code == 200
+        return res.body["tokens"]
+
+    # ngram-simple defaults to size_n=12, size_m=48 (requires len > 61, match_pos > 0, copy_max >= 12).
+    # Match prefix + [t0] at pos 1 so it proposes [r0, r1, r2] and verify splits across ubatch 0 and 1.
+    prefix = list(range(1, 12))
+    pad = [40 + (i % 15) for i in range(52)]
+    def make_prompt(body):
+        return [99] + prefix + body + pad + prefix
+
+    single = make_server(128)
+    single.start()
+    try:
+        seed = 17
+        t0 = run_req(single, make_prompt([20, 21, 22, 23]), 1, seed)[0]
+        r0 = run_req(single, make_prompt([t0, 20, 21, 22]), 2, seed)[1]
+        r1 = run_req(single, make_prompt([t0, r0, 21, 22]), 3, seed)[2]
+        r2 = run_req(single, make_prompt([t0, r0, r1, 22]), 4, seed)[3]
+        verify_prompt = make_prompt([t0, r0, r1, r2])
+        ref = run_req(single, verify_prompt, 5, seed)
+    finally:
+        single.stop()
+
+    assert len(ref) == 5 and ref[:4] == [t0, r0, r1, r2]
+    assert r2 != r0, f"expected distinct draws at ubatch 0 row 0 vs ubatch 1 row 0: {ref}"
+
+    split = make_server(2)
+    split.start()
+    try:
+        got_a = run_req(split, verify_prompt, 5, seed)
+        got_b = run_req(split, verify_prompt, 5, seed)
+        drafted, accepted, _ = spec_counts(split)
+        ledger = split.make_request("GET", "/ledger")
+        assert ledger.status_code == 200
+        counts = {name.removeprefix("spec.verify_rows."): entry["sum"]
+                  for name, entry in ledger.body["slots"].items() if name.startswith("spec.verify_rows.")}
+    finally:
+        split.stop()
+
+    assert got_a == ref, f"multi-ubatch mismatch: got={got_a} ref={ref}"
+    assert got_b == got_a
+    assert drafted > 0 and accepted >= 3
+    assert counts.get("temp.sample", 0) > 0, counts
+    assert counts.get("temp.whole", 0) == 0, counts
+
+
 @pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
 @pytest.mark.parametrize("inkling_tp4", ["ties"], indirect=True)
 def test_inkling_dspark_tp4_verify_keeps_top_k_beside_skip(inkling_tp4, monkeypatch):

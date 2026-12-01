@@ -3805,7 +3805,8 @@ private:
             int32_t n_cand = !compact_verify && !greedy ? top_k_cand : 0;
             slot.cand_rows = n_cand > 0 && n_cand <= cand_k_max;
             const float pure_temp = candidates_enabled && !slot.backend_sampler && !slot.cand_rows && !greedy &&
-                    !slot.can_speculate() && !need_pre_sample_logits && pull_k.empty() && !lens_on &&
+                    (!slot.can_speculate() || !params_base.speculative.draft.probabilistic) &&
+                    task.params.sampling.n_probs == 0 && pull_k.empty() && !lens_on &&
                     common_sampler_backend_passive(slot.smpl.get()) ? common_sampler_pure_temp(slot.smpl.get()) : 0.0f;
             const bool temp_sample = pure_temp > 0.0f &&
                     llama_set_seq_temp_sample(ctx_tgt, slot.id, pure_temp, 0);
@@ -8170,23 +8171,57 @@ private:
             future = std::move(submitted).value();
         }
 
+        auto reset_spec_owners = [&]() {
+            if (!spec) {
+                return;
+            }
+            std::set<llama_seq_id> owners;
+            for (const auto & row : batch.view.tokens) {
+                if (row.seq_id >= 0) {
+                    owners.insert(row.seq_id);
+                }
+            }
+            const auto mem_dft = ctx_dft ? llama_get_memory(ctx_dft) : nullptr;
+            for (auto id : owners) {
+                common_speculative_set_state(spec.get(), id, {});
+                if (mem_dft && mem_dft != llama_get_memory(ctx_tgt)) {
+                    llama_memory_seq_rm(mem_dft, id, -1, -1);
+                }
+            }
+        };
+
+        // Queue draft feed before awaiting target host readback so ctx_dft pipelines behind ctx_tgt on GPU.
+        bool spec_ok = true;
+        llama_step_error await_err = LLAMA_STEP_ERR_NONE;
         target_step_rows rows;
         yield_target_step(off, [&] {
+            if (spec) {
+                common_decode_trace::range trace_spec([&] {
+                    return "stage=spec_process iteration=" + std::to_string(trace_id) +
+                            " rows=" + std::to_string(batch.view.size());
+                });
+                spec_ok = common_speculative_process(spec.get(), batch.view);
+            }
             if (future.is_no_host()) {
-                const auto error = future.await_compute();
-                if (error != LLAMA_STEP_ERR_NONE) {
-                    throw std::runtime_error(llama_step_error_name(error));
-                }
+                await_err = future.await_compute();
             } else {
                 static const int wait_us = ggml_ledger_slot("server.output_wait_us");
                 const ggml_ledger_timer timer(wait_us);
                 auto ready = future.await_host();
                 if (!ready) {
-                    throw std::runtime_error(llama_step_error_name(ready.error()));
+                    await_err = ready.error();
+                } else {
+                    rows.output = std::move(ready).value();
                 }
-                rows.output = std::move(ready).value();
             }
         });
+        if (await_err != LLAMA_STEP_ERR_NONE) {
+            if (spec) {
+                reset_spec_owners();
+                llama_synchronize(ctx_tgt);
+            }
+            throw std::runtime_error(llama_step_error_name(await_err));
+        }
 
         // Request preparation runs once the step is done, on the thread that owns the slots: the same retained CPU
         // description the bind consumes, built after the wait and not during it.
@@ -8199,32 +8234,9 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
-            bool ok = true;
-            yield_target_step(off, [&] {
-                common_decode_trace::range trace_spec([&] {
-                    return "stage=spec_process iteration=" + std::to_string(trace_id) +
-                            " rows=" + std::to_string(batch.view.size());
-                });
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
-
-            if (!ok) {
-                SRV_WRN("%s", "draft feed failed; continuing with target outputs\n");
-                std::set<llama_seq_id> owners;
-                for (const auto & row : batch.view.tokens) {
-                    if (row.seq_id >= 0) {
-                        owners.insert(row.seq_id);
-                    }
-                }
-                const auto mem_dft = ctx_dft ? llama_get_memory(ctx_dft) : nullptr;
-                for (auto id : owners) {
-                    if (mem_dft && mem_dft != llama_get_memory(ctx_tgt)) {
-                        llama_memory_seq_rm(mem_dft, id, -1, -1);
-                    }
-                    common_speculative_set_state(spec.get(), id, {});
-                }
-            }
+        if (spec && !spec_ok) {
+            SRV_WRN("%s", "draft feed failed; continuing with target outputs\n");
+            reset_spec_owners();
         }
 
         finish_child_prompts(off, n_tokens);
@@ -8419,9 +8431,11 @@ private:
         }
         static const int counters[2][LLAMA_SAMPLING_ROW_OTHER] = {
             { ggml_ledger_slot("spec.verify_rows.greedy.whole"),    ggml_ledger_slot("spec.verify_rows.greedy.topk"),
-              ggml_ledger_slot("spec.verify_rows.greedy.compact"),  ggml_ledger_slot("spec.verify_rows.greedy.skip") },
+              ggml_ledger_slot("spec.verify_rows.greedy.compact"),  ggml_ledger_slot("spec.verify_rows.greedy.skip"),
+              ggml_ledger_slot("spec.verify_rows.greedy.sample") },
             { ggml_ledger_slot("spec.verify_rows.temp.whole"),      ggml_ledger_slot("spec.verify_rows.temp.topk"),
-              ggml_ledger_slot("spec.verify_rows.temp.compact"),    ggml_ledger_slot("spec.verify_rows.temp.skip") },
+              ggml_ledger_slot("spec.verify_rows.temp.compact"),    ggml_ledger_slot("spec.verify_rows.temp.skip"),
+              ggml_ledger_slot("spec.verify_rows.temp.sample") },
         };
         int64_t counts[2][LLAMA_SAMPLING_ROW_OTHER] = {};
         for (const auto & slot : slots) {
@@ -8718,7 +8732,7 @@ private:
                     seq.rows = std::move(verify_rows);
                     seq.n_remaining = slot.n_remaining();
                     seq.draft_q = use_rejection ? &slot.spec_draft_q : nullptr;
-                    common_speculative_sample_and_accept_rows(vocab, seq, false, on_sample);
+                    common_speculative_sample_and_accept_rows(vocab, seq, !on_sample, on_sample);
                     accepted = std::move(seq.accepted);
                 }
                 if (use_rejection && synth_probs.empty()) {

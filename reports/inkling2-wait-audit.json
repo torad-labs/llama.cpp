@@ -6,7 +6,7 @@
   "summary": {
     "counter": 5,
     "kept-host-data": 18,
-    "out-of-path": 20,
+    "out-of-path": 21,
     "barrier": 0
   },
   "sites": [
@@ -52,8 +52,8 @@
     {
       "id": "cuda-graph-concurrent-fork-join",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 11559,
-      "line_end": 11731,
+      "line": 11560,
+      "line_end": 11732,
       "symbol": "ggml_cuda_graph_evaluate_and_capture",
       "api": "ggml_cuda_arrival_signal / ggml_cuda_arrival_wait",
       "anchor": "SLOT_FORK",
@@ -65,8 +65,8 @@
     {
       "id": "cuda-l2-issuer-fork-join",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 4289,
-      "line_end": 4333,
+      "line": 4290,
+      "line_end": 4334,
       "symbol": "ggml_cuda_l2_side_fork / ggml_cuda_l2_issue_join",
       "api": "ggml_cuda_arrival_signal / ggml_cuda_arrival_wait",
       "anchor": "SLOT_L2_FORK",
@@ -102,7 +102,7 @@
     {
       "id": "cuda-backend-synchronize-impl",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 6040,
+      "line": 6041,
       "symbol": "ggml_backend_cuda_synchronize",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(cuda_ctx->stream())",
@@ -114,7 +114,7 @@
     {
       "id": "cuda-device-event-synchronize-impl",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 14088,
+      "line": 14089,
       "symbol": "ggml_backend_cuda_device_event_synchronize",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize((cudaEvent_t)event->context)",
@@ -225,8 +225,8 @@
     {
       "id": "context-nextn-host-rows",
       "file": "src/llama-context.cpp",
-      "line": 3326,
-      "line_end": 3150,
+      "line": 3393,
+      "line_end": 3410,
       "symbol": "llama_context::get_h_nextn_rows / set_h_nextn_rows",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_h_nextn_written.get())",
@@ -261,9 +261,21 @@
       "reason": "CPU-offloaded MoE cache must read routed expert IDs on host to decide which expert tensors to copy from host RAM."
     },
     {
+      "id": "ar-ce-reset-after-refusal",
+      "file": "ggml/src/ggml-cuda/allreduce.cu",
+      "line": 1697,
+      "line_end": 1705,
+      "symbol": "ggml_cuda_ar_ce_reset_after_refusal",
+      "api": "cudaStreamSynchronize",
+      "anchor": "cudaStreamSynchronize(p->streams[i])",
+      "hot_decode_path": false,
+      "disposition": "out-of-path",
+      "reason": "Cold capture-refusal recovery drains AR streams before zeroing rendezvous tokens and refreshing pooled events."
+    },
+    {
       "id": "ar-peer-free-teardown",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1727,
+      "line": 1752,
       "symbol": "ggml_cuda_ar_peer_free",
       "api": "cudaDeviceSynchronize",
       "anchor": "cudaDeviceSynchronize()",
@@ -274,8 +286,8 @@
     {
       "id": "ar-p2p-init-probe",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1849,
-      "line_end": 1874,
+      "line": 1874,
+      "line_end": 1899,
       "symbol": "ggml_cuda_ar_p2p_init",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(p->streams[i])",
@@ -286,8 +298,8 @@
     {
       "id": "ar-pipeline-free-drain",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2321,
-      "line_end": 2331,
+      "line": 2346,
+      "line_end": 2356,
       "symbol": "ggml_cuda_ar_pipeline_free",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(p->streams[i])",
@@ -344,7 +356,7 @@
     {
       "id": "cuda-dp-expert-stats-free",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 4963,
+      "line": 4964,
       "symbol": "ggml_cuda_dp_expert_stats_free",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(ctx.stream())",
@@ -355,8 +367,8 @@
     {
       "id": "cuda-mul-mat-id-host-fallback",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 5235,
-      "line_end": 5253,
+      "line": 5236,
+      "line_end": 5254,
       "symbol": "ggml_cuda_mul_mat_id",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(stream)",
@@ -390,7 +402,7 @@
     {
       "id": "batch-copy-stage-release",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3183,
+      "line": 3184,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize(s.event)",
@@ -412,7 +424,7 @@
     {
       "id": "context-pipeline-parallel-guard",
       "file": "src/llama-context.cpp",
-      "line": 3738,
+      "line": 3805,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched_gf)",
@@ -423,8 +435,8 @@
     {
       "id": "context-graph-slot-evict-fallback",
       "file": "src/llama-context.cpp",
-      "line": 3913,
-      "line_end": 3727,
+      "line": 3980,
+      "line_end": 4072,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
@@ -435,8 +447,8 @@
     {
       "id": "context-draft-inject-handoff",
       "file": "src/llama-context.cpp",
-      "line": 4941,
-      "line_end": 4680,
+      "line": 5010,
+      "line_end": 5027,
       "symbol": "llama_context::decode",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get())",
@@ -447,7 +459,7 @@
     {
       "id": "context-nextn-copy-no-event-fallback",
       "file": "src/llama-context.cpp",
-      "line": 6311,
+      "line": 6402,
       "symbol": "llama_context::nextn_keep_rows",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(copy_backend)",
@@ -458,7 +470,7 @@
     {
       "id": "context-moe-ids-prefetch-callback",
       "file": "src/llama-context.cpp",
-      "line": 6488,
+      "line": 6579,
       "symbol": "llama_context::moe_prefetch_cb",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
@@ -469,7 +481,7 @@
     {
       "id": "ar-ce-memop-init-probe",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2234,
+      "line": 2259,
       "symbol": "ggml_cuda_ar_pipeline_init",
       "api": "cudaStreamSynchronize",
       "anchor": "cudaStreamSynchronize(p->streams[i])",
@@ -492,8 +504,8 @@
     {
       "id": "context-step-compute-wait",
       "file": "src/llama-context.cpp",
-      "line": 2063,
-      "line_end": 1968,
+      "line": 2082,
+      "line_end": 2092,
       "symbol": "llama_context::step_settle",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_step_compute.get())",
@@ -505,8 +517,8 @@
     {
       "id": "context-step-readback-wait",
       "file": "src/llama-context.cpp",
-      "line": 2109,
-      "line_end": 2012,
+      "line": 2151,
+      "line_end": 2156,
       "symbol": "llama_context::step_settle",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_step_readback.get())",
@@ -518,7 +530,7 @@
     {
       "id": "context-step-failed-drain",
       "file": "src/llama-context.cpp",
-      "line": 2114,
+      "line": 2288,
       "symbol": "llama_context::drain_failed_step",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched.get())",
@@ -835,7 +847,7 @@
     {
       "id": "cuda.host_buf.free",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 2834,
+      "line": 2835,
       "symbol": "ggml_backend_cuda_host_buffer_free_buffer",
       "api": "cudaFreeHost",
       "op": "pin_free",
@@ -848,7 +860,7 @@
     {
       "id": "cuda.host_buf.malloc",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 2843,
+      "line": 2844,
       "symbol": "ggml_cuda_host_malloc",
       "api": "cudaMallocHost",
       "op": "pin_alloc",
@@ -861,7 +873,7 @@
     {
       "id": "cuda.dp_stats.alloc",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 4949,
+      "line": 4950,
       "symbol": "ggml_cuda_dp_expert_stats_record",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -873,7 +885,7 @@
     {
       "id": "cuda.dp_stats.free",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 4973,
+      "line": 4974,
       "symbol": "ggml_cuda_dp_expert_stats_free",
       "api": "cudaFree",
       "op": "dev_free",
@@ -886,7 +898,7 @@
     {
       "id": "cuda.graph.inner_instantiate",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 6297,
+      "line": 6298,
       "symbol": "ggml_cuda_graph_instantiate",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",
@@ -898,7 +910,7 @@
     {
       "id": "cuda.graph.outer_instantiate",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 12522,
+      "line": 12523,
       "symbol": "ggml_backend_cuda_capture_end",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",
@@ -910,7 +922,7 @@
     {
       "id": "cuda.graph.outer_instantiate_oom_retry",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 12528,
+      "line": 12529,
       "symbol": "ggml_backend_cuda_capture_end",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",
@@ -960,7 +972,7 @@
     {
       "id": "ar.peer.vmm_unmap",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1730,
+      "line": 1755,
       "symbol": "ggml_cuda_ar_peer_free",
       "api": "cuMemUnmap",
       "op": "vmm",
@@ -972,7 +984,7 @@
     {
       "id": "ar.peer.dev_free",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1735,
+      "line": 1760,
       "symbol": "ggml_cuda_ar_peer_free",
       "api": "cudaFree",
       "op": "dev_free",
@@ -984,7 +996,7 @@
     {
       "id": "ar.peer.dev_alloc",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1757,
+      "line": 1782,
       "symbol": "ggml_cuda_ar_peer_alloc",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -996,7 +1008,7 @@
     {
       "id": "ar.peer.vmm_create",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1776,
+      "line": 1801,
       "symbol": "ggml_cuda_ar_peer_alloc",
       "api": "cuMemCreate",
       "op": "vmm",
@@ -1008,7 +1020,7 @@
     {
       "id": "ar.peer.vmm_release_err",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1781,
+      "line": 1806,
       "symbol": "ggml_cuda_ar_peer_alloc",
       "api": "cuMemRelease",
       "op": "vmm",
@@ -1021,7 +1033,7 @@
     {
       "id": "ar.peer.vmm_map",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1784,
+      "line": 1809,
       "symbol": "ggml_cuda_ar_peer_alloc",
       "api": "cuMemMap",
       "op": "vmm",
@@ -1033,7 +1045,7 @@
     {
       "id": "ar.peer.vmm_release",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 1785,
+      "line": 1810,
       "symbol": "ggml_cuda_ar_peer_alloc",
       "api": "cuMemRelease",
       "op": "vmm",
@@ -1045,7 +1057,7 @@
     {
       "id": "ar.init.counter_alloc",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2035,
+      "line": 2061,
       "symbol": "ggml_cuda_ar_pipeline_init",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1057,7 +1069,7 @@
     {
       "id": "ar.init.dev_tmp_alloc",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2117,
+      "line": 2142,
       "symbol": "ggml_cuda_ar_pipeline_init",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1069,7 +1081,7 @@
     {
       "id": "ar.init.pace_dev_alloc",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2165,
+      "line": 2190,
       "symbol": "ggml_cuda_ar_pipeline_init",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1081,7 +1093,7 @@
     {
       "id": "ar.init.ce_wire_alloc",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2216,
+      "line": 2241,
       "symbol": "ggml_cuda_ar_pipeline_init",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1093,7 +1105,7 @@
     {
       "id": "ar.free.counter_free",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2344,
+      "line": 2369,
       "symbol": "ggml_cuda_ar_pipeline_free",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1105,7 +1117,7 @@
     {
       "id": "ar.free.pace_dev_free",
       "file": "ggml/src/ggml-cuda/allreduce.cu",
-      "line": 2383,
+      "line": 2408,
       "symbol": "ggml_cuda_ar_pipeline_free",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1206,7 +1218,7 @@
     {
       "id": "common.outer_exec.dtor_destroy",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 1711,
+      "line": 1712,
       "symbol": "~ggml_cuda_outer_exec",
       "api": "cudaGraphExecDestroy",
       "op": "graph_exec_destroy",
@@ -1219,7 +1231,7 @@
     {
       "id": "common.retired_inner_exec.destroy",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 1738,
+      "line": 1739,
       "symbol": "ggml_cuda_retired_inner_exec::destroy_handles",
       "api": "cudaGraphExecDestroy",
       "op": "graph_exec_destroy",
@@ -1232,7 +1244,7 @@
     {
       "id": "common.inner_graph.dtor_destroy",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 1761,
+      "line": 1762,
       "symbol": "~ggml_cuda_graph",
       "api": "cudaGraphExecDestroy",
       "op": "graph_exec_destroy",
@@ -1245,7 +1257,7 @@
     {
       "id": "common.pq2_counters.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2054,
+      "line": 2055,
       "symbol": "ggml_cuda_pq2_tile_counters::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1257,7 +1269,7 @@
     {
       "id": "common.pq2_counters.free",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2061,
+      "line": 2062,
       "symbol": "ggml_cuda_pq2_tile_counters::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1269,7 +1281,7 @@
     {
       "id": "common.hc_tickets.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2078,
+      "line": 2079,
       "symbol": "ggml_cuda_hc_front_tickets::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1281,7 +1293,7 @@
     {
       "id": "common.hc_tickets.free",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2085,
+      "line": 2086,
       "symbol": "ggml_cuda_hc_front_tickets::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1293,7 +1305,7 @@
     {
       "id": "common.route_stats.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2099,
+      "line": 2100,
       "symbol": "ggml_cuda_route_stats::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1306,7 +1318,7 @@
     {
       "id": "common.mmq_log.head_alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2158,
+      "line": 2159,
       "symbol": "ggml_cuda_mmq_route_log::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1319,7 +1331,7 @@
     {
       "id": "common.mmq_log.records_alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2160,
+      "line": 2159,
       "symbol": "ggml_cuda_mmq_route_log::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1332,7 +1344,7 @@
     {
       "id": "common.mmq_log.hist_alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2163,
+      "line": 2164,
       "symbol": "ggml_cuda_mmq_route_log::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1345,7 +1357,7 @@
     {
       "id": "common.l2_stop.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2192,
+      "line": 2193,
       "symbol": "ggml_cuda_l2_issue_stop::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1357,7 +1369,7 @@
     {
       "id": "common.l2_stop.free",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2199,
+      "line": 2200,
       "symbol": "ggml_cuda_l2_issue_stop::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1369,7 +1381,7 @@
     {
       "id": "common.arrival_counters.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2222,
+      "line": 2223,
       "symbol": "ggml_cuda_arrival_counters::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1381,7 +1393,7 @@
     {
       "id": "common.arrival_counters.free",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2232,
+      "line": 2233,
       "symbol": "ggml_cuda_arrival_counters::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1393,7 +1405,7 @@
     {
       "id": "common.fattn_kv_live.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2428,
+      "line": 2429,
       "symbol": "ggml_cuda_fattn_kv_live_context::fill",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1406,7 +1418,7 @@
     {
       "id": "common.fattn_kv_live.free_stale",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2438,
+      "line": 2439,
       "symbol": "ggml_cuda_fattn_kv_live_context::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1419,7 +1431,7 @@
     {
       "id": "common.fattn_kv_live.free_cur",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2442,
+      "line": 2443,
       "symbol": "ggml_cuda_fattn_kv_live_context::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1431,7 +1443,7 @@
     {
       "id": "common.ssm_conv_slots.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2542,
+      "line": 2543,
       "symbol": "ggml_cuda_ssm_conv_ab_slots::ensure",
       "api": "cudaMalloc",
       "op": "dev_alloc",
@@ -1443,7 +1455,7 @@
     {
       "id": "common.ssm_conv_slots.free",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 2549,
+      "line": 2550,
       "symbol": "ggml_cuda_ssm_conv_ab_slots::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1455,7 +1467,7 @@
     {
       "id": "common.async_batch_stage.free_host",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3191,
+      "line": 3192,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaFreeHost",
       "op": "pin_free",
@@ -1467,7 +1479,7 @@
     {
       "id": "common.async_batch_stage.free_dev",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3197,
+      "line": 3198,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1479,7 +1491,7 @@
     {
       "id": "common.cublas_ws.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3253,
+      "line": 3254,
       "symbol": "ggml_backend_cuda_context::cublas_handle",
       "api": "cudaMalloc",
       "op": "dev_alloc",
