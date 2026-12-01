@@ -10008,6 +10008,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const auto cuda_tensor_ok = [](const ggml_tensor * t) {
             return t && t->data && t->buffer && ggml_backend_buffer_is_cuda(t->buffer);
         };
+        // SIGLU reads one dense gate row per token; a projection view can have padding between rows.
+        const auto gate_rows_ok = [](const ggml_tensor * g) {
+            return ggml_is_contiguous_1(g) && g->nb[1] % sizeof(float) == 0;
+        };
         const auto wo_ok = [&](const ggml_tensor * wo, const ggml_tensor * glu, int64_t ncols) {
             if (!wo || wo->op != GGML_OP_MUL_MAT || !(wo->flags & GGML_TENSOR_FLAG_COMPUTE) ||
                     !wo->src[0] || wo->src[1] != glu ||
@@ -10052,7 +10056,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
                 x->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
                 glu->type == GGML_TYPE_F32 && wo->type == GGML_TYPE_F32 &&
-                ggml_is_contiguous(x) && ggml_is_contiguous(gate) && ggml_is_contiguous(glu) && ggml_is_contiguous(wo) &&
+                ggml_is_contiguous(x) && gate_rows_ok(gate) && ggml_is_contiguous(glu) && ggml_is_contiguous(wo) &&
                 ggml_are_same_shape(gate, glu);
 
             const bool bad_pad = ggml_backend_buffer_get_usage(wo->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
@@ -10107,14 +10111,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ggml_nelements(node) == C * tokens &&
                 x->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
                 reshape->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
-                ggml_is_contiguous(x) && ggml_is_contiguous(gate) &&
+                ggml_is_contiguous(x) && gate_rows_ok(gate) &&
                 ggml_is_contiguous(reshape) && ggml_is_contiguous(glu) &&
                 cuda_tensor_ok(x) && cuda_tensor_ok(gate) && cuda_tensor_ok(glu);
 
             if (shapes_ok) {
                 const bool glu_alias_ok =
                     (!ggml_cuda_spans_overlap(glu, x)    || glu->data == x->data) &&
-                    (!ggml_cuda_spans_overlap(glu, gate) || glu->data == gate->data);
+                    (!ggml_cuda_spans_overlap(glu, gate) || (glu->data == gate->data && ggml_is_contiguous(gate)));
                 const ggml_tensor * glu_staged = glu->data == x->data ? x : (glu->data == gate->data ? gate : nullptr);
 
                 if (i + 3 < cgraph->n_nodes && wo_ok(cgraph->nodes[i + 3], glu, C)) {
@@ -10182,7 +10186,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 glu->ne[2] == 1 && glu->ne[3] == 1 &&
                 ggml_are_same_shape(gate, glu) && ggml_are_same_shape(up, glu) &&
                 gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
-                ggml_is_contiguous(gate) && ggml_is_contiguous(up) && ggml_is_contiguous(glu) &&
+                gate_rows_ok(gate) && ggml_is_contiguous(up) && ggml_is_contiguous(glu) &&
                 cuda_tensor_ok(gate) && cuda_tensor_ok(up) && cuda_tensor_ok(glu) &&
                 wo_ok(wo, glu, C);
 
@@ -10193,7 +10197,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 if ((use_mmq_few || use_mmvq) && !ggml_cuda_spans_overlap(wo, wo->src[0])) {
                     const bool glu_alias_ok =
                         (!ggml_cuda_spans_overlap(glu, up)   || glu->data == up->data) &&
-                        (!ggml_cuda_spans_overlap(glu, gate) || glu->data == gate->data);
+                        (!ggml_cuda_spans_overlap(glu, gate) || (glu->data == gate->data && ggml_is_contiguous(gate)));
                     const ggml_tensor * glu_staged = glu->data == up->data ? up : (glu->data == gate->data ? gate : nullptr);
 
                     const int out2[] = { i, i + 1 };

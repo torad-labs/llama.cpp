@@ -479,6 +479,25 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const size_t n_cache_digits = cache_digits.size();
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+    if (ud->model->arch == LLM_ARCH_INKLING2 && has_layer && block.substr(0, 11) == "attn_stack_") {
+        const auto il = std::stoul(std::string(tensor_name.substr(4, layer_end - 4)));
+        const auto & model = static_cast<const llama_model_inkling2 &>(*ud->model);
+        for (const auto & stack : model.attn_stacks.at(il)) {
+            if (tensor_name != stack.weight->name) { continue; }
+            ggml_backend_meta_split_state result = {GGML_BACKEND_SPLIT_AXIS_1, {}, {}, 0};
+            const auto parts = model.layers[il].attn_projections();
+            for (size_t i = 0; i < parts.size(); ++i) {
+                if (!(stack.members & (1u << i))) { continue; }
+                const auto split = llama_meta_device_get_split_state(parts[i], userdata);
+                GGML_ASSERT(split.axis == result.axis && split.n_segments == 1 && split.nr[0] == 1);
+                const size_t s = result.n_segments++;
+                result.nr[s] = 1;
+                std::copy_n(split.ne, ud->n_devices, result.ne + s*ud->n_devices);
+            }
+            return result;
+        }
+        GGML_ABORT("unknown projection stack %s", tensor->name);
+    }
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
     const bool is_glm5next = ud->model->arch == LLM_ARCH_GLM5NEXT;
 
@@ -2429,6 +2448,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         std::vector<ggml_backend_buffer_ptr> bufs;
 
+        std::vector<ggml_tensor *> packed_order;
+        if (arch == LLM_ARCH_INKLING2 && is_default_buft && !ctx_key.lazy &&
+                (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) &&
+                !buffer_from_host_ptr_supported && split_mode != LLAMA_SPLIT_MODE_ROW && split_mode != LLAMA_SPLIT_MODE_DATA &&
+                !ggml_env_switch("LLAMA_INKLING2_STACK_PROJ_LEGACY")) {
+            packed_order = static_cast<llama_model_inkling2 *>(this)->pack_projections(ml, ctx);
+        }
+
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
@@ -2461,7 +2488,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
-                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                buf = packed_order.empty() ? ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft) :
+                        ggml_backend_buft_alloc_buffer_n(buft, packed_order.data(), packed_order.size());
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));

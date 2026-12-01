@@ -19,6 +19,7 @@
 #include "../src/llama-memory-hybrid-iswa.h"
 #include "../src/llama-memory-recurrent.h"
 #include "../src/llama-model.h"
+#include "../src/llama-ext.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -272,6 +273,31 @@ bool test_split(ggml_backend_dev_t gpu, size_t n_ranks, const std::vector<float>
             return false;
         }
     }
+    auto * graph = llama_graph_reserve(ctx.get(), 184, 1, 184);
+    uint32_t stacks = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const auto * node = ggml_graph_node(graph, i);
+        if (node->op != GGML_OP_MUL_MAT || !strstr(node->src[0]->name, ".attn_stack_")) { continue; }
+        const auto * w = node->src[0];
+        const uint32_t il = std::stoul(w->name + 4);
+        auto ud_copy = ud;
+        const auto split = llama_meta_device_get_split_state(w, &ud_copy);
+        const auto & l = model->layers[il];
+        std::vector<const ggml_tensor *> parts = {l.wq, l.wqkv_gate, l.attn_rel, l.attn_sink_proj};
+        if (model->hparams.is_swa(il)) { parts.insert(parts.end(), {l.wk, l.wv}); }
+        parts.erase(std::remove_if(parts.begin(), parts.end(), [w](const ggml_tensor * p) { return p->view_src != w; }), parts.end());
+        ok = ok && parts.size() >= 2 && split.axis == GGML_BACKEND_SPLIT_AXIS_1 && split.n_segments == parts.size();
+        for (size_t s = 0; ok && s < parts.size(); ++s) {
+            const auto orig = llama_meta_device_get_split_state(parts[s], &ud_copy);
+            for (size_t r = 0; r < n_ranks; ++r) { ok = ok && split.ne[s*n_ranks + r] == orig.ne[r]; }
+        }
+        ++stacks;
+    }
+    if (!ok || stacks != 2*n_layer) {
+        fprintf(stderr, "FAIL inkling2: %u stacked products; expected %u with the original head splits\n", stacks, 2*n_layer);
+        return false;
+    }
+
     const auto layer_of = [](const std::string & name) {
         std::smatch m;
         static const std::regex layer("blk\\.(\\d+)\\..*|cache_[a-z]+_l(\\d+)");

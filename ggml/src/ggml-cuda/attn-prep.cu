@@ -67,20 +67,21 @@ __device__ __forceinline__ float attn_prep_factor(const bool clip, const float s
 // NORM_CLIP -> MUL(tau)? -> reshape -> MUL_MAT(hadamard hint).
 template <int N, bool do_fwht>
 static __global__ void attn_prep_clip_fwht_f32(const float * x, const float * scale, const float * tau,
-        const int64_t st2, float * dst, const int ne1, const int64_t rows, const float threshold, const float eps) {
+        const int64_t st2, const int64_t token_stride, float * dst, const int ne1, const int64_t rows, const float threshold, const float eps) {
     constexpr int NT = N >= 32 ? 32 : 16;
     constexpr int NE = N/NT;
     ggml_cuda_pdl_sync();
 
-    const int64_t r = int64_t(blockIdx.x)*blockDim.y + threadIdx.y;
+    const int r = blockIdx.x*blockDim.y + threadIdx.y;
     if (r >= rows) {
         return;
     }
 
-    // x is a contiguous [N, ne1, ne2]: its flat row order enumerates the head i1 = r % ne1 fastest
-    const float * xr = x + r*N;
-    const float * sr = scale ? scale + (r % ne1)*N : nullptr;
-    const float   tr = tau ? tau[(r/ne1)*st2] : 1.0f;
+    // Heads are adjacent; the next token can start past sibling projections in the stack.
+    const int token = r/ne1, head = r%ne1;
+    const float * xr = x + token*token_stride + head*N;
+    const float * sr = scale ? scale + head*N : nullptr;
+    const float   tr = tau ? tau[token*st2] : 1.0f;
 
     float reg[NE];
     float sum = 0.0f;
@@ -114,7 +115,7 @@ bool ggml_cuda_op_attn_prep_clip_fwht(ggml_backend_cuda_context & ctx, const ggm
     const ggml_tensor * a     = norm->src[0];
     const ggml_tensor * scale = norm->src[1];
 
-    if (!a || !mm || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) || a->nb[0] != sizeof(float) ||
+    if (!a || !mm || a->type != GGML_TYPE_F32 || !ggml_is_contiguous_to_2(a) || a->nb[2] % sizeof(float) != 0 ||
             a->ne[3] != 1 || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
             (do_fwht && !ggml_cuda_op_mul_mat_use_fwht(mm))) {
         return false;
@@ -160,7 +161,7 @@ bool ggml_cuda_op_attn_prep_clip_fwht(ggml_backend_cuda_context & ctx, const ggm
         constexpr int W = decltype(width)::value;
         auto kernel = do_fwht ? attn_prep_clip_fwht_f32<W, true> : attn_prep_clip_fwht_f32<W, false>;
         ggml_cuda_kernel_launch(kernel, params, (const float *) a->data,
-            scale ? (const float *) scale->data : nullptr, tau_d, st2, (float *) mm->data,
+            scale ? (const float *) scale->data : nullptr, tau_d, st2, int64_t(a->nb[2]/sizeof(float)), (float *) mm->data,
             (int) a->ne[1], rows, threshold, eps);
     };
     switch (n) {
@@ -174,7 +175,7 @@ bool ggml_cuda_op_attn_prep_clip_fwht(ggml_backend_cuda_context & ctx, const ggm
 // D1: clip and scale each row in the block's tile, then reuse each bias load across those rows.
 template<int ROW_TILE, int DOT_LANES, bool VEC4>
 static __global__ void attn_prep_rel_table_f32(const float * x, const float * scale, const float * tau,
-        const int64_t st2, const float * bias, float * table, const int ne1, const int nrel,
+        const int64_t st2, const int64_t token_stride, const float * bias, float * table, const int ne1, const int nrel,
         const int rows, const int extent, const int extent_tile, const float threshold, const float eps) {
     constexpr int WARPS = 4;
     constexpr int DOT_GROUPS = WARPS*WARP_SIZE/DOT_LANES;
@@ -189,7 +190,7 @@ static __global__ void attn_prep_rel_table_f32(const float * x, const float * sc
         float factor = 0.0f;
         if (r < rows) {
             const int token = r/ne1;
-            const float * xr = x + r*nrel;
+            const float * xr = x + token*token_stride + (r - token*ne1)*nrel;
             const float * sr = scale + (r - token*ne1)*nrel;
             float sum = 0.0f;
 #pragma unroll
@@ -253,7 +254,7 @@ static __global__ void attn_prep_rel_table_f32(const float * x, const float * sc
 // One lane owns an extent column. Each warp writes a contiguous span for every staged row.
 template<int ROW_TILE, bool VEC4>
 static __global__ void attn_prep_rel_table_n16_f32(const float * x, const float * scale, const float * tau,
-        const int64_t st2, const float * bias, float * table, const int ne1,
+        const int64_t st2, const int64_t token_stride, const float * bias, float * table, const int ne1,
         const int rows, const int extent, const int extent_tile, const float threshold, const float eps) {
     constexpr int NREL = 16;
     constexpr int VEC = NREL/4;
@@ -270,7 +271,7 @@ static __global__ void attn_prep_rel_table_n16_f32(const float * x, const float 
         int token = 0;
         if (r < rows) {
             token = r/ne1;
-            const float * xr = x + r*NREL + 4*j;
+            const float * xr = x + token*token_stride + (r - token*ne1)*NREL + 4*j;
             const float * sr = scale + (r - token*ne1)*NREL + 4*j;
             v = make_float4(xr[0]*sr[0], xr[1]*sr[1], xr[2]*sr[2], xr[3]*sr[3]);
         }
@@ -318,14 +319,14 @@ bool ggml_cuda_op_attn_prep_rel_table(ggml_backend_cuda_context & ctx, const ggm
     const ggml_tensor * a     = norm->src[0];
     const ggml_tensor * scale = norm->src[1];
 
-    if (!a || !table || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a) || a->nb[0] != sizeof(float) ||
+    if (!a || !table || a->type != GGML_TYPE_F32 || !ggml_is_contiguous_to_2(a) || a->nb[2] % sizeof(float) != 0 ||
             a->ne[3] != 1 || table->type != GGML_TYPE_F32 || !ggml_is_contiguous(table)) {
         return false;
     }
     // the matmul reads a real weight: [n_rel, extent], f32, contiguous, its columns the table's rows
     const ggml_tensor * bias = table->src[0];
     if (!bias || !bias->data || bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) ||
-            bias->ne[0] != a->ne[0]) {
+            !ggml_is_matrix(bias) || bias->ne[0] != a->ne[0]) {
         return false;
     }
     const int64_t nrel = a->ne[0];
@@ -369,7 +370,7 @@ bool ggml_cuda_op_attn_prep_rel_table(ggml_backend_cuda_context & ctx, const ggm
         const dim3 block(std::max(WARP_SIZE, extent_tile));
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
         auto kernel = vec4 ? attn_prep_rel_table_n16_f32<ROW_TILE, true> : attn_prep_rel_table_n16_f32<ROW_TILE, false>;
-        ggml_cuda_kernel_launch(kernel, params, (const float *) a->data, (const float *) scale->data, tau_d, st2,
+        ggml_cuda_kernel_launch(kernel, params, (const float *) a->data, (const float *) scale->data, tau_d, st2, int64_t(a->nb[2]/sizeof(float)),
             (const float *) bias->data, (float *) table->data, (int) a->ne[1], (int) rows, (int) bias->ne[1],
             extent_tile, threshold, eps);
         return true;
@@ -383,7 +384,7 @@ bool ggml_cuda_op_attn_prep_rel_table(ggml_backend_cuda_context & ctx, const ggm
         const ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
         auto kernel = vec4 ? attn_prep_rel_table_f32<R, L, true> : attn_prep_rel_table_f32<R, L, false>;
         ggml_cuda_kernel_launch(kernel, params, (const float *) a->data,
-            (const float *) scale->data, tau_d, st2, (const float *) bias->data,
+            (const float *) scale->data, tau_d, st2, int64_t(a->nb[2]/sizeof(float)), (const float *) bias->data,
             (float *) table->data, (int) a->ne[1], (int) nrel, (int) rows, (int) bias->ne[1], extent_tile, threshold, eps);
     };
     // Use narrow extent tiles when row tiles alone cannot fill the GPU.

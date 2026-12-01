@@ -696,6 +696,9 @@ struct llama_layer {
     struct ggml_tensor * mudd_up_b        = nullptr;
 
     // inkling2
+    std::array<ggml_tensor *, 6> attn_projections() const {
+        return { wq, wqkv_gate, attn_rel, attn_sink_proj, wk, wv };
+    }
     struct ggml_tensor * attn_rel         = nullptr;
     struct ggml_tensor * attn_rel_bias    = nullptr;
     struct ggml_tensor * attn_q_clip      = nullptr;

@@ -5843,7 +5843,10 @@ struct test_attn_prep_clip_fwht : public test_case {
     const int nt;       // tokens
     const bool tau;     // the full-attention layers' mul
 
-    test_attn_prep_clip_fwht(int n, int nh, int nt, bool tau) : n(n), nh(nh), nt(nt), tau(tau) {}
+    const bool stacked;
+
+    test_attn_prep_clip_fwht(int n, int nh, int nt, bool tau, bool stacked = false)
+        : n(n), nh(nh), nt(nt), tau(tau), stacked(stacked) {}
 
         std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5851,7 +5854,7 @@ struct test_attn_prep_clip_fwht : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n, nh, nt, tau);
+        return VARS_TO_STR5(n, nh, nt, tau, stacked);
     }
 
     double max_nmse_err() override {
@@ -5861,12 +5864,13 @@ struct test_attn_prep_clip_fwht : public test_case {
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh*n, nt);
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh*n + (stacked ? 11 : 0), nt);
         ggml_set_name(x, "x");
         ggml_tensor * scale = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nh);
         ggml_set_name(scale, "scale");
 
-        ggml_tensor * cur = ggml_norm_clip(ctx, ggml_reshape_3d(ctx, x, n, nh, nt), scale, 1.5f, 1e-6f);
+        x = ggml_view_3d(ctx, x, n, nh, nt, n*sizeof(float), x->nb[1], stacked ? 3*sizeof(float) : 0);
+        ggml_tensor * cur = ggml_norm_clip(ctx, x, scale, 1.5f, 1e-6f);
         if (tau) {
             ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, nt);
             ggml_set_name(t, "tau");
@@ -5883,9 +5887,43 @@ struct test_attn_prep_clip_fwht : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "rot") == 0) {
                 test_init_hadamard(t);
-            } else {
+            } else if (t->op == GGML_OP_NONE) {
                 init_tensor_uniform(t);
             }
+        }
+    }
+};
+
+// A gate carved out of a projection stack: its token stride is not the width of the dense result.
+struct test_attn_stacked_gate : public test_case {
+    const int rot, nt, width;
+    const bool wo;
+    test_attn_stacked_gate(int rot, int nt, bool wo, int width = 512) : rot(rot), nt(nt), width(width), wo(wo) {}
+    std::string op_desc(ggml_tensor *) override { return "ATTN_STACKED_GATE"; }
+    std::string vars() override { return VARS_TO_STR4(rot, nt, wo, width); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return wo ? 2e-4 : 1e-8; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*width + 7, nt);
+        auto * gate = ggml_view_2d(ctx, base, width, nt, base->nb[1], width*sizeof(float));
+        auto * up = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, nt);
+        if (rot) {
+            auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot, rot);
+            ggml_set_name(weight, "rot");
+            up = ggml_mul_mat(ctx, weight, ggml_reshape_2d(ctx, up, rot, width/rot*nt));
+            ggml_mul_mat_set_hint(up, GGML_HINT_SRC0_IS_HADAMARD);
+            up = ggml_reshape_2d(ctx, up, width, nt);
+        }
+        auto * glu = ggml_siglu_split(ctx, gate, up);
+        return wo ? ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, width, 256), glu) : glu;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) { continue; }
+            if (strcmp(t->name, "rot") == 0) { test_init_hadamard(t); }
+            else { init_tensor_uniform(t); }
         }
     }
 };
@@ -5965,9 +6003,12 @@ struct test_attn_prep_rel_table : public test_case {
     const int extent;
     const bool scaled;
     const bool misaligned;
+    const bool stacked;
+    const bool batched_bias;
 
-    test_attn_prep_rel_table(int nrel, int nh, int nt, bool tau, int extent = 64, bool scaled = true, bool misaligned = false)
-        : nrel(nrel), nh(nh), nt(nt), tau(tau), extent(extent), scaled(scaled), misaligned(misaligned) {}
+    test_attn_prep_rel_table(int nrel, int nh, int nt, bool tau, int extent = 64, bool scaled = true, bool misaligned = false,
+                             bool stacked = false, bool batched_bias = false)
+        : nrel(nrel), nh(nh), nt(nt), tau(tau), extent(extent), scaled(scaled), misaligned(misaligned), stacked(stacked), batched_bias(batched_bias) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5975,21 +6016,22 @@ struct test_attn_prep_rel_table : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(nrel, nh, nt, tau, extent, scaled, misaligned);
+        return VARS_TO_STR8(nrel, nh, nt, tau, extent, scaled, misaligned, stacked) + "," + VAR_TO_STR(batched_bias);
     }
 
     double max_abs_err() override { return 1e-5; }
     bool run_whole_graph() override { return true; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nrel, nh, nt);
+        ggml_tensor * base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrel*nh + (stacked ? 13 : 0), nt);
+        ggml_tensor * x = ggml_view_3d(ctx, base, nrel, nh, nt, nrel*sizeof(float), base->nb[1], stacked ? sizeof(float) : 0);
         ggml_tensor * scale = scaled ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrel, nh) : nullptr;
         ggml_tensor * cur = ggml_norm_clip(ctx, x, scale, 1.5f, 1e-6f);
         if (tau) {
             ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, nt);
             cur = ggml_mul(ctx, cur, t);
         }
-        ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nrel, extent + misaligned);
+        ggml_tensor * bias = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nrel, extent + misaligned, batched_bias ? nt : 1);
         if (misaligned) {
             bias = ggml_view_2d(ctx, bias, nrel, extent, bias->nb[1], sizeof(float));
         }
@@ -16529,6 +16571,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int nt = 1; nt <= 8; ++nt) {
         test_cases.emplace_back(new test_attn_prep_clip_fwht(128, 24, nt, false));
         test_cases.emplace_back(new test_attn_prep_rel_table(64, 23, nt, true));
+    }
+    test_cases.emplace_back(new test_attn_stacked_gate(512, 2, true));
+    test_cases.emplace_back(new test_attn_stacked_gate(128, 2, true));
+    test_cases.emplace_back(new test_attn_stacked_gate(0, 23, true, 2048));
+    test_cases.emplace_back(new test_attn_stacked_gate(64, 23, true, 2048));
+    test_cases.emplace_back(new test_attn_stacked_gate(128, 184, false));
+    test_cases.emplace_back(new test_attn_prep_clip_fwht(128, 12, 23, true, true));
+    test_cases.emplace_back(new test_attn_prep_rel_table(16, 12, 2, false, 33, true, false, true, true));
+    for (int width : {16, 17}) {
+        test_cases.emplace_back(new test_attn_prep_rel_table(width, 12, 184, true, 33, true, false, true));
     }
     test_cases.emplace_back(new test_attn_prep_clip_fwht(16, 7, 1, true));
     test_cases.emplace_back(new test_attn_prep_clip_fwht(16, 5, 6, false));

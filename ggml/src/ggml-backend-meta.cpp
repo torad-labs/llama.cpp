@@ -1680,13 +1680,17 @@ static bool ggml_backend_meta_owns_rows(const ggml_tensor * tensor) {
 static bool ggml_backend_meta_slice_view(const ggml_tensor * tensor, const ggml_backend_meta_split_state & source,
         size_t n_devices, bool owns_rows, ggml_backend_meta_view_layout & layout) {
     const ggml_tensor * root = ggml_backend_meta_view_base(tensor);
+    // A named weight can be a storage view of one segment without being a graph operation.
+    const bool packed_matrix = tensor->op == GGML_OP_NONE && root && root == tensor->view_src &&
+        root->op == GGML_OP_NONE && source.n_segments > 1 && source.axis == GGML_BACKEND_SPLIT_AXIS_1 &&
+        ggml_is_matrix(root) && ggml_is_matrix(tensor) && root->ne[0] == tensor->ne[0];
     // A weight the callback splits in one segment also holds a contiguous run a device along the split axis (the rows of
     // a head that a model reads fewer of than it stores, as Inkling 2's padded vocabulary)
     const bool weight_run = root != nullptr && root->view_src == nullptr && root->buffer != nullptr &&
         ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         source.n_segments == 1 && source.nr[0] == 1;
-    if (tensor->op != GGML_OP_VIEW || root == nullptr || !ggml_is_contiguous(root) ||
-            source.axis < 0 || source.axis >= GGML_MAX_DIMS || !(owns_rows || weight_run)) {
+    if ((tensor->op != GGML_OP_VIEW && !packed_matrix) || root == nullptr || !ggml_is_contiguous(root) ||
+            source.axis < 0 || source.axis >= GGML_MAX_DIMS || !(owns_rows || weight_run || packed_matrix)) {
         return false;
     }
     for (int d = source.axis + 1; d < GGML_MAX_DIMS; ++d) { if (root->ne[d] != 1) { return false; } }
@@ -1705,8 +1709,8 @@ static bool ggml_backend_meta_slice_view(const ggml_tensor * tensor, const ggml_
             const size_t segment_end = segment_begin + source.nr[s]*group_bytes;
             if (group_bytes && begin >= segment_begin && end <= segment_end &&
                     (begin - segment_begin) % group_bytes == 0 && (end - begin) % group_bytes == 0) {
-                int axis = ggml_n_dims(tensor) - 1;
-                while (axis > 0 && tensor->nb[axis] >= group_bytes) { --axis; }
+                int axis = packed_matrix ? 1 : ggml_n_dims(tensor) - 1;
+                while (!packed_matrix && axis > 0 && tensor->nb[axis] >= group_bytes) { --axis; }
                 if (tensor->nb[axis]*tensor->ne[axis] != group_bytes) { return false; }
                 layout.split.axis = ggml_backend_meta_split_axis(axis);
                 for (size_t j = 0; j < n_devices; ++j) {
@@ -2346,7 +2350,7 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
             std::fill_n(bank.ne, n_bufs, tensor->ne[axis]/(n_bufs*repeat));
             return bank;
         }
-        if (tensor->op == GGML_OP_VIEW && tensor->view_src != nullptr && !ggml_backend_meta_has_stream_view(tensor->src[0])) {
+        if ((tensor->op == GGML_OP_VIEW || tensor->op == GGML_OP_NONE) && tensor->view_src != nullptr && !ggml_backend_meta_has_stream_view(tensor->src[0])) {
             ggml_backend_meta_view_layout layout;
             const auto * root = ggml_backend_meta_view_base(tensor);
             const auto root_split = ggml_backend_meta_cached_split(root, true).first;
@@ -2816,36 +2820,32 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
         memcpy(cached.second, tensor, sizeof(cached.second));
     }
     if (buf_ctx->debug > 0) {
+        const auto describe = [&](const ggml_backend_meta_split_state & s) {
+            std::string rows;
+            for (size_t seg = 0; seg < s.n_segments; ++seg) {
+                for (size_t rank = 0; rank < n_bufs; ++rank) {
+                    if (seg || rank) {
+                        rows += rank ? ", " : "; ";
+                    }
+                    rows += std::to_string(s.ne[seg*n_bufs + rank]) + "x" + std::to_string(s.nr[seg]);
+                }
+            }
+            return rows;
+        };
         std::string srcs_info;
-        for (size_t i = 0; i < GGML_MAX_SRC; i++) {
-            if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+        for (const auto * src : tensor->src) {
+            if (!src || src == tensor) {
                 continue;
             }
             if (!srcs_info.empty()) {
                 srcs_info += ", ";
             }
-            const ggml_backend_meta_split_state split_state =
-                    ggml_backend_meta_cached_split(tensor->src[i], true).first;
-            GGML_ASSERT(split_state.n_segments == 1);
-            const char * axis_name = ggml_backend_meta_split_axis_name(split_state.axis);
-            std::string ne_info;
-            for (size_t j = 0; j < n_bufs; j++) {
-                if (!ne_info.empty()) {
-                    ne_info += ", ";
-                }
-                ne_info += std::to_string(split_state.ne[j]) + "x" + std::to_string(split_state.nr[0]);
-            }
-            srcs_info += std::string(tensor->src[i]->name) + "[" + ggml_op_name(tensor->src[i]->op) + ", " + axis_name + ", {" + ne_info + "}]";
-        }
-        std::string ne_info;
-        for (size_t j = 0; j < n_bufs; j++) {
-            if (!ne_info.empty()) {
-                ne_info += ", ";
-            }
-            ne_info += std::to_string(state.ne[j]) + "x" + std::to_string(state.nr[0]);
+            const auto & s = ggml_backend_meta_cached_split(src, true).first;
+            srcs_info += std::string(src->name) + "[" + ggml_op_name(src->op) + ", " +
+                ggml_backend_meta_split_axis_name(s.axis) + ", {" + describe(s) + "}]";
         }
         GGML_LOG_DEBUG("SPLIT_STATE: {%s} -> %s[%s, %s, {%s}]\n", srcs_info.c_str(), tensor->name, ggml_op_name(tensor->op),
-            ggml_backend_meta_split_axis_name(state.axis), ne_info.c_str());
+            ggml_backend_meta_split_axis_name(state.axis), describe(state).c_str());
     }
 
     const ggml_backend_meta_split_state & ret = cached.first;
@@ -2903,7 +2903,7 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_get_split_state(c
                 if (!source || source == node || (from_callback && !ggml_backend_buffer_is_meta(source->buffer))) { continue; }
                 if (!ggml_backend_meta_find_split(source, true)) { missing = source; break; }
             }
-            if (!missing && node->op == GGML_OP_VIEW && node->view_src && !explicit_layout) {
+            if (!missing && (node->op == GGML_OP_VIEW || node->op == GGML_OP_NONE) && node->view_src && !explicit_layout) {
                 const auto * root = ggml_backend_meta_view_base(node);
                 if (!ggml_backend_meta_find_split(root, true)) { missing = root; }
             }
@@ -3024,7 +3024,7 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
     int64_t expert_offset = 0;
     ggml_backend_meta_view_layout view_layout;
     const bool expert_bank = tensor->op == GGML_OP_VIEW && meta_expert_banks(tensor);
-    const bool sliced_view = tensor->op == GGML_OP_VIEW && !expert_bank && !stream_view && !local_view && tensor->view_src != nullptr &&
+    const bool sliced_view = (tensor->op == GGML_OP_VIEW || tensor->op == GGML_OP_NONE) && !expert_bank && !stream_view && !local_view && tensor->view_src != nullptr &&
         ggml_backend_meta_slice_view(tensor, ggml_backend_meta_get_split_state(ggml_backend_meta_view_base(tensor), true), n_simple_bufs,
             ggml_backend_meta_owns_rows(ggml_backend_meta_view_base(tensor)), view_layout);
 
@@ -3143,7 +3143,7 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
         // TODO: revisit once the graph allocator has been refactored, see https://github.com/ggml-org/llama.cpp/pull/25051#issuecomment-4842873396
         ggml_backend_buffer_t init_buf = simple_buf;
         if (t_ij->view_src != nullptr) {
-            t_ij->data = (char *) t_ij->view_src->data + t_ij->view_offs;
+            t_ij->data = t_ij->view_src->data ? (char *) t_ij->view_src->data + t_ij->view_offs : nullptr;
             // views inherit the source slice's concrete sub-buffer (issue 22197)
             if (tensor->view_src != nullptr && ggml_backend_buffer_is_meta(tensor->view_src->buffer)
                     && t_ij->view_src->buffer != nullptr) {
@@ -4172,8 +4172,8 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         ggml_tensor * t = tensors[i];
         t->buffer = meta_buf;
         ggml_backend_meta_buffer_make_simple_tensors(t, [&](size_t j) { return stc.ctxs[j].get(); }, stc.simple_tensors[t]);
-        if (t->op == GGML_OP_NONE && !t->view_src) {
-            // A leaf's split is independent of assume_sync and fixed by the slices just made.
+        if (t->op == GGML_OP_NONE && (!t->view_src || meta_buf_ctx->permanent_splits.count(t->view_src))) {
+            // A storage leaf, including a segment of another fixed leaf, has the same split for every graph.
             const auto * split = meta_buf_ctx->split_state_cache.find(t, true);
             GGML_ASSERT(split != nullptr);
             meta_buf_ctx->permanent_splits.emplace(t, *split);

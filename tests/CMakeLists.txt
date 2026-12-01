@@ -347,10 +347,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         # kernels
         llama_test(test-llama-archs NAME test-inkling-f32-model ARGS -a inkling2 -s 1234)
         set_tests_properties(test-inkling-f32-model PROPERTIES ENVIRONMENT "GGML_CUDA_F32_FEW=1")
-        # Inkling 2's products of the Q input as one few-row launch against one launch each, bit for bit, on the first
-        # GPU and under a two-rank tensor split on it (GGML_CUDA_MMQ_FEW_GROUP_LEGACY)
+        # One packed product per type and shared input, with independent logits on one device and logical tensor ranks.
         llama_test(test-llama-archs NAME test-inkling-stack-cuda0 ARGS --inkling-stack CUDA0 -s 1234)
         llama_test(test-llama-archs NAME test-inkling-stack-split-cuda0 ARGS --inkling-stack CUDA0,CUDA0 -s 1234)
+        llama_test(test-llama-archs NAME test-inkling-stack-tp4-cuda0 ARGS --inkling-stack CUDA0,CUDA0,CUDA0,CUDA0 -s 1234)
         llama_test(test-llama-archs NAME test-inkling-mask-uploads ARGS --inkling-path mask-uploads -s 1234)
         llama_test(test-llama-archs NAME test-inkling-mask-uploads-legacy ARGS --inkling-path mask-uploads -s 1234)
         set_tests_properties(test-inkling-mask-uploads-legacy PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_RUNS_LEGACY=1")
