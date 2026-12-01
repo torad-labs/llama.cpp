@@ -577,6 +577,38 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
             const bool tile_far = kp_max > INT_MIN && int64_t(qp_min) - int64_t(kp_max) >= n_dist;
             const int  sub      = lane & 3;
 
+            auto apply_bias = [&](auto mask_tag) {
+                constexpr bool masked = decltype(mask_tag)::value;
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int r = p ? r1 : r0;
+                    const int qr = query + (valid_q[p] ? r : 0);
+                    const auto row = table.row(int64_t(qr)*nh + head);
+                    const int qp = valid_q[p] ? q_pos[qr] : 0;
+                    float4 rv[4];
+                    if (row.weights && valid_q[p] && (!masked || !tile_far)) {
+                        row.load_features(rv);
+                    }
+#pragma unroll
+                    for (int k_idx = 0; k_idx < 4; ++k_idx) {
+                        const int col = ((k_idx & 2) << 2) + 2*sub + (k_idx & 1);
+                        const int idx = (k_idx & 2)*2 + 2*p + (k_idx & 1);
+                        bool vis = valid_q[p];
+                        if (masked && vis) {
+                            const int key = cells_sh[m0][col];
+                            vis = key >= 0 && (mask[size_t(qr)*mask_stride + (key >> 4)] & (1u << (key & 15)));
+                        }
+                        if (!vis) {
+                            S.x[idx] = -INFINITY;
+                        } else if (!masked || !tile_far) {
+                            const int64_t dist = int64_t(qp) - kpos_sh[m0][col];
+                            if (uint64_t(dist) < uint64_t(n_dist)) {
+                                S.x[idx] = fmaf(row.at(dist, rv), LOG2E, S.x[idx]);
+                            }
+                        }
+                    }
+                }
+            };
             if (tile_unm && tile_far) {
                 if (!valid_q[0]) {
                     S.x[0] = S.x[1] = S.x[4] = S.x[5] = -INFINITY;
@@ -585,26 +617,7 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
                     S.x[2] = S.x[3] = S.x[6] = S.x[7] = -INFINITY;
                 }
             } else if (tile_unm) {
-                const int qp[2] = {valid_q[0] ? q_pos[query + r0] : 0, valid_q[1] ? q_pos[query + r1] : 0};
-                const auto b0 = table.row(int64_t(query + (valid_q[0] ? r0 : 0))*nh + head);
-                const auto b1 = table.row(int64_t(query + (valid_q[1] ? r1 : 0))*nh + head);
-#pragma unroll
-                for (int k_idx = 0; k_idx < 4; ++k_idx) {
-                    const int col = ((k_idx & 2) << 2) + 2*sub + (k_idx & 1);
-                    const int kp  = kpos_sh[m0][col];
-#pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        const int idx = (k_idx & 2)*2 + 2*p + (k_idx & 1);
-                        if (valid_q[p]) {
-                            const int64_t dist = int64_t(qp[p]) - kp;
-                            if (uint64_t(dist) < uint64_t(n_dist)) {
-                                S.x[idx] = fmaf((p ? b1 : b0)[dist], LOG2E, S.x[idx]);
-                            }
-                        } else {
-                            S.x[idx] = -INFINITY;
-                        }
-                    }
-                }
+                apply_bias(std::false_type{});
             } else if (tile_far && contig16_sh[m0]) {
                 const size_t woff = size_t(cells_sh[m0][0] >> 4);
                 const unsigned mw0 = valid_q[0] ? mask[size_t(query + r0)*mask_stride + woff] : 0u;
@@ -617,30 +630,7 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
                     if (!((mw1 >> col) & 1u)) { S.x[idx0 + 2] = -INFINITY; }
                 }
             } else {
-                const int qp[2] = {valid_q[0] ? q_pos[query + r0] : 0, valid_q[1] ? q_pos[query + r1] : 0};
-                const auto b0 = table.row(int64_t(query + (valid_q[0] ? r0 : 0))*nh + head);
-                const auto b1 = table.row(int64_t(query + (valid_q[1] ? r1 : 0))*nh + head);
-#pragma unroll
-                for (int k_idx = 0; k_idx < 4; ++k_idx) {
-                    const int col = ((k_idx & 2) << 2) + 2*sub + (k_idx & 1);
-                    const int key = cells_sh[m0][col];
-                    const int kp  = tile_far ? 0 : kpos_sh[m0][col];
-#pragma unroll
-                    for (int p = 0; p < 2; ++p) {
-                        const int r = p ? r1 : r0;
-                        const int idx = (k_idx & 2)*2 + 2*p + (k_idx & 1);
-                        const bool vis = valid_q[p] && key >= 0 &&
-                            (mask[size_t(query + r)*mask_stride + (key >> 4)] & (1u << (key & 15)));
-                        if (!vis) {
-                            S.x[idx] = -INFINITY;
-                        } else if (!tile_far) {
-                            const int64_t dist = int64_t(qp[p]) - kp;
-                            if (uint64_t(dist) < uint64_t(n_dist)) {
-                                S.x[idx] = fmaf((p ? b1 : b0)[dist], LOG2E, S.x[idx]);
-                            }
-                        }
-                    }
-                }
+                apply_bias(std::true_type{});
             }
 
             float rescale[2];

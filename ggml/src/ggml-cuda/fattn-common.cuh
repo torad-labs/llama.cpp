@@ -21,10 +21,17 @@
 
 // A materialized row holds one bias per distance. A projected row holds the query's 16 features.
 struct fattn_rel_bias_row {
-    const float * values;
-    const float * weights;
+    const float * __restrict__ values;
+    const float * __restrict__ weights;
 
-    __device__ __forceinline__ float operator[](int d) const {
+    __device__ __forceinline__ void load_features(float4 (&rv)[4]) const {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            rv[i] = ((const float4 *) values)[i];
+        }
+    }
+
+    __device__ __forceinline__ float at(int d, const float4 * __restrict__ rv) const {
         if (!weights) {
             return values[d];
         }
@@ -32,13 +39,17 @@ struct fattn_rel_bias_row {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float4 w = ((const float4 *) weights)[int64_t(d)*4 + i];
-            const float4 r = ((const float4 *) values)[i];
+            const float4 r = rv[i];
             sum = fmaf(w.x, r.x, sum);
             sum = fmaf(w.y, r.y, sum);
             sum = fmaf(w.z, r.z, sum);
             sum = fmaf(w.w, r.w, sum);
         }
         return sum;
+    }
+
+    __device__ __forceinline__ float operator[](int d) const {
+        return at(d, (const float4 *) values);
     }
 };
 

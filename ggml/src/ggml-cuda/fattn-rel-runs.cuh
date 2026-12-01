@@ -430,14 +430,21 @@ static __device__ __forceinline__ ggml_cuda_mma::tile<8, 8, half2> fattn_rel_run
         }
         near = __any_sync(0xffffffff, near);
 #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const int p = l%2;
+        for (int p = 0; p < 2; ++p) {
             if (near) {
-                const float b = distance[l] >= 0 && distance[l] < n_dist ? bias_row[p][distance[l]] : 0.0f;
-                const float b_eff = shift ? __half2float(__float2half(b - sink[p])) : b;
-                bias[l] = use_log2 ? b_eff*LOG2E : b_eff;
+                const auto row = bias_row[p];
+                float4 rv[4];
+                if (row.weights && use_head[p]) {
+                    row.load_features(rv);
+                }
+#pragma unroll
+                for (int l = p; l < 4; l += 2) {
+                    const float b = distance[l] < n_dist ? row.at(distance[l], rv) : 0.0f;
+                    const float b_eff = shift ? __half2float(__float2half(b - sink[p])) : b;
+                    bias[l] = use_log2 ? b_eff*LOG2E : b_eff;
+                }
             } else {
-                bias[l] = far[p];
+                bias[p] = bias[p + 2] = far[p];
             }
         }
     }
