@@ -304,6 +304,8 @@ def run(args):
         space.pop("--draft-sampling", None)
     if args.knob:
         space = {name: values.split(",") for name, _, values in (knob.rpartition("=") for knob in args.knob)}
+    if getattr(args, "draft_sampling", None) is not None and "--draft-sampling" in space:
+        raise ValueError("conflicting --draft-sampling and --knob=--draft-sampling")
     if args.baseline:
         space = {}
     base = ["--profile", args.profile, "--server", str(args.server), "--port", str(args.port), "--tuned", str(args.tuned)]

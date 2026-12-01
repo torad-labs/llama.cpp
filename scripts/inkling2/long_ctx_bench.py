@@ -690,8 +690,12 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
     r0 = [None] * n
     m0_before = scrape_spec_metrics(args.url)
     t0_start = time.monotonic()
+    seed_t0 = None
+    wave_b_t0 = None
+    wave_t0 = None
     if shared_k > 0 and n > 1:
         print(f"=== Turn 0a: seed shared ~{shared_k}K prefix on session 0 ===", flush=True)
+        seed_t0 = time.monotonic()
         r0[0] = stream_chat(
             args.url, args.model, convs[0], args.turn0_tokens,
             temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
@@ -699,6 +703,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
         )
         print(f"Seed sess0: wall={r0[0]['wall_s']}s ctx={r0[0]['total_ctx_n']} prompt={r0[0]['prompt_n']} cache={r0[0]['cache_n']} stream={r0[0]['stream_tok_s']} tok/s", flush=True)
         print(f"=== Turn 0b: wave remaining {n - 1} sessions (prefix-copy + unique ~{unique_k}K) ===", flush=True)
+        wave_b_t0 = time.monotonic()
         _, rest = run_wave(
             args.url, args.model, convs[1:], args.turn0_tokens,
             temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
@@ -708,6 +713,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             r0[idx] = res
     else:
         print(f"=== Turn 0: cold prefill c={n} (total ~{shared_k + unique_k}K, shared ~{shared_k}K + unique ~{unique_k}K) ===", flush=True)
+        wave_t0 = time.monotonic()
         _, r0 = run_wave(
             args.url, args.model, convs, args.turn0_tokens,
             temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
@@ -733,19 +739,33 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
         else (0.0 if not ok0 else None)
     )
     if not ok0:
+        prefill_span_s = 0.0
         agg_prefill_0 = 0.0
-    elif tot_p0 is not None and all(x.get("_prompt_ms") is not None and x["_prompt_ms"] > 0 for x in ok0):
-        if shared_k > 0 and n > 1:
-            # Turn 0a (session 0) runs before Turn 0b (sessions 1..n-1), so sum their prefill spans.
-            span_a_ms = r0[0]["_prompt_ms"] if r0[0]["completed"] else 0.0
-            ok0_b = [x for x in r0[1:] if x["completed"]]
-            span_b_ms = max(x["_prompt_ms"] for x in ok0_b) if ok0_b else 0.0
-            prefill_span_ms = span_a_ms + span_b_ms
-        else:
-            prefill_span_ms = max(x["_prompt_ms"] for x in ok0)
-        agg_prefill_0 = round(tot_p0 / (prefill_span_ms / 1000.0), 1) if prefill_span_ms > 0 else None
     else:
-        agg_prefill_0 = None
+        if shared_k > 0 and n > 1:
+            # Wave-wall prefill span ending at first-token delivery for Turn 0a + Turn 0b (excludes decode tails).
+            if r0[0]["completed"]:
+                span_a = (r0[0]["_t_first"] - seed_t0) if r0[0].get("_t_first") is not None else None
+            else:
+                span_a = 0.0
+            rest_ok = [x for x in r0[1:] if x["completed"]]
+            if not rest_ok:
+                span_b = 0.0
+            elif all(x.get("_t_first") is not None for x in rest_ok):
+                span_b = max(x["_t_first"] for x in rest_ok) - wave_b_t0
+            else:
+                span_b = None
+            prefill_span_s = (max(0.0, span_a) + max(0.0, span_b)) if (span_a is not None and span_b is not None) else None
+        elif all(x.get("_t_first") is not None for x in ok0):
+            prefill_span_s = max(0.0, max(x["_t_first"] for x in ok0) - wave_t0)
+        else:
+            prefill_span_s = None
+        agg_prefill_0 = (
+            round(tot_p0 / prefill_span_s, 1)
+            if (tot_p0 is not None and prefill_span_s is not None and prefill_span_s > 0)
+            else None
+        )
+    prefill_span_out = round(prefill_span_s, 3) if prefill_span_s is not None else None
     icls0 = [v for x in ok0 for v in x["_inter_chunk_ms"]]
     prefill_label = f"{agg_prefill_0:.1f}" if agg_prefill_0 is not None else "n/a"
     e2e_label = f"{e2e_turn0_input:.1f}" if e2e_turn0_input is not None else "n/a"
@@ -857,6 +877,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             "error_sessions": len(err0),
             "errors": err0,
             "wall_s": round(w0, 2),
+            "prefill_span_s": prefill_span_out,
             "median_ctx_tokens": med_ctx0,
             "total_prompt_tokens": tot_p0,
             "total_cache_tokens": tot_c0,

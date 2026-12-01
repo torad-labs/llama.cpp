@@ -612,6 +612,14 @@ def extract_tuned_from_extra_args(extra_args: list[str]) -> tuple[Path | None, l
     return base_tuned, filtered
 
 
+def resolve_default_tuned_path(serve_script: str | Path) -> Path | None:
+    """Return tuned.json beside serve_script (matching serve.TUNED) when present."""
+    script_path = Path(serve_script)
+    base_dir = script_path.resolve().parent if script_path.exists() else Path(__file__).resolve().parent
+    cand = base_dir / "tuned.json"
+    return cand if cand.is_file() else None
+
+
 def _effective_profile_name(args: argparse.Namespace, extra_tokens: list[str]) -> str:
     profile_name = args.profile or "tensor-4"
     i = 0
@@ -751,7 +759,8 @@ def run_macro(args: argparse.Namespace) -> int:
         presets, args.max_presets, ar_blocks, ar_chunks, prompt_steps, prompt_chunks, draft_depths
     )
     extra_tokens = shlex.split(args.extra_serve_args) if args.extra_serve_args else []
-    base_tuned_path, _ = extract_tuned_from_extra_args(extra_tokens)
+    explicit_tuned, _ = extract_tuned_from_extra_args(extra_tokens)
+    base_tuned_path = explicit_tuned if explicit_tuned is not None else resolve_default_tuned_path(args.serve_script)
     profile_name = _effective_profile_name(args, extra_tokens)
 
     macro_log = out_dir / "macro-results.jsonl"
@@ -802,7 +811,7 @@ def run_macro(args: argparse.Namespace) -> int:
                         else:
                             try:
                                 loaded = json.loads(wl_out.read_text(encoding="utf-8"))
-                            except (OSError, json.JSONDecodeError) as exc:
+                            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                                 parse_err = f"malformed workload report JSON: {exc}"
                             else:
                                 if not isinstance(loaded, dict) or not loaded:

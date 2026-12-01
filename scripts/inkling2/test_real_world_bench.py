@@ -537,14 +537,15 @@ class SearchRealWorldTest(unittest.TestCase):
             idx = applied_argv.index("--spec-draft-sampling")
             self.assertEqual(applied_argv[idx + 1], "probabilistic")
 
-            # Fix 9 (pass 8): conflicting --draft-sampling vs --option=--draft-sampling fails before launch.
+            # Fix 9 (pass 8) + Fix 2 (pass 9): conflicting --draft-sampling vs --option or --knob fails before launch.
             out_conflict = root / "out_conflict"
             for conflict_opts in (
                 ["--option=--draft-sampling=greedy"],
                 ["--option=--draft-sampling", "--option=greedy"],
+                ["--knob=--draft-sampling=greedy,probabilistic"],
             ):
                 cmd_conflict = [
-                    sys.executable, search.__file__, "run", "--baseline", "--profile", "tensor-4",
+                    sys.executable, search.__file__, "run", "--profile", "tensor-4",
                     "--sessions", "1", "--draft-sampling", "probabilistic", *conflict_opts,
                     "--server", str(srv), "--port", "18123", "--tokens", "6", "--rounds", "1",
                     "--warm-rounds", "0", "--tuned", os.devnull, "--out", str(out_conflict),
@@ -1422,8 +1423,8 @@ class CcTurnsBenchTest(unittest.TestCase):
             self.assertFalse(wl_rec["ok"])
             self.assertEqual(wl_rec["workloads"]["warm23"]["rc"], 1)
 
-            # Fix 3 (pass 8): rc=0 with missing, empty {}, or malformed workload JSON must fail exit 1;
-            # rc=0 with non-empty JSON dict must succeed exit 0.
+            # Fix 3 (pass 8) + Fix 4 (pass 9): rc=0 with missing, empty {}, malformed JSON, or invalid UTF-8
+            # must fail exit 1; rc=0 with non-empty JSON dict must succeed exit 0.
             for case_name, script_body, expect_rc, expect_err in (
                 ("missing", "import sys; sys.exit(0)\n", 1, "missing workload report"),
                 ("empty_obj",
@@ -1431,6 +1432,9 @@ class CcTurnsBenchTest(unittest.TestCase):
                  1, "empty or non-object"),
                 ("malformed",
                  "import pathlib, sys\np = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\np.write_text('{bad')\n",
+                 1, "malformed workload report"),
+                ("invalid_utf8",
+                 "import pathlib, sys\np = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\np.write_bytes(b'\\xff\\xfe\\x00')\n",
                  1, "malformed workload report"),
                 ("valid",
                  "import json, pathlib, sys\np = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\np.write_text(json.dumps({'levels': [{'ok': True}]}))\n",
@@ -1457,6 +1461,56 @@ class CcTurnsBenchTest(unittest.TestCase):
                     self.assertIn(expect_err, c_rec["workloads"]["warm23"]["error"])
                 else:
                     self.assertNotIn("error", c_rec["workloads"]["warm23"])
+
+            # Fix 3 (pass 9): when --extra-serve-args omits --tuned, seed from sibling tuned.json (serve.TUNED);
+            # when --extra-serve-args passes --tuned=/dev/null, do NOT inherit sibling tuned.json.
+            tuned_srv_dir = Path(tmp) / "srv_with_tuned"
+            tuned_srv_dir.mkdir()
+            (tuned_srv_dir / "tuned.json").write_text(json.dumps({
+                "tensor-4": {
+                    "--keep-graphs": 64,
+                    "GGML_CUDA_MMQ_FIXUP_WARPS": "4",
+                    "GGML_CUDA_AR_GATHER_BLOCKS": "8",
+                }
+            }), encoding="utf-8")
+            captured_tuned = Path(tmp) / "captured_tuned.json"
+            capture_srv = tuned_srv_dir / "serve.py"
+            capture_srv.write_text(
+                "import http.server, pathlib, sys\n"
+                "t_path = pathlib.Path(sys.argv[sys.argv.index('--tuned') + 1])\n"
+                f"pathlib.Path({str(captured_tuned)!r}).write_text(t_path.read_text(encoding='utf-8'), encoding='utf-8')\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def log_message(self, *_): pass\n"
+                "    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+                "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n",
+                encoding="utf-8",
+            )
+            valid_bench = Path(tmp) / "bench_valid.py"
+            for extra_flags, expect_inherited in (([], True), ([f"--extra-serve-args=--tuned={os.devnull}"], False)):
+                captured_tuned.unlink(missing_ok=True)
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_port:
+                    s_port.bind(("127.0.0.1", 0))
+                    t_port = s_port.getsockname()[1]
+                t_out = Path(tmp) / f"macro_tuned_{'default' if expect_inherited else 'devnull'}"
+                rc_t = sweep_kernels.run_macro(sweep_kernels.parse_args([
+                    "--mode", "macro", "--engine-dir", str(engine_dir), "--out", str(t_out),
+                    "--presets", str(presets_json), "--serve-script", str(capture_srv),
+                    "--bench-script", str(valid_bench), "--workloads", "warm23",
+                    "--port", str(t_port), "--server-timeout", "10",
+                    "--ar-gather-blocks", "", "--ar-chunk-bytes", "",
+                    "--prompt-steps", "", "--prompt-chunks", "", "--draft-depths", "",
+                    *extra_flags,
+                ]))
+                self.assertEqual(rc_t, 0)
+                seen = json.loads(captured_tuned.read_text(encoding="utf-8"))["tensor-4"]
+                self.assertEqual(seen["GGML_CUDA_AR_GATHER_BLOCKS"], "4")
+                if expect_inherited:
+                    self.assertEqual(seen["GGML_CUDA_MMQ_FIXUP_WARPS"], "4")
+                    self.assertEqual(seen["--keep-graphs"], 64)
+                else:
+                    self.assertNotIn("GGML_CUDA_MMQ_FIXUP_WARPS", seen)
+                    self.assertNotIn("--keep-graphs", seen)
 
             # Warmup failure must fail the benchmark with exit code 1.
             def handle_warm_fail(handler, method, path, body):
@@ -2185,8 +2239,9 @@ class LongCtxBenchTest(unittest.TestCase):
             self.assertNotEqual(s1_t0[0]["messages"][0]["content"], s2_t0[0]["messages"][0]["content"])
 
     def test_turn0_true_prefill_separated_from_e2e_wall_input_rate(self):
-        # Fix 4 (pass 8): agg_prefill_tok_s uses server timings.prompt_ms (excluding Turn 0 reply decode),
-        # distinct from e2e_turn0_input_tok_s (total fresh prompt tokens / Turn 0 wall).
+        # Fix 4 (pass 8) + Fix 1 (pass 9): agg_prefill_tok_s uses wave-wall prefill_span_s ending at
+        # first-token delivery (capturing queue serialization while excluding Turn 0 reply decode tail),
+        # distinct from median_prompt_tok_s (server timings.prompt_ms) and e2e_turn0_input_tok_s (total wall).
         def handle_slow_decode(handler, method, path, body):
             if path == "/metrics":
                 send_text(handler, "")
@@ -2195,12 +2250,15 @@ class LongCtxBenchTest(unittest.TestCase):
             handler.end_headers()
             is_turn0 = len(body["messages"]) == 2
             if is_turn0:
-                time.sleep(0.08)  # Simulate slow 16-token Turn 0 reply decode dominating wall time.
+                time.sleep(0.04)  # Prefill time before first token.
+                handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "first"}}]}).encode() + b"\n\n")
+                handler.wfile.flush()
+                time.sleep(0.12)  # Slow Turn 0 decode tail after first token.
             ev = {
-                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "choices": [{"delta": {"content": " ok"}, "finish_reason": "stop"}],
                 "timings": {"prompt_n": 1000 if is_turn0 else 20, "cache_n": 0 if is_turn0 else 1000,
-                            "prompt_ms": 50.0 if is_turn0 else 5.0,
-                            "predicted_n": 16, "predicted_ms": 80.0, "predicted_per_second": 187.5},
+                            "prompt_ms": 40.0 if is_turn0 else 5.0,
+                            "predicted_n": 16, "predicted_ms": 120.0, "predicted_per_second": 125.0},
             }
             handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
             handler.wfile.write(b"data: [DONE]\n\n")
@@ -2213,14 +2271,55 @@ class LongCtxBenchTest(unittest.TestCase):
             ])
             summary = long_ctx_bench.run_point(args, 1, 1, 0)
             t0 = summary["turn0"]
-            # True server prefill rate is 1000 / 0.05s = 20000.0 tok/s, unaffected by 80ms reply decode.
-            self.assertAlmostEqual(t0["agg_prefill_tok_s"], 20000.0, places=1)
-            self.assertAlmostEqual(t0["median_prompt_tok_s"], 20000.0, places=1)
-            self.assertLess(t0["e2e_turn0_input_tok_s"], 15000.0)
+            # prefill_span_s ~0.04s excludes the 0.12s decode tail; median_prompt_tok_s comes from server prompt_ms.
+            self.assertGreaterEqual(t0["prefill_span_s"], 0.03)
+            self.assertLess(t0["prefill_span_s"], 0.10)
+            self.assertGreater(t0["agg_prefill_tok_s"], t0["e2e_turn0_input_tok_s"] * 2.0)
+            self.assertAlmostEqual(t0["median_prompt_tok_s"], 25000.0, places=1)
             self.assertGreater(t0["e2e_turn0_input_tok_s"], 0.0)
 
-        # Two-stage seeded Turn 0 (shared_k > 0, n = 2): Turn 0a (100ms, 1000 tok) + Turn 0b (50ms, 200 tok)
-        # -> total active prefill span is 150ms -> agg_prefill_tok_s = 1200 / 0.15 = 8000.0 tok/s.
+        # Serialized single-wave Turn 0 (n=2, shared_k=0): two 1000-tok prompts serialize 50ms each behind a lock
+        # (both report server prompt_ms=50ms, then decode tail 80ms). max(prompt_ms) would overstate 40k tok/s,
+        # while wave-wall prefill_span_s = ~100ms reports ~20k tok/s and still excludes the 80ms decode tail.
+        prefill_lock = threading.Lock()
+
+        def handle_serialized_wave(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            is_turn0 = len(body["messages"]) == 2
+            if is_turn0:
+                with prefill_lock:
+                    time.sleep(0.05)
+                handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "first"}}]}).encode() + b"\n\n")
+                handler.wfile.flush()
+                time.sleep(0.08)
+            ev = {
+                "choices": [{"delta": {"content": " ok"}, "finish_reason": "stop"}],
+                "timings": {"prompt_n": 1000 if is_turn0 else 20, "cache_n": 0 if is_turn0 else 1000,
+                            "prompt_ms": 50.0 if is_turn0 else 5.0,
+                            "predicted_n": 4, "predicted_ms": 80.0, "predicted_per_second": 37.5},
+            }
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_serialized_wave) as srv, tempfile.TemporaryDirectory() as tmp:
+            args_ser = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "2",
+                "--shared-k", "0", "--unique-k", "1", "--turn0-tokens", "4", "--turn1-tokens", "4",
+                "--out", str(Path(tmp) / "p_ser.json"),
+            ])
+            sum_ser = long_ctx_bench.run_point(args_ser, 2, 0, 1)
+            t0_ser = sum_ser["turn0"]
+            self.assertGreaterEqual(t0_ser["prefill_span_s"], 0.085)
+            self.assertLess(t0_ser["agg_prefill_tok_s"], 25000.0)
+            self.assertGreater(t0_ser["agg_prefill_tok_s"], t0_ser["e2e_turn0_input_tok_s"] * 1.2)
+            self.assertAlmostEqual(t0_ser["median_prompt_tok_s"], 20000.0, places=1)
+
+        # Two-stage seeded Turn 0 (shared_k > 0, n = 2): Turn 0a (50ms prefill + 80ms decode) + Turn 0b (40ms + 80ms)
+        # -> prefill_span_s = ~90ms (excludes both 80ms decode tails, while wall_s is ~250ms).
         turn0_seen = {"n": 0}
 
         def handle_two_stage(handler, method, path, body):
@@ -2235,13 +2334,17 @@ class LongCtxBenchTest(unittest.TestCase):
                 is_seed = turn0_seen["n"] == 1
                 p_n = 1000 if is_seed else 200
                 c_n = 0 if is_seed else 800
-                p_ms = 100.0 if is_seed else 50.0
+                p_ms = 50.0 if is_seed else 40.0
+                time.sleep(p_ms / 1000.0)
+                handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "first"}}]}).encode() + b"\n\n")
+                handler.wfile.flush()
+                time.sleep(0.08)
             else:
                 p_n, c_n, p_ms = 20, 1000, 5.0
             ev = {
-                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "choices": [{"delta": {"content": " ok"}, "finish_reason": "stop"}],
                 "timings": {"prompt_n": p_n, "cache_n": c_n, "prompt_ms": p_ms,
-                            "predicted_n": 4, "predicted_ms": 20.0, "predicted_per_second": 150.0},
+                            "predicted_n": 4, "predicted_ms": 80.0, "predicted_per_second": 37.5},
             }
             handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
             handler.wfile.write(b"data: [DONE]\n\n")
@@ -2253,8 +2356,11 @@ class LongCtxBenchTest(unittest.TestCase):
                 "--out", str(Path(tmp) / "p2.json"),
             ])
             summary2 = long_ctx_bench.run_point(args2, 2, 1, 1)
-            self.assertAlmostEqual(summary2["turn0"]["agg_prefill_tok_s"], 8000.0, places=1)
-            self.assertAlmostEqual(summary2["turn0"]["median_prompt_tok_s"], 7000.0, places=1)
+            t0_2 = summary2["turn0"]
+            self.assertGreaterEqual(t0_2["prefill_span_s"], 0.075)
+            self.assertLess(t0_2["prefill_span_s"], 0.16)
+            self.assertGreater(t0_2["agg_prefill_tok_s"], t0_2["e2e_turn0_input_tok_s"] * 1.8)
+            self.assertAlmostEqual(t0_2["median_prompt_tok_s"], 12500.0, places=1)
 
 
 if __name__ == "__main__":
