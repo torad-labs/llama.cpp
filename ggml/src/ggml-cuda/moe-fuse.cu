@@ -343,7 +343,7 @@ static __device__ __forceinline__ void moe_fwht_block_transform(float (&reg)[N /
 // computes it, staged in shared memory and quantized to q8_1 blocks as the staging kernel would write them
 template <int N>
 __global__ void fwht_siglu_q8_cuda(const float * x, const float * gate, float * dst_f32, block_q8_1 * q8,
-                                   const int64_t tokens, const int q8_row_blocks) {
+                                   const int64_t tokens, const int q8_row_blocks, const int64_t gate_stride) {
     constexpr int NT = 256;
     constexpr int NE = N / NT;
 
@@ -357,7 +357,7 @@ __global__ void fwht_siglu_q8_cuda(const float * x, const float * gate, float * 
     }
 
     x         += r * N;
-    gate      += r * N;
+    gate      += r * gate_stride;
     dst_f32   += r * N;
     block_q8_1 * q8_row = q8 + (int64_t) r * q8_row_blocks;
 
@@ -426,7 +426,7 @@ void ggml_cuda_op_fwht_siglu_q8(ggml_backend_cuda_context & ctx,
         const dim3 grid((unsigned) tokens, 1, 1), b(256, 1, 1); \
         const ggml_cuda_kernel_launch_params lp(grid, b, 0, stream); \
         ggml_cuda_kernel_launch(fwht_siglu_q8_cuda<NN>, lp, (const float *) x->data, (const float *) gate->data, \
-            (float *) dst_f32->data, q8_dst, tokens, (int) q8_row_blocks); \
+            (float *) dst_f32->data, q8_dst, tokens, (int) q8_row_blocks, int64_t(gate->nb[1]/sizeof(float))); \
         return; \
     }
     switch (n) {
@@ -524,7 +524,7 @@ static __device__ __forceinline__ void attn_siglu_mmq_few_store(const float4 xi,
 template <int rot_width>
 __launch_bounds__(64)
 static __global__ void attn_siglu_f32_cuda(
-        const float * x, const float * gate, float * dst_f32, const int ncols, const float scale) {
+        const float * x, const float * gate, float * dst_f32, const int ncols, const int64_t gate_stride, const float scale) {
     ggml_cuda_pdl_sync();
 
     const int64_t row_off = (int64_t) blockIdx.x * ncols;
@@ -532,7 +532,7 @@ static __global__ void attn_siglu_f32_cuda(
     const int     lane    = threadIdx.x % WARP_SIZE;
 
     float reg[4];
-    attn_siglu_eval_128<rot_width>(x + row_off + base, gate + row_off + base, scale, reg);
+    attn_siglu_eval_128<rot_width>(x + row_off + base, gate + blockIdx.x*gate_stride + base, scale, reg);
 
     float * dst_base = dst_f32 + row_off + base;
 #pragma unroll
@@ -545,7 +545,7 @@ template <int rot_width>
 __launch_bounds__(64)
 static __global__ void attn_siglu_q8_1_cuda(
         const float * x, const float * gate, float * dst_f32, block_q8_1 * q8,
-        const int ncols, const int real_units, const int q8_row_blocks, const float scale) {
+        const int ncols, const int64_t gate_stride, const int real_units, const int q8_row_blocks, const float scale) {
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
 
@@ -570,7 +570,7 @@ static __global__ void attn_siglu_q8_1_cuda(
     const int     base    = u * QK_K + warp * 128;
 
     float reg[4];
-    attn_siglu_eval_128<rot_width>(x + row_off + base, gate + row_off + base, scale, reg);
+    attn_siglu_eval_128<rot_width>(x + row_off + base, gate + col*gate_stride + base, scale, reg);
 
     if (dst_f32 != nullptr) {
         float * dst_base = dst_f32 + row_off + base;
@@ -598,7 +598,7 @@ template <int rot_width, mmq_q8_1_ds_layout ds_layout>
 __launch_bounds__(64)
 static __global__ void attn_siglu_mmq_few_cuda(
         const float * x, const float * gate, float * dst_f32, int4 * vy,
-        const int ncols, const int tokens, const float scale) {
+        const int ncols, const int64_t gate_stride, const int tokens, const float scale) {
     __shared__ __align__(16) float s_unit[QK_K];
 
     ggml_cuda_pdl_lc();
@@ -616,7 +616,7 @@ static __global__ void attn_siglu_mmq_few_cuda(
         const int     base    = u * QK_K + warp * 128;
 
         float reg[4];
-        attn_siglu_eval_128<rot_width>(x + row_off + base, gate + row_off + base, scale, reg);
+        attn_siglu_eval_128<rot_width>(x + row_off + base, gate + col*gate_stride + base, scale, reg);
 
         if (dst_f32 != nullptr) {
             float * dst_base = dst_f32 + row_off + base;
@@ -643,7 +643,7 @@ static __global__ void attn_siglu_mmq_few_cuda(
 template <int rot_width>
 static void attn_siglu_fuse_launch_rot(ggml_backend_cuda_context & ctx,
         const float * x_d, const float * gate_d, float * dst_f32,
-        const int ncols, const int64_t tokens, const float scale,
+        const int ncols, const int64_t gate_stride, const int64_t tokens, const float scale,
         const ggml_cuda_siglu_q8_mode q8_mode, const ggml_type wo_type, void * q8_dst) {
     cudaStream_t stream = ctx.stream();
     const dim3 block(64, 1, 1);
@@ -652,7 +652,7 @@ static void attn_siglu_fuse_launch_rot(ggml_backend_cuda_context & ctx,
         GGML_ASSERT(dst_f32 != nullptr);
         const dim3 grid((unsigned) tokens, (unsigned) (ncols / QK_K), 1);
         const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
-        ggml_cuda_kernel_launch(attn_siglu_f32_cuda<rot_width>, lp, x_d, gate_d, dst_f32, ncols, scale);
+        ggml_cuda_kernel_launch(attn_siglu_f32_cuda<rot_width>, lp, x_d, gate_d, dst_f32, ncols, gate_stride, scale);
         return;
     }
 
@@ -665,7 +665,7 @@ static void attn_siglu_fuse_launch_rot(ggml_backend_cuda_context & ctx,
         const dim3 grid((unsigned) tokens, (unsigned) pad_units, 1);
         const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
         ggml_cuda_kernel_launch(attn_siglu_q8_1_cuda<rot_width>, lp,
-            x_d, gate_d, dst_f32, (block_q8_1 *) q8_dst, ncols, real_units, q8_row_blocks, scale);
+            x_d, gate_d, dst_f32, (block_q8_1 *) q8_dst, ncols, gate_stride, real_units, q8_row_blocks, scale);
         return;
     }
 
@@ -675,11 +675,11 @@ static void attn_siglu_fuse_launch_rot(ggml_backend_cuda_context & ctx,
     switch (mmq_get_q8_1_ds_layout(wo_type)) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             ggml_cuda_kernel_launch((attn_siglu_mmq_few_cuda<rot_width, MMQ_Q8_1_DS_LAYOUT_D4>), lp,
-                x_d, gate_d, dst_f32, (int4 *) q8_dst, ncols, (int) tokens, scale);
+                x_d, gate_d, dst_f32, (int4 *) q8_dst, ncols, gate_stride, (int) tokens, scale);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             ggml_cuda_kernel_launch((attn_siglu_mmq_few_cuda<rot_width, MMQ_Q8_1_DS_LAYOUT_DS4>), lp,
-                x_d, gate_d, dst_f32, (int4 *) q8_dst, ncols, (int) tokens, scale);
+                x_d, gate_d, dst_f32, (int4 *) q8_dst, ncols, gate_stride, (int) tokens, scale);
             break;
         default:
             GGML_ABORT("unsupported ds_layout for attn_siglu_mmq_few_cuda");
@@ -698,15 +698,16 @@ void ggml_cuda_op_attn_siglu_fuse(ggml_backend_cuda_context & ctx,
     const float * gate_d = (const float *) gate->data;
     const float   scale  = rot_width > 0 ? 1.0f / sqrtf((float) rot_width) : 1.0f;
 
+    const int64_t gate_stride = gate->nb[1]/sizeof(float);
     switch (rot_width) {
         case 0:
-            attn_siglu_fuse_launch_rot<0>(ctx, x_d, gate_d, dst_f32, ncols, tokens, scale, q8_mode, wo_type, q8_dst);
+            attn_siglu_fuse_launch_rot<0>(ctx, x_d, gate_d, dst_f32, ncols, gate_stride, tokens, scale, q8_mode, wo_type, q8_dst);
             break;
         case 64:
-            attn_siglu_fuse_launch_rot<64>(ctx, x_d, gate_d, dst_f32, ncols, tokens, scale, q8_mode, wo_type, q8_dst);
+            attn_siglu_fuse_launch_rot<64>(ctx, x_d, gate_d, dst_f32, ncols, gate_stride, tokens, scale, q8_mode, wo_type, q8_dst);
             break;
         case 128:
-            attn_siglu_fuse_launch_rot<128>(ctx, x_d, gate_d, dst_f32, ncols, tokens, scale, q8_mode, wo_type, q8_dst);
+            attn_siglu_fuse_launch_rot<128>(ctx, x_d, gate_d, dst_f32, ncols, gate_stride, tokens, scale, q8_mode, wo_type, q8_dst);
             break;
         default:
             GGML_ABORT("unsupported rot_width");
