@@ -233,10 +233,10 @@ def normalize_messages(raw_msgs):
                         pending_calls.pop(k)
                         break
             if not matched_id and pending_calls:
-                # Missing or unmatched tool_call_id: pair with both the popped call's id and name.
+                # Missing or unmatched tool_call_id: overwrite both id and name from the popped call.
                 p_cid, p_name = pending_calls.pop(0)
                 cid = p_cid
-                name = name or p_name
+                name = p_name
             nm = {"role": "tool", "content": m.get("content") or ""}
             if cid:
                 nm["tool_call_id"] = cid
@@ -314,6 +314,37 @@ def format_stream_error(err):
             return f"stream error: {msg}"
         return "stream error: " + json.dumps(err, separators=(",", ":"))
     return f"stream error: {err}"
+
+
+def read_http_error_body(exc, limit=4096):
+    try:
+        return exc.read(limit).decode("utf-8", errors="replace")
+    except Exception as read_exc:
+        return f"<error body unreadable: {type(read_exc).__name__}: {read_exc}>"
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
+def server_decode_rate(timings, pred_n):
+    """Return (server_tok_s, server_decode_s) matching llama-server post-first (pred_n - 1) timing."""
+    raw_pps = timings.get("predicted_per_second")
+    raw_ms = timings.get("predicted_ms")
+    pred_ms = float(raw_ms) if raw_ms is not None else 0.0
+    if raw_pps is not None:
+        pps = float(raw_pps)
+        if pred_n <= 1:
+            return pps, 0.0
+        decode_s = (pred_ms / 1000.0) if pred_ms > 0 else ((pred_n - 1) / pps if pps > 0 else 0.0)
+        return pps, decode_s
+    if pred_n <= 1:
+        return 0.0, 0.0
+    if pred_ms > 0:
+        decode_s = pred_ms / 1000.0
+        return (pred_n - 1) / decode_s, decode_s
+    return None, 0.0
 
 
 def build_turn_payload(model, messages, tools, max_tokens, seed, temperature=1.0, top_p=1.0,
@@ -413,7 +444,7 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
                         last_tok_t = now
                         chunk_ts.append(now)
     except urllib.error.HTTPError as exc:
-        body = exc.read(4096).decode("utf-8", "replace")
+        body = read_http_error_body(exc)
         stream_error = f"HTTP {exc.code} on /v1/chat/completions: {body}"
     except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
         stream_error = f"transport error: {type(exc).__name__}: {exc}"
@@ -428,8 +459,15 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         stream_error = "truncated stream: EOF before terminal completion"
     if stream_error is None and raw_pred_n is None:
         stream_error = "missing token accounting: no timings.predicted_n or usage.completion_tokens"
-    if stream_error is None and has_output and int(raw_pred_n) <= 0:
+    if stream_error is None and not has_output:
+        stream_error = "empty reply: no visible content, reasoning_content, or tool_calls delivered"
+    if stream_error is None and int(raw_pred_n) <= 0:
         stream_error = "invalid token accounting: reported 0 tokens despite delivered output"
+    if stream_error is None and finish_reason == "length" and int(raw_pred_n) < max_tokens:
+        stream_error = (
+            f"short length-terminated generation: finish_reason=length with predicted {int(raw_pred_n)} "
+            f"< max_tokens {max_tokens}"
+        )
     if stream_error is None and ignore_eos and int(raw_pred_n) < max_tokens:
         stream_error = (
             f"short fixed-length generation: predicted {int(raw_pred_n)} < max_tokens {max_tokens} "
@@ -440,11 +478,17 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
     pred_n = int(raw_pred_n) if raw_pred_n is not None else 0
     ttft_ms = ((first_tok_t - t0) * 1000.0) if first_tok_t is not None else (t1 - t0) * 1000.0
     decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
-    decode_s = (
-        (last_tok_t - first_tok_t)
-        if (completed and first_tok_t is not None and last_tok_t is not None and last_tok_t > first_tok_t and pred_n >= 2)
-        else 0.0
-    )
+    if completed:
+        server_pred_per_s, server_decode_s = server_decode_rate(timings, pred_n)
+    else:
+        server_pred_per_s, server_decode_s = None, 0.0
+    anchor = last_tok_t if last_tok_t is not None else t1
+    if completed and decode_tokens > 0 and server_decode_s > 0:
+        decode_start = anchor - server_decode_s
+        decode_end = anchor
+    else:
+        decode_start = None
+        decode_end = None
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
 
     prompt_n = int(timings.get("prompt_n") or 0)
@@ -453,13 +497,6 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     queue_ms = float(timings.get("queue_ms") or 0.0)
     start_wait_ms = float(timings.get("start_wait_ms") or 0.0)
-    server_pred_per_s = (
-        float(timings["predicted_per_second"])
-        if timings.get("predicted_per_second")
-        else (pred_n / (pred_ms / 1000.0) if pred_ms > 0 else 0.0)
-    )
-    client_pred_per_s = (decode_tokens / decode_s) if (decode_tokens > 0 and decode_s > 0) else 0.0
-    pred_per_s = (server_pred_per_s if server_pred_per_s > 0 else client_pred_per_s) if completed else 0.0
 
     if completed:
         valid_tools, invalid_tools = validate_tool_calls(tool_calls, tools)
@@ -471,8 +508,10 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "error": stream_error,
         "saw_done": saw_done,
         "wall_s": t1 - t0,
-        "decode_s": decode_s,
+        "decode_s": server_decode_s,
         "decode_tokens": decode_tokens,
+        "decode_start": decode_start,
+        "decode_end": decode_end,
         "ttft_ms": ttft_ms,
         "t_first": first_tok_t,
         "t_last": last_tok_t,
@@ -484,9 +523,8 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "start_wait_ms": start_wait_ms,
         "predicted_n": pred_n,
         "predicted_ms": pred_ms,
-        "server_predicted_per_s": server_pred_per_s if completed else 0.0,
-        "client_predicted_per_s": client_pred_per_s,
-        "predicted_per_s": pred_per_s,
+        "server_predicted_per_s": server_pred_per_s,
+        "predicted_per_s": server_pred_per_s,
         "inter_chunk_ms": inter_chunk_ms,
         "icl_p50_ms": round(pct(inter_chunk_ms, 50), 2),
         "icl_p95_ms": round(pct(inter_chunk_ms, 95), 2),
@@ -494,7 +532,7 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "finish_reason": finish_reason,
         "valid_tools": valid_tools,
         "invalid_tools": invalid_tools,
-        "non_empty": completed and (has_output or pred_n > 0),
+        "non_empty": completed and has_output,
     }
 
 
@@ -547,8 +585,8 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
     total_pred = sum(r["predicted_n"] for r in ok_results)
     total_prompt = sum(r["prompt_n"] for r in ok_results)
     total_cache = sum(r["cache_n"] for r in ok_results)
-    per_stream_vals = [r["predicted_per_s"] for r in ok_results if r["predicted_per_s"] > 0]
-    later_per_stream_vals = [r["predicted_per_s"] for r in later if r["predicted_per_s"] > 0]
+    per_stream_vals = [r["predicted_per_s"] for r in ok_results if r["predicted_per_s"] is not None]
+    later_per_stream_vals = [r["predicted_per_s"] for r in later if r["predicted_per_s"] is not None]
     med_per_stream_tps = statistics.median(per_stream_vals) if per_stream_vals else 0.0
     p10_per_stream_tps = pct(per_stream_vals, 10) if per_stream_vals else 0.0
     later_per_stream_tps = statistics.median(later_per_stream_vals) if later_per_stream_vals else med_per_stream_tps
@@ -569,13 +607,13 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
         last_wave = [
             r for r in ok_results
             if r["turn_idx"] == max_turn
-            and r["t_first"] is not None
-            and r["t_last"] is not None
-            and r["t_last"] > r["t_first"]
+            and r["decode_start"] is not None
+            and r["decode_end"] is not None
+            and r["decode_end"] > r["decode_start"]
         ]
         if last_wave:
-            w0 = max(r["t_first"] for r in last_wave)
-            w1 = min(r["t_last"] for r in last_wave)
+            w0 = max(r["decode_start"] for r in last_wave)
+            w1 = min(r["decode_end"] for r in last_wave)
             overlap_s = max(0.0, w1 - w0)
         else:
             overlap_s = 0.0
@@ -634,19 +672,20 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
 
 
 def measured_decode(turns):
-    """Post-first tokens (predicted_n - 1) over the union of active [t_first, t_last] decode intervals.
+    """Post-first tokens (predicted_n - 1) over the union of server-timed [decode_start, decode_end] intervals.
 
     later_turn_aggregate_tok_s is the median per-stream rate times the user count: it assumes every user decodes at
-    once, and reads high when turns do not overlap. This is what the streams produced together.
+    once, and reads high when turns do not overlap. This is what the streams produced together without first-chunk
+    speculative burst distortion.
     """
     spans = [
-        (r["t_first"], r["t_last"], max(0, r["predicted_n"] - 1))
+        (r["decode_start"], r["decode_end"], r["decode_tokens"])
         for r in turns
         if r.get("completed", True)
-        and r.get("t_first") is not None
-        and r.get("t_last") is not None
-        and r["t_last"] > r["t_first"]
-        and r["predicted_n"] >= 2
+        and r.get("decode_start") is not None
+        and r.get("decode_end") is not None
+        and r["decode_end"] > r["decode_start"]
+        and r.get("decode_tokens", 0) > 0
     ]
     if not spans:
         return 0.0, 0.0
@@ -717,20 +756,28 @@ def parse_args(argv=None):
 
 def resolve_sessions_path(args):
     if args.sessions_file:
-        return Path(args.sessions_file)
+        path = Path(args.sessions_file)
+        if not path.is_file():
+            raise SystemExit(f"--sessions-file does not exist: {path}")
+        return path, "file"
     env_path = os.environ.get("CC_SESSIONS_FILE")
-    if env_path and Path(env_path).is_file():
-        return Path(env_path)
+    if env_path:
+        path = Path(env_path)
+        if not path.is_file():
+            raise SystemExit(f"CC_SESSIONS_FILE does not exist: {path}")
+        return path, "file"
     sibling = Path(__file__).with_name("cc_real_sessions.jsonl")
     if sibling.is_file():
-        return sibling
-    return None
+        return sibling, "file"
+    return None, "synthetic"
 
 
 def load_sessions(args, need):
     """Load only the sessions needed for max(levels), falling back to synthetic sessions for --workload."""
     effective_max_chars = max(args.max_chars, args.target_ctx_tokens * 3) if args.target_ctx_tokens > 0 else args.max_chars
-    path = resolve_sessions_path(args)
+    path, source = resolve_sessions_path(args)
+    args.session_source = source
+    args.resolved_sessions_file = str(path) if path is not None else None
     if path is None:
         if args.workload is not None:
             return build_synthetic_sessions(need, turns=args.turns)
@@ -781,13 +828,23 @@ def main(argv=None):
     levels = args.level_list
     need = max(levels)
     selected = load_sessions(args, need)
+    session_source = getattr(args, "session_source", "file")
+    sessions_file = getattr(args, "resolved_sessions_file", None)
+    if session_source == "synthetic":
+        print("WARNING: using synthetic sessions (no real sessions file provided)", flush=True)
     pad_tokens = apply_target_ctx_padding(selected, args.target_ctx_tokens, max_sessions=need)
-    print(f"Loaded {len(selected)} sessions (tools={len(selected[0]['tools'])}, "
+    print(f"Loaded {len(selected)} sessions (source={session_source}, tools={len(selected[0]['tools'])}, "
           f"workload={args.workload}, target_ctx_tokens={args.target_ctx_tokens}, pad_tokens={pad_tokens}); "
           f"running levels {levels}", flush=True)
 
+    workload_effective = (
+        f"{args.workload}:synthetic" if (args.workload and session_source == "synthetic") else args.workload
+    )
     report = {
         "workload": args.workload,
+        "workload_effective": workload_effective,
+        "session_source": session_source,
+        "sessions_file": sessions_file,
         "sampling": {
             "temperature": args.temperature,
             "top_p": args.top_p,

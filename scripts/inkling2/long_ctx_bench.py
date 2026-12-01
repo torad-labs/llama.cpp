@@ -189,6 +189,37 @@ def format_stream_error(err) -> str:
     return f"stream error: {err}"
 
 
+def read_http_error_body(exc: urllib.error.HTTPError, limit: int = 4096) -> str:
+    try:
+        return exc.read(limit).decode("utf-8", errors="replace")
+    except Exception as read_exc:
+        return f"<error body unreadable: {type(read_exc).__name__}: {read_exc}>"
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
+def server_decode_rate(timings: dict, pred_n: int) -> tuple[float | None, float]:
+    """Return (server_tok_s, server_decode_s) matching llama-server post-first (pred_n - 1) timing."""
+    raw_pps = timings.get("predicted_per_second")
+    raw_ms = timings.get("predicted_ms")
+    pred_ms = float(raw_ms) if raw_ms is not None else 0.0
+    if raw_pps is not None:
+        pps = float(raw_pps)
+        if pred_n <= 1:
+            return pps, 0.0
+        decode_s = (pred_ms / 1000.0) if pred_ms > 0 else ((pred_n - 1) / pps if pps > 0 else 0.0)
+        return pps, decode_s
+    if pred_n <= 1:
+        return 0.0, 0.0
+    if pred_ms > 0:
+        decode_s = pred_ms / 1000.0
+        return (pred_n - 1) / decode_s, decode_s
+    return None, 0.0
+
+
 def build_assistant_turn(result: dict) -> dict:
     """Reconstruct the full Turn 0 assistant message so Turn 1 preserves KV prefix caching."""
     if result.get("error") or result.get("completed") is False:
@@ -203,15 +234,18 @@ def build_assistant_turn(result: dict) -> dict:
 
 
 def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
-    """Compute wave decode rates over post-first tokens (predicted_n - 1) and [t_first, t_last] spans."""
+    """Compute wave decode rates over server-timed [decode_start, decode_end] spans and post-first tokens."""
     completed = [s for s in sessions if s.get("completed") and not s.get("error")]
     total_pred = sum(s["predicted_n"] for s in completed)
-    spans = [
-        (s["_t_first"], s["_t_last"], max(0, s["predicted_n"] - 1))
-        for s in completed
-        if s.get("_t_first") is not None and s.get("_t_last") is not None
-        and s["_t_last"] > s["_t_first"] and s["predicted_n"] >= 2
-    ]
+    spans = []
+    for s in completed:
+        d_start = s.get("_decode_start")
+        d_end = s.get("_decode_end")
+        d_tok = s.get("decode_tokens")
+        if d_tok is None:
+            d_tok = max(0, s["predicted_n"] - 1) if s["predicted_n"] >= 2 else 0
+        if d_start is not None and d_end is not None and d_end > d_start and d_tok > 0:
+            spans.append((d_start, d_end, d_tok))
     total_decode_tokens = sum(n for _, _, n in spans)
     active_span_s = (max(e for _, e, _ in spans) - min(st for st, _, _ in spans)) if spans else 0.0
     union_s = area = 0.0
@@ -224,7 +258,7 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
                 area += live * (t - last)
             live += step
             last = t
-    stream_rates = [s["stream_tok_s"] for s in completed if s["stream_tok_s"] > 0]
+    stream_rates = [s["stream_tok_s"] for s in completed if s.get("stream_tok_s") is not None]
     return {
         "active_decode_span_s": round(active_span_s, 3),
         "decode_tokens": total_decode_tokens,
@@ -303,7 +337,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
                         if reasoning_piece:
                             reasoning_chunks.append(reasoning_piece)
     except urllib.error.HTTPError as exc:
-        err_body = exc.read(4096).decode("utf-8", errors="replace")
+        err_body = read_http_error_body(exc)
         stream_error = f"HTTP {exc.code}: {err_body}"
     except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
         stream_error = f"transport error: {type(exc).__name__}: {exc}"
@@ -321,6 +355,11 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         stream_error = "empty reply: no assistant content or reasoning_content delivered"
     if stream_error is None and int(raw_pred_n) <= 0:
         stream_error = "invalid token accounting: non-positive completion token count"
+    if stream_error is None and finish_reason == "length" and int(raw_pred_n) < max_tokens:
+        stream_error = (
+            f"short length-terminated generation: finish_reason=length with predicted {int(raw_pred_n)} "
+            f"< max_tokens {max_tokens}"
+        )
 
     completed = stream_error is None
     pred_n = int(raw_pred_n) if raw_pred_n is not None else 0
@@ -333,18 +372,18 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
     decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
-    decode_s = (
-        (t_last - t_first)
-        if (completed and t_first is not None and t_last is not None and t_last > t_first and pred_n >= 2)
-        else 0.0
-    )
-    client_stream_tok_s = (decode_tokens / decode_s) if (decode_tokens > 0 and decode_s > 0) else 0.0
-    server_tok_s = (
-        float(timings["predicted_per_second"])
-        if timings.get("predicted_per_second")
-        else (pred_n / (pred_ms / 1000.0) if pred_ms > 0 else 0.0)
-    )
-    stream_tok_s = (server_tok_s if server_tok_s > 0 else client_stream_tok_s) if completed else 0.0
+    if completed:
+        server_tok_s, server_decode_s = server_decode_rate(timings, pred_n)
+    else:
+        server_tok_s, server_decode_s = None, 0.0
+    anchor = t_last if t_last is not None else t1
+    if completed and decode_tokens > 0 and server_decode_s > 0:
+        decode_start = anchor - server_decode_s
+        decode_end = anchor
+    else:
+        decode_start = None
+        decode_end = None
+    stream_tok_s = round(server_tok_s, 2) if server_tok_s is not None else None
     display_text = assistant_text or assistant_reasoning
     return {
         "completed": completed,
@@ -352,7 +391,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "finish_reason": finish_reason,
         "saw_done": saw_done,
         "wall_s": round(t1 - t0, 3),
-        "decode_s": round(decode_s, 3),
+        "decode_s": round(server_decode_s, 3),
         "decode_tokens": decode_tokens,
         "ttft_ms": round(ttft_ms, 1),
         "prompt_n": prompt_n,
@@ -361,9 +400,8 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "predicted_n": pred_n,
         "prompt_ms": round(prompt_ms, 1),
         "predicted_ms": round(pred_ms, 1),
-        "server_tok_s": round(server_tok_s, 2) if completed else 0.0,
-        "client_stream_tok_s": round(client_stream_tok_s, 2),
-        "stream_tok_s": round(stream_tok_s, 2),
+        "server_tok_s": stream_tok_s,
+        "stream_tok_s": stream_tok_s,
         "icl_p50_ms": round(pct(inter_chunk_ms, 50), 2),
         "icl_p95_ms": round(pct(inter_chunk_ms, 95), 2),
         "icl_p99_ms": round(pct(inter_chunk_ms, 99), 2),
@@ -374,6 +412,8 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "_inter_chunk_ms": inter_chunk_ms,
         "_t_first": t_first,
         "_t_last": t_last,
+        "_decode_start": decode_start,
+        "_decode_end": decode_end,
         "_t_end": t1,
     }
 
@@ -510,9 +550,8 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "predicted_n": 0,
                 "prompt_ms": 0.0,
                 "predicted_ms": 0.0,
-                "server_tok_s": 0.0,
-                "client_stream_tok_s": 0.0,
-                "stream_tok_s": 0.0,
+                "server_tok_s": None,
+                "stream_tok_s": None,
                 "icl_p50_ms": 0.0,
                 "icl_p95_ms": 0.0,
                 "icl_p99_ms": 0.0,
@@ -523,6 +562,8 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "_inter_chunk_ms": [],
                 "_t_first": None,
                 "_t_last": None,
+                "_decode_start": None,
+                "_decode_end": None,
                 "_t_end": 0.0,
             })
 

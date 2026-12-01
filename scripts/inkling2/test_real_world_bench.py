@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -583,7 +584,7 @@ class CcTurnsBenchTest(unittest.TestCase):
             {"role": "tool", "tool_call_id": "call_B", "content": "tests ok"},
             {"role": "tool", "tool_call_id": "call_A", "content": "file body"},
             {"role": "tool", "content": "grep match"},
-            {"role": "tool", "tool_call_id": "orphan_unmatched", "content": "stat ok"},
+            {"role": "tool", "tool_call_id": "orphan_unmatched", "name": "run_tests", "content": "stat ok"},
         ]
         norm = cc_turns_bench.normalize_messages(raw)
         self.assertEqual(norm[2]["tool_call_id"], "call_B")
@@ -592,7 +593,7 @@ class CcTurnsBenchTest(unittest.TestCase):
         self.assertEqual(norm[3]["name"], "read_file")
         self.assertEqual(norm[4]["tool_call_id"], "call_C")
         self.assertEqual(norm[4]["name"], "grep")
-        # Unmatched tool_call_id must be rewritten to the popped pending call's id and name.
+        # Unmatched tool_call_id must overwrite BOTH id and mismatched name from the popped pending call.
         self.assertEqual(norm[5]["tool_call_id"], "call_D")
         self.assertEqual(norm[5]["name"], "stat")
 
@@ -701,13 +702,31 @@ class CcTurnsBenchTest(unittest.TestCase):
                 handler.wfile.write(b"data: [DONE]\n\n")
 
             with MockServer(handle) as srv:
-                rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--turns", "2",
-                                          "--max-tokens", "4", "--out", out_path])
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--turns", "2",
+                                              "--max-tokens", "4", "--out", out_path])
                 self.assertEqual(rc, 0)
                 report = json.loads(Path(out_path).read_text())
                 self.assertEqual(report["workload"], "c1-fixed")
+                self.assertEqual(report["session_source"], "synthetic")
+                self.assertEqual(report["workload_effective"], "c1-fixed:synthetic")
                 self.assertEqual(report["levels"][0]["summary"]["completed_turns"], 2)
                 self.assertTrue(srv.requests[0][2]["ignore_eos"])
+
+            # Fix 7: explicit CC_SESSIONS_FILE or --sessions-file pointing to missing path must fail loudly.
+            missing_path = str(Path(tmp) / "missing.jsonl")
+            with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": missing_path}, clear=False):
+                args_env = cc_turns_bench.parse_args(["--url", "http://127.0.0.1:8080", "--workload", "warm23", "--out", out_path])
+                with self.assertRaises(SystemExit) as ctx:
+                    cc_turns_bench.load_sessions(args_env, 1)
+                self.assertIn("CC_SESSIONS_FILE does not exist", str(ctx.exception))
+            args_flag = cc_turns_bench.parse_args([
+                "--url", "http://127.0.0.1:8080", "--workload", "warm23",
+                "--sessions-file", missing_path, "--out", out_path,
+            ])
+            with self.assertRaises(SystemExit) as ctx:
+                cc_turns_bench.load_sessions(args_flag, 1)
+            self.assertIn("--sessions-file does not exist", str(ctx.exception))
 
             # Negative test: short generation on ignore_eos=True / c1-fixed must fail with exit code 1.
             def handle_short(handler, method, path, body):
@@ -719,8 +738,9 @@ class CcTurnsBenchTest(unittest.TestCase):
                 handler.wfile.write(b"data: [DONE]\n\n")
 
             with MockServer(handle_short) as srv:
-                rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--turns", "2",
-                                          "--max-tokens", "4", "--out", out_path])
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--turns", "2",
+                                              "--max-tokens", "4", "--out", out_path])
                 self.assertEqual(rc, 1)
                 report = json.loads(Path(out_path).read_text())
                 self.assertEqual(report["levels"][0]["summary"]["completed_turns"], 0)
@@ -728,7 +748,7 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertIn("short fixed-length generation", report["levels"][0]["summary"]["errors"][0]["error"])
 
     def test_incomplete_read_missing_accounting_and_one_token_decode(self):
-        # Fix 1: IncompleteRead mid-stream records structured transport error without crashing run_level.
+        # Fix 1 (pass 2): IncompleteRead mid-stream records structured transport error without crashing run_level.
         class BrokenResp:
             def __enter__(self):
                 return self
@@ -747,7 +767,19 @@ class CcTurnsBenchTest(unittest.TestCase):
         self.assertEqual(summ["error_turns"], 1)
         self.assertIn("IncompleteRead", rows[0]["error"])
 
-        # Fix 2: terminal stream with text but no timings.predicted_n or usage.completion_tokens fails explicitly.
+        # Fix 6 (pass 3): HTTPError whose .read() raises IncompleteRead is caught cleanly.
+        class BrokenHttpErr(urllib.error.HTTPError):
+            def read(self, *args, **kwargs):
+                raise http.client.IncompleteRead(b"")
+
+        err = BrokenHttpErr("http://fake/v1/chat/completions", 502, "Bad Gateway", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            r = cc_turns_bench.send_turn("http://fake", "m", [{"role": "user", "content": "hi"}], [], 8, 42)
+        self.assertFalse(r["completed"])
+        self.assertIn("HTTP 502", r["error"])
+        self.assertIn("error body unreadable", r["error"])
+
+        # Fix 2 (pass 2): terminal stream with text but no timings.predicted_n or usage.completion_tokens fails explicitly.
         def handle_no_accounting(handler, method, path, body):
             handler.send_response(200)
             handler.end_headers()
@@ -760,12 +792,70 @@ class CcTurnsBenchTest(unittest.TestCase):
             self.assertFalse(r["completed"])
             self.assertIn("missing token accounting", r["error"])
 
-        # Fix 3: 1-token terminal answer must not divide 1 token by an EOF tail.
+        # Fix 3 (pass 3): finish-only event with completion_tokens=1 and zero visible deltas is NOT non_empty or valid.
+        def handle_finish_only(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                  "usage": {"completion_tokens": 1}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_finish_only) as srv:
+            summ, rows = cc_turns_bench.run_level(srv.url, "m", sessions, 1, 1, 8, 0.0, 42)
+            self.assertFalse(rows[0]["non_empty"])
+            self.assertFalse(rows[0]["completed"])
+            self.assertIn("empty reply", rows[0]["error"])
+            self.assertEqual(summ["completed_turns"], 0)
+            self.assertEqual(summ["error_turns"], 1)
+
+        # Fix 2 (pass 3): finish_reason=length with predicted_n < max_tokens fails even when ignore_eos=False.
+        def handle_short_length(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "evicted"}, "finish_reason": "length"}],
+                  "timings": {"prompt_n": 10, "cache_n": 0, "predicted_n": 4, "predicted_ms": 20.0}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_short_length) as srv:
+            r = cc_turns_bench.send_turn(srv.url, "m", [{"role": "user", "content": "hi"}], [], 16, 42, ignore_eos=False)
+            self.assertFalse(r["completed"])
+            self.assertIn("short length-terminated generation", r["error"])
+
+        # Fix 1 & 4 (pass 3): 0.0 server rate preserved, (pred_n - 1) / pred_ms used, and first-chunk spec burst not distorted.
+        self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_per_second": 0.0, "predicted_ms": 10.0}, 1), (0.0, 0.0))
+        self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_per_second": 0.0, "predicted_ms": 10.0}, 16), (0.0, 0.01))
+        self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_ms": 200.0}, 16), (75.0, 0.2))
+        self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_ms": 5.0}, 1), (0.0, 0.0))
+        self.assertEqual(cc_turns_bench.server_decode_rate({}, 16), (None, 0.0))
+
+        def handle_spec_burst(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            # Two 8-token bursts only 5ms apart on client, while server timings report true 200ms for 15 decode steps.
+            handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "eight tokens burst1 "}}]}).encode() + b"\n\n")
+            handler.wfile.flush()
+            time.sleep(0.005)
+            done = {"choices": [{"delta": {"content": "eight tokens burst2"}, "finish_reason": "stop"}],
+                    "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": 16, "predicted_ms": 200.0,
+                                "predicted_per_second": 75.0}}
+            handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_spec_burst) as srv:
+            summ, rows = cc_turns_bench.run_level(srv.url, "m", sessions, 1, 1, 32, 0.0, 42)
+            self.assertEqual(summ["completed_turns"], 1)
+            self.assertAlmostEqual(rows[0]["predicted_per_s"], 75.0, places=2)
+            self.assertAlmostEqual(summ["all_turn_measured_tok_s"], 75.0, places=2)
+
+        # 1-token terminal answer must report 0.0 decode rate (never divide 1 token by an EOF tail).
         def handle_one_tok(handler, method, path, body):
             handler.send_response(200)
             handler.end_headers()
             ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
-                  "usage": {"completion_tokens": 1}}
+                  "timings": {"prompt_n": 10, "cache_n": 0, "predicted_n": 1, "predicted_ms": 0.0,
+                              "predicted_per_second": 0.0}}
             handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
             handler.wfile.flush()
             time.sleep(0.002)
@@ -775,7 +865,7 @@ class CcTurnsBenchTest(unittest.TestCase):
             summ, rows = cc_turns_bench.run_level(srv.url, "m", sessions, 1, 1, 8, 0.0, 42)
             self.assertEqual(summ["completed_turns"], 1)
             self.assertEqual(rows[0]["decode_tokens"], 0)
-            self.assertEqual(rows[0]["client_predicted_per_s"], 0.0)
+            self.assertEqual(rows[0]["predicted_per_s"], 0.0)
             self.assertEqual(summ["all_turn_measured_tok_s"], 0.0)
             self.assertGreater(summ["end_to_end_decode_tok_s"], 0.0)
 
@@ -841,14 +931,14 @@ class LongCtxBenchTest(unittest.TestCase):
         self.assertEqual(pure_unique[-1], {"concurrency": 8, "context_k": 128, "shared_k": 0, "unique_k": 128})
 
     def test_skewed_ttft_aggregate_decode_metrics(self):
-        # Skewed TTFTs with 101 tokens each (100 post-first decode tokens) over [t_first, t_last].
+        # Skewed TTFTs with 101 tokens each (100 post-first decode tokens) over server-timed [_decode_start, _decode_end].
         sessions = [
-            {"completed": True, "error": None, "predicted_n": 101, "stream_tok_s": 100.0,
-             "_t_first": 10.1, "_t_last": 11.1, "_t_end": 11.15},
-            {"completed": True, "error": None, "predicted_n": 101, "stream_tok_s": 100.0,
-             "_t_first": 12.8, "_t_last": 13.8, "_t_end": 13.85},
-            {"completed": True, "error": None, "predicted_n": 101, "stream_tok_s": 100.0,
-             "_t_first": 12.8, "_t_last": 13.8, "_t_end": 13.85},
+            {"completed": True, "error": None, "predicted_n": 101, "decode_tokens": 100, "stream_tok_s": 100.0,
+             "_decode_start": 10.1, "_decode_end": 11.1},
+            {"completed": True, "error": None, "predicted_n": 101, "decode_tokens": 100, "stream_tok_s": 100.0,
+             "_decode_start": 12.8, "_decode_end": 13.8},
+            {"completed": True, "error": None, "predicted_n": 101, "decode_tokens": 100, "stream_tok_s": 100.0,
+             "_decode_start": 12.8, "_decode_end": 13.8},
         ]
         m = long_ctx_bench.compute_decode_metrics(sessions, wave_wall_s=3.85)
         self.assertAlmostEqual(m["active_decode_span_s"], 3.7, places=3)
@@ -862,19 +952,26 @@ class LongCtxBenchTest(unittest.TestCase):
         self.assertEqual(m["mean_per_stream_tok_s"], 100.0)
         self.assertNotIn("agg_decode_excl_ttft_tok_s", m)
 
-        # 1-token sessions must not produce fake decode tok/s from EOF tail.
+        # 1-token sessions must report 0.0 decode rate (preserving 0.0 server rate) without fake EOF tail rate.
         one_tok = [
-            {"completed": True, "error": None, "predicted_n": 1, "stream_tok_s": 0.0,
-             "_t_first": 10.1, "_t_last": 10.1, "_t_end": 10.1001},
+            {"completed": True, "error": None, "predicted_n": 1, "decode_tokens": 0, "stream_tok_s": 0.0,
+             "_decode_start": None, "_decode_end": None},
         ]
         m1 = long_ctx_bench.compute_decode_metrics(one_tok, wave_wall_s=0.1001)
         self.assertEqual(m1["decode_tokens"], 0)
         self.assertEqual(m1["agg_decode_tok_s"], 0.0)
         self.assertEqual(m1["measured_decode_tok_s"], 0.0)
+        self.assertEqual(m1["median_per_stream_tok_s"], 0.0)
         self.assertGreater(m1["e2e_decode_tok_s"], 0.0)
 
+        # Server decode rate contract matches llama-server (pred_n - 1) / pred_ms and preserves 0.0.
+        self.assertEqual(long_ctx_bench.server_decode_rate({"predicted_per_second": 0.0, "predicted_ms": 10.0}, 1), (0.0, 0.0))
+        self.assertEqual(long_ctx_bench.server_decode_rate({"predicted_ms": 200.0}, 16), (75.0, 0.2))
+        self.assertEqual(long_ctx_bench.server_decode_rate({"predicted_ms": 5.0}, 1), (0.0, 0.0))
+        self.assertEqual(long_ctx_bench.server_decode_rate({}, 16), (None, 0.0))
+
     def test_incomplete_read_missing_accounting_and_empty_turn0_reply(self):
-        # Fix 1: IncompleteRead mid-stream records structured transport error instead of crashing.
+        # Fix 1 (pass 2): IncompleteRead mid-stream records structured transport error instead of crashing.
         class BrokenResp:
             def __enter__(self):
                 return self
@@ -891,7 +988,19 @@ class LongCtxBenchTest(unittest.TestCase):
         self.assertFalse(r["completed"])
         self.assertIn("IncompleteRead", r["error"])
 
-        # Fix 2: missing token accounting on terminal stream marks error explicitly.
+        # Fix 6 (pass 3): HTTPError whose .read() raises IncompleteRead is caught cleanly.
+        class BrokenHttpErr(urllib.error.HTTPError):
+            def read(self, *args, **kwargs):
+                raise http.client.IncompleteRead(b"")
+
+        err = BrokenHttpErr("http://fake/v1/chat/completions", 503, "Service Unavailable", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            r = long_ctx_bench.stream_chat("http://fake", "m", [{"role": "user", "content": "hi"}], 8)
+        self.assertFalse(r["completed"])
+        self.assertIn("HTTP 503", r["error"])
+        self.assertIn("error body unreadable", r["error"])
+
+        # Fix 2 (pass 2): missing token accounting on terminal stream marks error explicitly.
         def handle_no_accounting(handler, method, path, body):
             handler.send_response(200)
             handler.end_headers()
@@ -904,7 +1013,48 @@ class LongCtxBenchTest(unittest.TestCase):
             self.assertFalse(r["completed"])
             self.assertIn("missing token accounting", r["error"])
 
-        # Fix 8: empty Turn 0 reply must fail explicitly and skip Turn 1 (never fabricate "Understood.").
+        # Fix 2 (pass 3): finish_reason=length with predicted_n < max_tokens fails explicitly.
+        def handle_short_length(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "evicted"}, "finish_reason": "length"}],
+                  "timings": {"prompt_n": 100, "cache_n": 0, "predicted_n": 4, "predicted_ms": 20.0}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_short_length) as srv:
+            r = long_ctx_bench.stream_chat(srv.url, "m", [{"role": "user", "content": "hi"}], 128)
+            self.assertFalse(r["completed"])
+            self.assertIn("short length-terminated generation", r["error"])
+
+        # Fix 4 (pass 3): first-chunk speculative burst does not distort aggregate decode rate.
+        def handle_spec_burst(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "burst1_eight_tokens "}}]}).encode() + b"\n\n")
+            handler.wfile.flush()
+            time.sleep(0.005)
+            done = {"choices": [{"delta": {"content": "burst2_eight_tokens"}, "finish_reason": "stop"}],
+                    "timings": {"prompt_n": 500, "cache_n": 0, "predicted_n": 16, "predicted_ms": 200.0,
+                                "predicted_per_second": 75.0}}
+            handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_spec_burst) as srv, tempfile.TemporaryDirectory() as tmp:
+            args = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "1",
+                "--shared-k", "1", "--unique-k", "0", "--turn0-tokens", "16", "--turn1-tokens", "16",
+                "--out", str(Path(tmp) / "burst.json"),
+            ])
+            summary = long_ctx_bench.run_point(args, 1, 1, 0)
+            self.assertAlmostEqual(summary["turn1"]["agg_decode_tok_s"], 75.0, places=2)
+            self.assertAlmostEqual(summary["turn1"]["measured_decode_tok_s"], 75.0, places=2)
+            self.assertAlmostEqual(summary["turn1"]["median_per_stream_tok_s"], 75.0, places=2)
+
+        # Fix 8 (pass 2): empty Turn 0 reply must fail explicitly and skip Turn 1 (never fabricate "Understood.").
         def handle_empty(handler, method, path, body):
             if path == "/metrics":
                 send_text(handler, "")
