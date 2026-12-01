@@ -437,6 +437,7 @@ param = [
   { name = "LLAMA_CONT_COPY_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "llama" },
   { name = "LLAMA_GRAMMAR_TRIGGER_LITERAL_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "llama" },
   { name = "LLAMA_GRAPH_BUFFER_SHARED_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "llama" },
+  { name = "LLAMA_KV_RUNS_SKIP_MASK_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "inkling2", layer = "llama", about = "populate packed masks even when all placed attention kernels use KV runs" },
   { name = "LLAMA_KQ_MASK_SCAN_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "llama" },
   { name = "LLAMA_KQ_MASK_SEQ_BITS_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "llama" },
   { name = "LLAMA_KV_CELL_CAPACITY_LEGACY", available = true, set = "env", type = "bool", default = false, kind = "legacy", scope = "shared", layer = "llama" },

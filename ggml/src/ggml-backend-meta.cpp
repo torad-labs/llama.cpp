@@ -6191,3 +6191,20 @@ bool ggml_backend_meta_copy_rows_async(
     ggml_backend_copy_simple_rows(backend, src, dst, src_row, dst_row, n_rows);
     return true;
 }
+
+bool ggml_backend_ignores_src(ggml_backend_t backend, const ggml_tensor * node, int src) {
+    if (ggml_backend_is_meta(backend)) {
+        if (!node->buffer || !ggml_backend_buffer_is_meta(node->buffer)) { return false; }
+        for (size_t i = 0; i < ggml_backend_meta_n_backends(backend); ++i) {
+            const auto * shard = ggml_backend_meta_buffer_simple_tensor(node, i);
+            if (!shard || ggml_is_empty(shard) || !ggml_backend_ignores_src(ggml_backend_meta_simple_backend(backend, i), shard, src)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    auto dev = ggml_backend_get_device(backend);
+    auto reg = ggml_backend_dev_backend_reg(dev);
+    auto ignores = reg ? (ggml_backend_ignores_src_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ignores_src") : nullptr;
+    return ignores && ignores(dev, node, src);
+}

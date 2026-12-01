@@ -1529,6 +1529,15 @@ static void ggml_cuda_fattn_note_kernel(const ggml_cuda_fattn_note note, const g
     GGML_LOG_DEBUG("ggml_cuda_fattn: kernel %s on K %s\n", names[note], ggml_type_name(type));
 }
 
+static bool fattn_rel_runs_placed(int device, const ggml_tensor * dst) {
+    return fattn_rel_runs_takes(device, dst) && fattn_rel_runs_aligned(dst);
+}
+
+bool ggml_cuda_fattn_ignores_mask(int device, const ggml_tensor * dst) {
+    return ggml_flash_attn_ext_get_kv_runs(dst) && !ggml_cuda_buffer_is_host_mapped(dst->src[1]) &&
+            ggml_cuda_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_REL_DECODE && fattn_rel_runs_placed(device, dst);
+}
+
 static void ggml_cuda_flash_attn_ext_device(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     const ggml_type kt = dst->src[1]->type;
@@ -1547,7 +1556,7 @@ static void ggml_cuda_flash_attn_ext_device(ggml_backend_cuda_context & ctx, ggm
             break;
         case BEST_FATTN_KERNEL_REL_DECODE:
             // the runs of cells the model gives, read by address (ggml_flash_attn_ext_set_kv_runs)
-            if (fattn_rel_runs_takes(ctx.device, dst) && fattn_rel_runs_aligned(dst)) {
+            if (fattn_rel_runs_placed(ctx.device, dst)) {
                 ggml_cuda_fattn_note_kernel(FATTN_NOTE_REL_RUNS, kt);
                 ggml_cuda_fattn_rel_runs(ctx, dst);
                 break;

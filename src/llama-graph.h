@@ -980,6 +980,8 @@ public:
 
     const llama_cparams cparams;
 
+    // Unset until placement for a cache with runs; other graphs always fill their masks.
+    std::optional<bool> needs_mask[2] = { true, true };
     const llama_memory_hybrid_iswa_context * mctx;
     ggml_backend_sched_t sched = nullptr;
 };

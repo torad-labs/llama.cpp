@@ -1836,6 +1836,16 @@ void llm_graph_input_mem_hybrid_k::input_lost() {
 void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
+    const auto fill_mask = [&](int i, const llama_kv_cache_context * cache, const llm_attn_mask & mask) {
+        if (!mask.raw || !mask.raw->buffer) { return; }
+        if (!needs_mask[i].has_value()) {
+            needs_mask[i] = !ggml_backend_sched_skip_unused_input(sched, mask.raw);
+        }
+        if (*needs_mask[i]) {
+            cache->set_input_attn_mask(mask, ubatch, cparams.causal_attn, sched);
+        }
+    };
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
@@ -1846,9 +1856,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_base()->set_input_hot_idxs(inp_attn->self_hot_k_idxs, inp_attn->self_hot_v_idxs, ubatch);
     }
 
-    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
-        attn_ctx->get_base()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn, sched);
-    }
+    fill_mask(0, attn_ctx->get_base(), inp_attn->self_attn_mask);
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1856,9 +1864,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         attn_ctx->get_swa()->set_input_v_idxs(inp_attn->self_v_idxs_swa, ubatch);
     }
 
-    if (inp_attn->self_attn_mask_swa.raw && inp_attn->self_attn_mask_swa.raw->buffer) {
-        attn_ctx->get_swa()->set_input_attn_mask(inp_attn->self_attn_mask_swa, ubatch, cparams.causal_attn, sched);
-    }
+    fill_mask(1, attn_ctx->get_swa(), inp_attn->self_attn_mask_swa);
 
     inp_rs->set_input_rs(mctx->get_recr(), ubatch);
 }
