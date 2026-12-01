@@ -51,6 +51,7 @@ SPACE = {
     "--draft-depth": ["1", "2", "3", "4", "5", "6", "7"],
     "--draft": ["off", "on"],
     "--draft-layout": ["off", "on"],
+    "--draft-sampling": ["greedy", "probabilistic"],
     "LLAMA_SAMPLE_THREADS": ["1", "2", "4", "8", "16", "23"],
     "GGML_CUDA_FATTN_REL_DECODE_STREAMS": ["4", "8", "16", "32", "64"],
     "GGML_CUDA_FATTN_REL_DECODE_MEAN_STREAMS": ["64", "128", "256", "512", "1024"],
@@ -75,21 +76,55 @@ def post(url, route, body, timeout=60):
         return json.load(response)
 
 
+def measure_chars_per_token(url, part, target_tokens, window_chars=20000, max_windows=8):
+    """Estimate chars/token across evenly spaced windows covering the target context span."""
+    span = min(len(part), max(window_chars, target_tokens * 4))
+    if span <= window_chars:
+        offsets = [0]
+    else:
+        n_windows = min(max_windows, max(2, (span + window_chars - 1) // window_chars))
+        stride = (span - window_chars) // (n_windows - 1)
+        offsets = [i * stride for i in range(n_windows)]
+    total_chars = 0
+    total_tokens = 0
+    for pos in offsets:
+        chunk = part[pos:pos + window_chars]
+        if not chunk:
+            continue
+        total_chars += len(chunk)
+        total_tokens += len(post(url, "/tokenize", {"content": chunk})["tokens"])
+    if total_tokens <= 0:
+        raise ValueError("tokenizer returned no tokens for prompt density sample")
+    return total_chars / total_tokens
+
+
 def prompts(url, sessions, context=0):
     """One coding request a session, as the template renders it: text the model continues, so drafts are kept as in use.
     With a context, the request follows about that many tokens of this repository's own scripts, a session its own part."""
     source = "\n".join(path.read_text() for path in sorted((serve.ROOT / "scripts/glm53").glob("*.py"))) if context else ""
     rows = []
     for slot in range(sessions):
-        ask = f"Write a Python function that {SUBJECTS[slot % len(SUBJECTS)]}, with a docstring and three unit tests."
+        base_ask = f"Write a Python function that {SUBJECTS[slot % len(SUBJECTS)]}, with a docstring and three unit tests."
         if context:
-            # Cut the part by how many characters this tokenizer spends a token on
             part = (source[slot * len(source) // sessions:] + source) * (1 + context * 8 // len(source))
-            sample = part[:20000]
-            per_token = len(sample) / len(post(url, "/tokenize", {"content": sample})["tokens"])
-            ask = "Here is a module of the project.\n\n" + part[:int(context * per_token)] + "\n\n" + ask
-        text = post(url, "/apply-template", {"messages": [{"role": "user", "content": ask}]})["prompt"]
-        rows.append(post(url, "/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"])
+            per_token = measure_chars_per_token(url, part, context)
+            needed = max(1, int(context * per_token))
+            if needed > len(part):
+                part = part * (1 + needed // len(part))
+            ask = "Here is a module of the project.\n\n" + part[:needed] + "\n\n" + base_ask
+            text = post(url, "/apply-template", {"messages": [{"role": "user", "content": ask}]})["prompt"]
+            ids = post(url, "/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"]
+            if context >= 1024 and abs(len(ids) - context) > max(64, int(0.03 * context)):
+                needed = max(1, int(needed * context / max(1, len(ids))))
+                if needed > len(part):
+                    part = part * (1 + needed // len(part))
+                ask = "Here is a module of the project.\n\n" + part[:needed] + "\n\n" + base_ask
+                text = post(url, "/apply-template", {"messages": [{"role": "user", "content": ask}]})["prompt"]
+                ids = post(url, "/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"]
+            rows.append(ids)
+        else:
+            text = post(url, "/apply-template", {"messages": [{"role": "user", "content": base_ask}]})["prompt"]
+            rows.append(post(url, "/tokenize", {"content": text, "add_special": False, "parse_special": True})["tokens"])
     return rows
 
 
@@ -134,7 +169,7 @@ def ledger_of(url):
 def measure_at(url, sessions, args, context):
     """One context depth: a warm round the rate does not count, then the measured rounds; the rate is their median.
     The engine's ledger over the measured rounds goes with it: where a step's time went, whatever the model."""
-    sampling = {} if args.temperature is None else {"temperature": args.temperature}
+    sampling = {} if args.temperature is None else {"temperature": args.temperature, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
     rows = prompts(url, sessions, context)
     for _ in range(args.warm_rounds):
         read_round(url, rows, args.tokens, args.timeout, sampling)
@@ -197,9 +232,13 @@ def run_trial(base, settings, folder, args):
                     pass
                 time.sleep(1)
             ready = time.monotonic() - start
+            candidate_slots = int(argv[argv.index("-np") + 1])
+            sessions = trial_sessions_of(argv, args)
+            if not 1 <= sessions <= candidate_slots:
+                raise ValueError(f"--sessions {sessions} must be in 1..{candidate_slots}")
             # the measurement's own error (a failed depth) must survive: overwriting it with None turned a
             # failed baseline into a TypeError and marked MLflow runs FINISHED that had measured nothing
-            record = {**measure(url, int(argv[argv.index("-np") + 1]), args), "startup_seconds": round(ready, 1)}
+            record = {**measure(url, sessions, args), "startup_seconds": round(ready, 1)}
             record.setdefault("error", None)
             return record
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
@@ -208,9 +247,48 @@ def run_trial(base, settings, folder, args):
             glm_measure.terminate(server, timeout=60)
 
 
+def trial_sessions_of(argv, args):
+    """Measured client count for a candidate plan's argv (-np slot count when --sessions is omitted)."""
+    candidate_slots = int(argv[argv.index("-np") + 1])
+    requested = getattr(args, "sessions", None)
+    return requested if requested is not None else candidate_slots
+
+
+def plan_signature(argv, env):
+    """Canonical resolved server flags and env (excluding host, port, binary path) for cache key isolation."""
+    flags = []
+    i = 1
+    while i < len(argv):
+        if argv[i] in ("--port", "--host") and i + 1 < len(argv):
+            i += 2
+            continue
+        flags.append(argv[i])
+        i += 1
+    clean_env = sorted((k, v) for k, v in (env or {}).items() if k != "LD_LIBRARY_PATH")
+    return {"argv": flags, "env": clean_env}
+
+
+def measurement_of(args, sessions, draft_sampling, server_plan=None):
+    """Measurement regime dimensions folded into the trial cache key."""
+    m = {
+        "depths": getattr(args, "depths", ""),
+        "context": getattr(args, "context", 0),
+        "tokens": getattr(args, "tokens", 0),
+        "rounds": getattr(args, "rounds", 0),
+        "warm_rounds": getattr(args, "warm_rounds", 0),
+        "sessions": sessions,
+        "temperature": getattr(args, "temperature", None),
+        "draft_sampling": draft_sampling,
+    }
+    if server_plan is not None:
+        m["plan"] = server_plan
+    return m
+
+
 def key_of(build, settings, measurement=None):
     """What makes a trial already done: the build, the settings, and how it was measured -- re-running a folder with
-    other --depths/--tokens/--rounds/--context measures again instead of silently reusing the old shape."""
+    other --depths/--tokens/--rounds/--context/--sessions/--temperature/--draft-sampling measures again instead of
+    silently reusing the old shape."""
     return hashlib.sha256(json.dumps([build, sorted(settings.items()),
                                       sorted((measurement or {}).items())]).encode()).hexdigest()[:12]
 
@@ -221,25 +299,41 @@ def trials_of(out):
 
 
 def run(args):
-    space = SPACE
+    space = dict(SPACE)
+    if getattr(args, "draft_sampling", None) is not None:
+        space.pop("--draft-sampling", None)
     if args.knob:
         space = {name: values.split(",") for name, _, values in (knob.rpartition("=") for knob in args.knob)}
+    if getattr(args, "draft_sampling", None) is not None and "--draft-sampling" in space:
+        raise ValueError("conflicting --draft-sampling and --knob=--draft-sampling")
     if args.baseline:
         space = {}
     base = ["--profile", args.profile, "--server", str(args.server), "--port", str(args.port), "--tuned", str(args.tuned)]
     base += ["--packs", str(args.packs)] if args.packs else []
+    if getattr(args, "draft_sampling", None) is not None:
+        base += ["--draft-sampling", args.draft_sampling]
     base += args.option
+    base_argv, _ = plan(base, {})
+    profile_slots = int(base_argv[base_argv.index("-np") + 1])
+    base_sessions = trial_sessions_of(base_argv, args)
+    if not 1 <= base_sessions <= profile_slots:
+        raise ValueError(f"--sessions {base_sessions} must be in 1..{profile_slots}")
+    base_draft_sampling = getattr(serve.arguments(base), "draft_sampling", None)
+    if getattr(args, "draft_sampling", None) is not None and base_draft_sampling != args.draft_sampling:
+        raise ValueError(
+            f"conflicting --draft-sampling {args.draft_sampling!r} vs --option value {base_draft_sampling!r}"
+        )
     args.out.mkdir(parents=True, exist_ok=True)
     done = {t["key"]: t for t in trials_of(args.out)}
     registry = {p["name"]: p for p in tomllib.loads((serve.ROOT / "tunables.toml").read_text())["param"]}
 
-    def launched_of(settings):
+    def launched_of(settings, trial_env=None):
         """Every knob's effective value as this trial really launched it: `settings` holds only the knobs the walk
         moved, and a model fitted on those alone would place the baseline at the all-lowest corner and re-propose
         combinations the profile already ran. The launcher's OWN options are re-derived the way serve.py reads them
         (plan() renames them -- --draft-depth becomes --spec-draft-n-max, --expert-row-limit an env word -- so they
         cannot be looked up in plan()'s output); env knobs keep their names and are read from the plan's env."""
-        _, env = plan(base, settings)
+        env = trial_env if trial_env is not None else plan(base, settings)[1]
         launcher = serve.arguments(base + [word for name, value in settings.items()
                                            if name.startswith("--") for word in serve.option_words(name, value)])
         launched = dict(settings)
@@ -255,15 +349,22 @@ def run(args):
                 launched[name] = env[name]
         return launched
 
-    measurement = {"depths": getattr(args, "depths", ""), "context": getattr(args, "context", 0),
-                   "tokens": getattr(args, "tokens", 0), "rounds": getattr(args, "rounds", 0)}
-
     def trial(settings):
-        key = key_of(args.build, settings, measurement)
+        trial_argv, trial_env = plan(base, settings)
+        launched = launched_of(settings, trial_env)
+        trial_sessions = trial_sessions_of(trial_argv, args)
+        trial_draft_sampling = settings.get("--draft-sampling", launched.get("--draft-sampling", base_draft_sampling))
+        trial_measurement = measurement_of(
+            args, trial_sessions, trial_draft_sampling,
+            server_plan=plan_signature(trial_argv, trial_env),
+        )
+        key = key_of(args.build, settings, trial_measurement)
         if key not in done:
             print(f"trial {len(done)}: {settings or 'the profile as it launches'}", flush=True)
             record = {"key": key, "build": args.build, "profile": args.profile, "settings": settings,
-                      "launched": launched_of(settings),
+                      "launched": launched, "sessions": trial_sessions,
+                      "temperature": getattr(args, "temperature", None),
+                      "draft_sampling": trial_draft_sampling,
                       "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                       **run_trial(base, settings, args.out / f"{len(done):03d}-{key}", args)}
             with (args.out / "trials.jsonl").open("a") as file:
@@ -275,6 +376,10 @@ def run(args):
                 send(args.out, args.experiment)
         return done[key]
 
+    pinned = {}
+    if getattr(args, "draft_sampling", None) is not None:
+        pinned["--draft-sampling"] = base_draft_sampling
+
     best, top = {}, trial({})
     if top["tokens_per_second"] is None:
         raise ValueError("the profile as it launches gave no rate: " + (top.get("error") or "no error recorded"))
@@ -283,7 +388,8 @@ def run(args):
     def keep():
         # Written after every setting, so a search that is cut short still leaves what it found
         (args.out / "best.json").write_text(json.dumps(
-            {"profile": args.profile, "build": args.build, "settings": best, "tokens_per_second": top["tokens_per_second"],
+            {"profile": args.profile, "build": args.build, "settings": {**pinned, **best},
+             "tokens_per_second": top["tokens_per_second"],
              "baseline_tokens_per_second": baseline}, indent=1) + "\n")
 
     keep()
@@ -507,6 +613,9 @@ def arguments(argv=None):
     sub.add_argument("--server", type=Path, default=serve.ROOT / "build/bin/llama-server")
     sub.add_argument("--packs", type=Path, help="Folder of the profile's packs (default: the launcher's)")
     sub.add_argument("--port", type=int, default=8103)
+    sub.add_argument("--sessions", type=int, help="Concurrent sessions to measure, e.g. 1, 8, 23 (default: profile slots)")
+    sub.add_argument("--draft-sampling", choices=["greedy", "probabilistic"],
+                     help="Pin draft sampling mode for all trials (default: the profile's)")
     sub.add_argument("--build", default="", help="A name for the server build, kept with each trial: a new build is measured again")
     sub.add_argument("--knob", action="append", metavar="NAME=V1,V2", help="Search these values of a setting in place of the "
                      "default space; repeat for more settings (write an option as --knob=--draft-depth=2,4)")

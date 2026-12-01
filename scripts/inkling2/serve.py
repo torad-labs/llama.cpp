@@ -228,6 +228,8 @@ def arguments(argv=None):
     parser.add_argument("--prompt-step", type=int,
                         help="Prompt tokens per step beside generation (tensor-4: 256, otherwise 1024, GLM's first read; "
                              "0 removes the cap)")
+    parser.add_argument("--prompt-chunk", type=int,
+                        help="Prompt tokens per chunk passed to llama-server (default: 128)")
     parser.add_argument("--prompt-step-ms", type=int, metavar="MS",
                         help="The time a step's prompt tokens may take beside replies; the server sets their count from "
                              "its last steps, up to --prompt-step (opt-in: not read for Inkling)")
@@ -268,7 +270,7 @@ def arguments(argv=None):
                           ("f32_few", True), ("moe_fuse", True), ("mmq_tma", True),
                           ("l2_persist", True), ("l2_expert_warm", True),
                           ("router_bake", True), ("moe_route_gate", True),
-                          ("ar_copy_capture", True), ("prompt_step", 256)):
+                          ("ar_copy_capture", True), ("prompt_step", 256), ("prompt_chunk", 128)):
         if getattr(args, key) is None:
             setattr(args, key, profile.get(key, fallback))
     if args.draft is None and args.model is None:
@@ -379,6 +381,8 @@ def make_plan(args):
         raise ValueError("slot-context is from 256 tokens to under the context")
     if args.prompt_step < 0 or args.prompt_step_ms is not None and args.prompt_step_ms < 1:
         raise ValueError("prompt-step must be nonnegative and prompt-step-ms 1 or more")
+    if args.prompt_chunk < 1:
+        raise ValueError("prompt-chunk must be 1 or more")
     if args.cache_ram < -1:
         raise ValueError("cache-ram is a size in MiB (-1: no limit)")
     if args.prefix_cache_pins is not None and args.prefix_cache_pins < 0:
@@ -407,7 +411,8 @@ def make_plan(args):
     # Attention splits by heads (2 KV heads a card), so the caches split with them and are never mirrored
     argv += ["-ngl", "99", "-sm", "tensor", "-ts", "1,1,1,1", "--jinja", "-fa", "on", "--poll", "0",
              "--cache-type-k", kv, "--cache-type-v", kv,
-             "-b", str(BATCH_SIZE), "-ub", str(ubatch_size), "--prompt-step", str(args.prompt_step), "--prompt-chunk", "128"]
+             "-b", str(BATCH_SIZE), "-ub", str(ubatch_size), "--prompt-step", str(args.prompt_step),
+             "--prompt-chunk", str(args.prompt_chunk)]
     if args.prompt_step_ms is not None:
         argv += ["--prompt-step-ms", str(args.prompt_step_ms)]
     if args.attn_mask_bits:

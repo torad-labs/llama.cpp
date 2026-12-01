@@ -20,13 +20,17 @@ Stage 2 (--mode macro):
 from __future__ import annotations
 
 import argparse
+import http.client
 import itertools
 import json
 import os
 import re
+import shlex
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -540,37 +544,139 @@ def run_micro(args: argparse.Namespace) -> int:
     return 0
 
 
-def wait_server_ready(url: str, timeout_s: int = 300) -> bool:
+def port_is_open(host: str, port: int, timeout_s: float = 0.5) -> bool:
+    """Return True if a TCP listener is already accepting connections on host:port."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def wait_server_ready(
+    url: str,
+    timeout_s: int = 300,
+    proc: subprocess.Popen | None = None,
+    poll_interval: float = 1.0,
+) -> tuple[bool, str | None]:
     deadline = time.monotonic() + timeout_s
     health = url.rstrip("/") + "/health"
-    while time.monotonic() < deadline:
+    while True:
+        if proc is not None and proc.poll() is not None:
+            return False, f"candidate server exited early with code {proc.returncode}"
         try:
             with urllib.request.urlopen(health, timeout=2.0) as resp:
                 if resp.status == 200:
-                    return True
-        except (urllib.error.URLError, TimeoutError, OSError):
+                    if proc is not None and proc.poll() is not None:
+                        return False, f"candidate server exited early with code {proc.returncode}"
+                    return True, None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
             pass
-        time.sleep(1.0)
-    return False
+        if proc is not None and proc.poll() is not None:
+            return False, f"candidate server exited early with code {proc.returncode}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, f"server failed readiness check within {timeout_s}s"
+        time.sleep(min(poll_interval, remaining))
 
 
-def run_macro(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    presets_path = Path(args.presets).resolve()
-    presets = json.loads(presets_path.read_text(encoding="utf-8"))
+def resolve_server_bin(engine_dir: Path) -> Path:
+    """Resolve llama-server binary path from --engine-dir (bin dir or repo/build root)."""
+    for cand in (
+        engine_dir / "llama-server",
+        engine_dir / "bin" / "llama-server",
+        engine_dir / "build" / "bin" / "llama-server",
+    ):
+        if cand.is_file():
+            return cand
+    return engine_dir / "llama-server"
 
-    # Optional macro-level serving and AllReduce sweeps layered on top of top-presets.json.
-    ar_blocks = [x.strip() for x in args.ar_gather_blocks.split(",") if x.strip()]
-    ar_chunks = [x.strip() for x in args.ar_chunk_bytes.split(",") if x.strip()]
-    prompt_steps = [x.strip() for x in args.prompt_steps.split(",") if x.strip()]
-    prompt_chunks = [x.strip() for x in args.prompt_chunks.split(",") if x.strip()]
-    draft_depths = [x.strip() for x in args.draft_depths.split(",") if x.strip()]
-    workloads = [x.strip() for x in args.workloads.split(",") if x.strip()]
 
+def extract_tuned_from_extra_args(extra_args: list[str]) -> tuple[Path | None, list[str]]:
+    """Extract --tuned path (last wins) from extra serve.py args and return (tuned_path, remaining_args)."""
+    base_tuned: Path | None = None
+    filtered: list[str] = []
+    i = 0
+    while i < len(extra_args):
+        tok = extra_args[i]
+        if tok == "--tuned" and i + 1 < len(extra_args):
+            base_tuned = Path(extra_args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--tuned="):
+            base_tuned = Path(tok.split("=", 1)[1])
+            i += 1
+            continue
+        filtered.append(tok)
+        i += 1
+    return base_tuned, filtered
+
+
+def resolve_default_tuned_path(serve_script: str | Path) -> Path | None:
+    """Return tuned.json beside serve_script (matching serve.TUNED) when present."""
+    script_path = Path(serve_script)
+    cand = script_path.with_name("tuned.json") if script_path.exists() else Path(__file__).with_name("tuned.json")
+    return cand if cand.is_file() else None
+
+
+def _effective_profile_name(args: argparse.Namespace, extra_tokens: list[str]) -> str:
+    profile_name = args.profile or "tensor-4"
+    i = 0
+    while i < len(extra_tokens):
+        tok = extra_tokens[i]
+        if tok == "--profile" and i + 1 < len(extra_tokens):
+            profile_name = extra_tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            profile_name = tok.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+    return profile_name
+
+
+def write_trial_tuned_file(
+    out_dir: Path,
+    trial_name: str,
+    profile_name: str,
+    env_overrides: dict[str, Any],
+    base_tuned_path: Path | None = None,
+) -> Path:
+    """Write merged base --tuned JSON plus trial GGML_*/LLAMA_* env overrides to a temp JSON for serve.py."""
+    payload: dict[str, Any] = {}
+    if base_tuned_path is not None and base_tuned_path.exists():
+        text = base_tuned_path.read_text(encoding="utf-8")
+        if text.strip():
+            loaded = json.loads(text)
+            if isinstance(loaded, dict):
+                payload = dict(loaded)
+    profile_cfg = dict(payload.get(profile_name, {})) if isinstance(payload.get(profile_name), dict) else {}
+    profile_cfg.update({str(k): str(v) for k, v in env_overrides.items()})
+    payload[profile_name] = profile_cfg
+    fd, path_str = tempfile.mkstemp(prefix=f".{trial_name}_tuned_", suffix=".json", dir=str(out_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=1, sort_keys=True)
+            fp.write("\n")
+    except Exception:
+        Path(path_str).unlink(missing_ok=True)
+        raise
+    return Path(path_str)
+
+
+def build_macro_trials(
+    presets: list[dict[str, Any]],
+    max_presets: int,
+    ar_blocks: list[str],
+    ar_chunks: list[str],
+    prompt_steps: list[str],
+    prompt_chunks: list[str],
+    draft_depths: list[str],
+) -> list[dict[str, Any]]:
     trials: list[dict[str, Any]] = []
     # Stage A: evaluate every kernel preset from top-presets.json with default serving args.
-    for p in presets[: args.max_presets]:
+    for p in presets[:max_presets]:
         trials.append({
             "name": f"preset_{p['name']}",
             "env": dict(p["env"]),
@@ -588,72 +694,149 @@ def run_macro(args: argparse.Namespace) -> int:
         trials.append({"name": f"prompt_chunk_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-chunk", v]})
     for v in draft_depths:
         trials.append({"name": f"draft_depth_{v}", "env": dict(anchor_env), "serve_extra": ["--draft-depth", v]})
+    return trials
+
+
+def build_macro_commands(
+    args: argparse.Namespace,
+    trial: dict[str, Any],
+    workloads: list[str],
+    out_dir: Path,
+    tuned_path: Path | None = None,
+) -> tuple[list[str], list[tuple[str, list[str], Path]]]:
+    serve_cmd = [
+        sys.executable,
+        args.serve_script,
+        "--server", str(resolve_server_bin(Path(args.engine_dir))),
+        "--port", str(args.port),
+    ]
+    if args.profile:
+        serve_cmd += ["--profile", args.profile]
+    if tuned_path is not None:
+        serve_cmd += ["--tuned", str(tuned_path)]
+    if args.model:
+        serve_cmd += ["--model", args.model]
+    if args.extra_serve_args:
+        extra_tokens = shlex.split(args.extra_serve_args)
+        if tuned_path is not None:
+            _, extra_tokens = extract_tuned_from_extra_args(extra_tokens)
+        serve_cmd += extra_tokens
+    serve_cmd += trial["serve_extra"]
+
+    bench_cmds = []
+    for wl in workloads:
+        wl_out = out_dir / f"{trial['name']}_{wl}.json"
+        bench_cmds.append((
+            wl,
+            [
+                sys.executable,
+                args.bench_script,
+                "--url", f"http://127.0.0.1:{args.port}",
+                "--workload", wl,
+                "--out", str(wl_out),
+            ],
+            wl_out,
+        ))
+    return serve_cmd, bench_cmds
+
+
+def run_macro(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    presets_path = Path(args.presets).resolve()
+    presets = json.loads(presets_path.read_text(encoding="utf-8"))
+
+    # Optional macro-level serving and AllReduce sweeps layered on top of top-presets.json.
+    ar_blocks = [x.strip() for x in args.ar_gather_blocks.split(",") if x.strip()]
+    ar_chunks = [x.strip() for x in args.ar_chunk_bytes.split(",") if x.strip()]
+    prompt_steps = [x.strip() for x in args.prompt_steps.split(",") if x.strip()]
+    prompt_chunks = [x.strip() for x in args.prompt_chunks.split(",") if x.strip()]
+    draft_depths = [x.strip() for x in args.draft_depths.split(",") if x.strip()]
+    workloads = [x.strip() for x in args.workloads.split(",") if x.strip()]
+
+    trials = build_macro_trials(
+        presets, args.max_presets, ar_blocks, ar_chunks, prompt_steps, prompt_chunks, draft_depths
+    )
+    extra_tokens = shlex.split(args.extra_serve_args) if args.extra_serve_args else []
+    explicit_tuned, _ = extract_tuned_from_extra_args(extra_tokens)
+    base_tuned_path = explicit_tuned if explicit_tuned is not None else resolve_default_tuned_path(args.serve_script)
+    profile_name = _effective_profile_name(args, extra_tokens)
 
     macro_log = out_dir / "macro-results.jsonl"
     summary_rows: list[dict[str, Any]] = []
     with macro_log.open("w", encoding="utf-8") as log_fp:
         for t in trials:
-            serve_cmd = [
-                sys.executable,
-                args.serve_script,
-                "--engine-dir", args.engine_dir,
-                "--port", str(args.port),
-            ]
-            if args.profile:
-                serve_cmd += ["--profile", args.profile]
-            if args.model:
-                serve_cmd += ["--model", args.model]
-            if args.extra_serve_args:
-                serve_cmd += args.extra_serve_args.split()
-            serve_cmd += t["serve_extra"]
-
-            bench_cmds = []
-            for wl in workloads:
-                wl_out = out_dir / f"{t['name']}_{wl}.json"
-                bench_cmds.append((
-                    wl,
-                    [
-                        sys.executable,
-                        args.bench_script,
-                        "--url", f"http://127.0.0.1:{args.port}",
-                        "--workload", wl,
-                        "--out", str(wl_out),
-                    ],
-                    wl_out,
-                ))
-
             if args.dry_run:
+                serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir)
                 env_s = " ".join(f"{k}={v}" for k, v in sorted(t["env"].items()))
                 print(f"[DRY-RUN] {t['name']}: env=({env_s}) serve={' '.join(serve_cmd)}")
                 for wl, bcmd, _ in bench_cmds:
                     print(f"          bench[{wl}]: {' '.join(bcmd)}")
                 continue
 
-            env = os.environ.copy()
-            env.update({k: str(v) for k, v in t["env"].items()})
-            srv_log = (out_dir / f"{t['name']}_server.log").open("w", encoding="utf-8")
-            proc = subprocess.Popen(serve_cmd, env=env, stdout=srv_log, stderr=subprocess.STDOUT)
             wl_results: dict[str, Any] = {}
             ok = False
+            if port_is_open("127.0.0.1", args.port):
+                wl_results["error"] = f"port 127.0.0.1:{args.port} is already in use before server launch"
+                rec = {"name": t["name"], "ok": False, "env": t["env"], "serve_extra": t["serve_extra"], "workloads": wl_results}
+                summary_rows.append(rec)
+                log_fp.write(json.dumps(rec) + "\n")
+                log_fp.flush()
+                print(f"[macro] {t['name']} -> FAIL ({wl_results['error']})", flush=True)
+                continue
+
+            # serve.py strips inherited GGML_*/LLAMA_* env vars; pass merged overrides via per-trial --tuned JSON.
+            tuned_path = write_trial_tuned_file(
+                out_dir, t["name"], profile_name, t["env"], base_tuned_path=base_tuned_path
+            )
+            serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir, tuned_path=tuned_path)
+            base_env = os.environ.copy()
+            srv_log = (out_dir / f"{t['name']}_server.log").open("w", encoding="utf-8")
+            proc = None
             try:
-                if wait_server_ready(f"http://127.0.0.1:{args.port}", timeout_s=args.server_timeout):
+                proc = subprocess.Popen(serve_cmd, env=base_env, stdout=srv_log, stderr=subprocess.STDOUT)
+                ready, ready_err = wait_server_ready(
+                    f"http://127.0.0.1:{args.port}", timeout_s=args.server_timeout, proc=proc
+                )
+                if ready:
                     ok = True
                     for wl, bcmd, wl_out in bench_cmds:
-                        rc, out, err, wall = run_cmd(bcmd, env, timeout_s=args.bench_timeout)
-                        parsed = json.loads(wl_out.read_text(encoding="utf-8")) if wl_out.is_file() else {}
-                        wl_results[wl] = {"rc": rc, "wall_s": round(wall, 1), "data": parsed, "stderr": err[-300:]}
-                        if rc != 0:
+                        wl_out.unlink(missing_ok=True)
+                        rc, out, err, wall = run_cmd(bcmd, base_env, timeout_s=args.bench_timeout)
+                        parsed: dict[str, Any] = {}
+                        parse_err: str | None = None
+                        if not wl_out.is_file():
+                            parse_err = f"missing workload report: {wl_out.name}"
+                        else:
+                            try:
+                                loaded = json.loads(wl_out.read_text(encoding="utf-8"))
+                            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                                parse_err = f"malformed workload report JSON: {exc}"
+                            else:
+                                if not isinstance(loaded, dict) or not loaded:
+                                    parse_err = "empty or non-object workload report JSON"
+                                else:
+                                    parsed = loaded
+                        wl_entry: dict[str, Any] = {
+                            "rc": rc, "wall_s": round(wall, 1), "data": parsed, "stderr": err[-300:],
+                        }
+                        if parse_err is not None:
+                            wl_entry["error"] = parse_err
+                        wl_results[wl] = wl_entry
+                        if rc != 0 or parse_err is not None:
                             ok = False
                 else:
-                    wl_results["error"] = "server failed readiness check"
+                    wl_results["error"] = ready_err or "server failed readiness check"
             finally:
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                if proc is not None and proc.poll() is None:
+                    proc.send_signal(signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
                 srv_log.close()
+                tuned_path.unlink(missing_ok=True)
 
             rec = {"name": t["name"], "ok": ok, "env": t["env"], "serve_extra": t["serve_extra"], "workloads": wl_results}
             summary_rows.append(rec)
@@ -668,6 +851,8 @@ def run_macro(args: argparse.Namespace) -> int:
             ex_s = " ".join(r["serve_extra"]) or "(default)"
             md.append(f"| {r['name']} | {'ok' if r['ok'] else 'FAIL'} | `{env_s}` | `{ex_s}` |")
         (out_dir / "macro-summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        if any(not r["ok"] for r in summary_rows):
+            return 1
     return 0
 
 
@@ -686,7 +871,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--presets", default="", help="Path to top-presets.json for --mode macro")
     p.add_argument("--max-presets", type=int, default=6, help="Max presets from top-presets.json to test")
     p.add_argument("--serve-script", default="scripts/inkling2/serve.py", help="Server launcher script")
-    p.add_argument("--bench-script", default="cc_turns_bench.py", help="Path to cc_turns_bench.py")
+    p.add_argument("--bench-script", default="scripts/inkling2/cc_turns_bench.py", help="Path to cc_turns_bench.py")
     p.add_argument("--profile", default="", help="Profile name passed to serve.py")
     p.add_argument("--model", default="", help="Optional model path passed to serve.py")
     p.add_argument("--port", type=int, default=8080, help="Server HTTP port for macro-sweep")
