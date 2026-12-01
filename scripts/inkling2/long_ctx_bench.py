@@ -305,6 +305,34 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
     }
 
 
+def extract_prompt_cache_counts(timings: dict, usage: dict) -> tuple[int | None, int | None, int | None]:
+    """Return (prompt_n, cache_n, total_ctx_n) from timings or OpenAI usage; None when unavailable."""
+    raw_cache = timings.get("cache_n")
+    if raw_cache is None:
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            raw_cache = details.get("cached_tokens")
+    cache_n = int(raw_cache) if raw_cache is not None else None
+
+    raw_prompt = timings.get("prompt_n")
+    raw_usage_prompt = usage.get("prompt_tokens")
+    if raw_prompt is not None:
+        prompt_n = int(raw_prompt)
+        if cache_n is not None:
+            total_ctx_n = prompt_n + cache_n
+        elif raw_usage_prompt is not None:
+            total_ctx_n = int(raw_usage_prompt)
+        else:
+            total_ctx_n = None
+    elif raw_usage_prompt is not None:
+        total_ctx_n = int(raw_usage_prompt)
+        prompt_n = max(0, total_ctx_n - cache_n) if cache_n is not None else total_ctx_n
+    else:
+        prompt_n = None
+        total_ctx_n = None
+    return prompt_n, cache_n, total_ctx_n
+
+
 def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
                 temperature: float = 1.0, top_p: float = 1.0, top_k: int = 0,
                 min_p: float = 0.0, seed: int = 42) -> dict:
@@ -345,19 +373,24 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
                 except json.JSONDecodeError as exc:
                     stream_error = f"malformed SSE JSON: {exc}"
                     break
-                if isinstance(obj, dict) and obj.get("error") is not None:
+                if not isinstance(obj, dict):
+                    stream_error = f"malformed SSE payload: expected JSON object, got {type(obj).__name__}"
+                    break
+                if obj.get("error") is not None:
                     stream_error = format_stream_error(obj["error"])
                     break
-                if "usage" in obj and obj["usage"]:
+                if isinstance(obj.get("usage"), dict) and obj["usage"]:
                     usage = obj["usage"]
-                if "timings" in obj and obj["timings"]:
+                if isinstance(obj.get("timings"), dict) and obj["timings"]:
                     timings = obj["timings"]
                 choices = obj.get("choices") or []
-                if choices:
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                     c0 = choices[0]
                     if c0.get("finish_reason") is not None:
                         finish_reason = c0["finish_reason"]
                     delta = c0.get("delta") or {}
+                    if not isinstance(delta, dict):
+                        delta = {}
                     content_piece = delta.get("content") or ""
                     reasoning_piece = delta.get("reasoning_content") or ""
                     if content_piece or reasoning_piece:
@@ -400,8 +433,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     assistant_text = "".join(content_chunks) if completed else ""
     assistant_reasoning = "".join(reasoning_chunks) if completed else ""
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
-    prompt_n = int(timings.get("prompt_n") or 0)
-    cache_n = int(timings.get("cache_n") or 0)
+    prompt_n, cache_n, total_ctx_n = extract_prompt_cache_counts(timings, usage)
     pred_ms = float(timings.get("predicted_ms") or 0.0)
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
@@ -430,7 +462,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "ttft_ms": round(ttft_ms, 1),
         "prompt_n": prompt_n,
         "cache_n": cache_n,
-        "total_ctx_n": prompt_n + cache_n,
+        "total_ctx_n": total_ctx_n,
         "predicted_n": pred_n,
         "prompt_ms": round(prompt_ms, 1),
         "predicted_ms": round(pred_ms, 1),
@@ -538,12 +570,17 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
 
     ok0 = [x for x in r0 if x["completed"]]
     err0 = [{"session": i, "error": x["error"]} for i, x in enumerate(r0) if not x["completed"]]
-    tot_p0 = sum(x["prompt_n"] for x in ok0)
-    tot_c0 = sum(x["cache_n"] for x in ok0)
+    p0_vals = [x["prompt_n"] for x in ok0 if x["prompt_n"] is not None]
+    c0_vals = [x["cache_n"] for x in ok0 if x["cache_n"] is not None]
+    ctx0_vals = [x["total_ctx_n"] for x in ok0 if x["total_ctx_n"] is not None]
+    tot_p0 = sum(p0_vals) if (ok0 and len(p0_vals) == len(ok0)) else (0 if not ok0 else None)
+    tot_c0 = sum(c0_vals) if (ok0 and len(c0_vals) == len(ok0)) else (0 if not ok0 else None)
     tot_g0 = sum(x["predicted_n"] for x in ok0)
-    med_ctx0 = int(statistics.median(x["total_ctx_n"] for x in ok0)) if ok0 else 0
+    med_ctx0 = int(statistics.median(ctx0_vals)) if (ok0 and len(ctx0_vals) == len(ok0)) else (0 if not ok0 else None)
+    agg_prefill_0 = round(tot_p0 / w0, 1) if (tot_p0 is not None and w0 > 0) else (0.0 if not ok0 else None)
     icls0 = [v for x in ok0 for v in x["_inter_chunk_ms"]]
-    print(f"Turn 0 total: wall={w0:.2f}s ok={len(ok0)}/{n} med_ctx={med_ctx0} prompt_tok={tot_p0} cache_tok={tot_c0} prefill_agg={tot_p0/max(w0, 1e-6):.1f} tok/s", flush=True)
+    prefill_label = f"{tot_p0 / max(w0, 1e-6):.1f}" if tot_p0 is not None else "n/a"
+    print(f"Turn 0 total: wall={w0:.2f}s ok={len(ok0)}/{n} med_ctx={med_ctx0} prompt_tok={tot_p0} cache_tok={tot_c0} prefill_agg={prefill_label} tok/s", flush=True)
 
     turn1_indices = []
     turn1_convs = []
@@ -561,7 +598,8 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
         turn1_indices.append(i)
         turn1_convs.append(convs[i])
 
-    print(f"=== Turn 1: concurrent decode at ~{med_ctx0//1024}K context ({args.turn1_tokens} tok, c={len(turn1_convs)}/{n}) ===", flush=True)
+    ctx_label = f"~{med_ctx0 // 1024}K" if med_ctx0 is not None else "unknown"
+    print(f"=== Turn 1: concurrent decode at {ctx_label} context ({args.turn1_tokens} tok, c={len(turn1_convs)}/{n}) ===", flush=True)
     m1_before = scrape_spec_metrics(args.url)
     w1, r1_active = run_wave(
         args.url, args.model, turn1_convs, args.turn1_tokens,
@@ -585,9 +623,9 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "decode_s": 0.0,
                 "decode_tokens": 0,
                 "ttft_ms": 0.0,
-                "prompt_n": 0,
-                "cache_n": 0,
-                "total_ctx_n": 0,
+                "prompt_n": None,
+                "cache_n": None,
+                "total_ctx_n": None,
                 "predicted_n": 0,
                 "prompt_ms": 0.0,
                 "predicted_ms": 0.0,
@@ -611,9 +649,17 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
     ok1 = [x for x in r1 if x["completed"]]
     err1 = [{"session": i, "error": x["error"]} for i, x in enumerate(r1) if not x["completed"]]
     tot_g1 = sum(x["predicted_n"] for x in ok1)
-    tot_p1 = sum(x["prompt_n"] for x in ok1)
-    tot_c1 = sum(x["cache_n"] for x in ok1)
-    med_ctx1 = int(statistics.median(x["total_ctx_n"] for x in ok1)) if ok1 else 0
+    p1_vals = [x["prompt_n"] for x in ok1 if x["prompt_n"] is not None]
+    c1_vals = [x["cache_n"] for x in ok1 if x["cache_n"] is not None]
+    ctx1_vals = [x["total_ctx_n"] for x in ok1 if x["total_ctx_n"] is not None]
+    tot_p1 = sum(p1_vals) if (ok1 and len(p1_vals) == len(ok1)) else (0 if not ok1 else None)
+    tot_c1 = sum(c1_vals) if (ok1 and len(c1_vals) == len(ok1)) else (0 if not ok1 else None)
+    med_ctx1 = int(statistics.median(ctx1_vals)) if (ok1 and len(ctx1_vals) == len(ok1)) else (0 if not ok1 else None)
+    cache_hit_pct1 = (
+        round(100.0 * tot_c1 / max(1, tot_c1 + tot_p1), 2)
+        if (ok1 and tot_c1 is not None and tot_p1 is not None)
+        else (0.0 if not ok1 else None)
+    )
     med_ttft1 = statistics.median(x["ttft_ms"] for x in ok1) if ok1 else 0.0
     icls1 = [v for x in ok1 for v in x["_inter_chunk_ms"]]
     decode1 = compute_decode_metrics(r1, w1)
@@ -639,7 +685,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             "total_prompt_tokens": tot_p0,
             "total_cache_tokens": tot_c0,
             "total_predicted_tokens": tot_g0,
-            "agg_prefill_tok_s": round(tot_p0 / w0, 1) if w0 > 0 else 0.0,
+            "agg_prefill_tok_s": agg_prefill_0,
             "icl_p50_ms": round(pct(icls0, 50), 2),
             "icl_p95_ms": round(pct(icls0, 95), 2),
             "icl_p99_ms": round(pct(icls0, 99), 2),
@@ -653,7 +699,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             "median_ctx_tokens": med_ctx1,
             "total_prompt_tokens": tot_p1,
             "total_cache_tokens": tot_c1,
-            "cache_hit_pct": round(100.0 * tot_c1 / max(1, tot_c1 + tot_p1), 2),
+            "cache_hit_pct": cache_hit_pct1,
             "total_predicted_tokens": tot_g1,
             **decode1,
             "median_ttft_ms": round(med_ttft1, 1),

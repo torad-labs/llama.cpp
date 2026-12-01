@@ -488,6 +488,50 @@ class SearchRealWorldTest(unittest.TestCase):
             self.assertNotEqual(slots2_rows[0]["key"], slots2_rows[1]["key"])
             self.assertIn("must be in 1..2", slots2_rows[1]["error"])
 
+            # Fix 4 (pass 5): pinning --sessions 1 while changing --option=--slots=1 vs --option=--slots=4
+            # must produce distinct cache keys (no collision across resolved server argv).
+            out_opt = root / "out_opt"
+            for opt_slots in ("1", "4"):
+                cmd_opt = [
+                    sys.executable, search.__file__, "run", "--baseline", "--profile", "tensor-4",
+                    "--sessions", "1", f"--option=--slots={opt_slots}",
+                    "--server", str(srv), "--port", "18123", "--tokens", "6", "--rounds", "1",
+                    "--warm-rounds", "0", "--tuned", os.devnull, "--out", str(out_opt),
+                ]
+                res_opt = subprocess.run(cmd_opt, env=env, capture_output=True, text=True)
+                self.assertEqual(res_opt.returncode, 0, res_opt.stderr)
+            opt_trials = [json.loads(line) for line in (out_opt / "trials.jsonl").read_text().splitlines()]
+            self.assertEqual(len(opt_trials), 2)
+            self.assertNotEqual(opt_trials[0]["key"], opt_trials[1]["key"])
+
+            # Fix 5 (pass 5): explicit --draft-sampling on search.py run is persisted into best.json
+            # and faithfully applied by search.py apply into tuned.json.
+            out_ds = root / "out_ds"
+            tuned_ds = root / "tuned_ds.json"
+            cmd_ds = [
+                sys.executable, search.__file__, "run", "--baseline", "--profile", "tensor-4",
+                "--sessions", "1", "--draft-sampling", "probabilistic",
+                "--server", str(srv), "--port", "18123", "--tokens", "6", "--rounds", "1",
+                "--warm-rounds", "0", "--tuned", os.devnull, "--out", str(out_ds),
+            ]
+            res_ds = subprocess.run(cmd_ds, env=env, capture_output=True, text=True)
+            self.assertEqual(res_ds.returncode, 0, res_ds.stderr)
+            best_ds = json.loads((out_ds / "best.json").read_text())
+            self.assertEqual(best_ds["settings"].get("--draft-sampling"), "probabilistic")
+            res_apply = subprocess.run(
+                [sys.executable, search.__file__, "apply", "--profile", "tensor-4",
+                 "--out", str(out_ds), "--tuned", str(tuned_ds)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
+            tuned_payload = json.loads(tuned_ds.read_text())
+            self.assertEqual(tuned_payload["tensor-4"]["--draft-sampling"], "probabilistic")
+            applied_argv, _ = serve.make_plan(serve.arguments([
+                "--profile", "tensor-4", "--draft", "--tuned", str(tuned_ds),
+            ]))
+            idx = applied_argv.index("--spec-draft-sampling")
+            self.assertEqual(applied_argv[idx + 1], "probabilistic")
+
     def test_space_includes_draft_sampling_and_cli_parses_sessions(self):
         self.assertEqual(search.SPACE["--draft-sampling"], ["greedy", "probabilistic"])
         for val in search.SPACE["--draft-sampling"]:
@@ -670,6 +714,26 @@ class CcTurnsBenchTest(unittest.TestCase):
                             "mode": {"type": "string", "enum": ["fast", "full"]},
                             "level": {"type": "integer", "enum": [0, 1]},
                             "note": {"type": ["string", "null"]},
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {"path": {"type": "string"}, "line": {"type": "integer"}},
+                                    "required": ["path"],
+                                },
+                            },
+                            "cfg": {
+                                "type": "object",
+                                "properties": {"host": {"type": "string"}, "port": {"type": "integer"}},
+                                "required": ["host", "port"],
+                            },
+                            "pair": {
+                                "type": "array",
+                                "prefixItems": [{"type": "string"}, {"type": "integer"}],
+                                "items": False,
+                            },
+                            "target": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            "one": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
                         },
                         "required": ["path"],
                     },
@@ -682,6 +746,9 @@ class CcTurnsBenchTest(unittest.TestCase):
             0: {"name": "read_file", "arguments": json.dumps({
                 "path": "x.py", "limit": 10, "ratio": 0.5, "flag": True,
                 "tags": ["a"], "meta": {"k": 1}, "mode": "fast", "level": 1, "note": None,
+                "edits": [{"path": "b.py", "line": 4}],
+                "cfg": {"host": "localhost", "port": 8080},
+                "pair": ["k", 2], "target": "ok", "one": 7,
             })},
             1: {"name": "ping", "arguments": ""},  # No required fields: empty args valid.
             # Invalid cases:
@@ -700,9 +767,17 @@ class CcTurnsBenchTest(unittest.TestCase):
             14: {"name": "read_file", "arguments": '{"path": "a.py", "mode": "unknown"}'},  # Invalid enum.
             15: {"name": "read_file", "arguments": '{"path": "a.py", "level": true}'},  # bool must not match int enum.
             16: {"name": "read_file", "arguments": '{"path": "a.py", "note": 123}'},  # Wrong union type.
+            # Fix 8 (pass 5): recursive nested object/array/prefixItems/anyOf/oneOf validation.
+            17: {"name": "read_file", "arguments": '{"path": "a.py", "edits": [{}]}'},  # Missing nested required path.
+            18: {"name": "read_file", "arguments": '{"path": "a.py", "edits": [{"path": 42}]}'},  # Nested wrong type.
+            19: {"name": "read_file", "arguments": '{"path": "a.py", "cfg": {"host": "x"}}'},  # Missing nested port.
+            20: {"name": "read_file", "arguments": '{"path": "a.py", "pair": ["k", "bad"]}'},  # Wrong prefixItems type.
+            21: {"name": "read_file", "arguments": '{"path": "a.py", "pair": ["k", 1, "extra"]}'},  # Disallowed extra item.
+            22: {"name": "read_file", "arguments": '{"path": "a.py", "target": 99}'},  # Fails anyOf.
+            23: {"name": "read_file", "arguments": '{"path": "a.py", "one": true}'},  # Fails oneOf.
         }, tools)
         self.assertEqual(valid, 2)
-        self.assertEqual(invalid, 15)
+        self.assertEqual(invalid, 22)
 
     def test_sse_error_and_truncated_stream_detection(self):
         mode = {"kind": "error"}
@@ -739,6 +814,43 @@ class CcTurnsBenchTest(unittest.TestCase):
             self.assertFalse(rows_trunc[0]["non_empty"])
             self.assertEqual(summ_trunc["completed_turns"], 0)
             self.assertEqual(summ_trunc["error_turns"], 1)
+
+        # Fix 7 (pass 5): non-object SSE JSON payloads (list/string) record structured error instead of crashing.
+        for bad_payload in (b"[]", b'"hello"'):
+            def handle_bad_sse(handler, method, path, body, payload=bad_payload):
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(b"data: " + payload + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_bad_sse) as srv:
+                r = cc_turns_bench.send_turn(srv.url, "m", [{"role": "user", "content": "hi"}], [], 8, 42)
+                self.assertFalse(r["completed"])
+                self.assertIn("malformed SSE payload", r["error"])
+
+        # Fix 6 (pass 5): OpenAI usage prompt/cache fallback and None when both timings and usage omit them.
+        self.assertEqual(
+            cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}}),
+            (20, 1000, 1020),
+        )
+        self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (500, None, 500))
+        self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"completion_tokens": 16}), (None, None, None))
+
+        def handle_usage_only_no_prompt(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                  "usage": {"completion_tokens": 4}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_usage_only_no_prompt) as srv:
+            summ, rows = cc_turns_bench.run_level(srv.url, "m", [sessions[0]], 1, 1, 8, 0.0, 42)
+            self.assertEqual(summ["completed_turns"], 1)
+            self.assertIsNone(rows[0]["prompt_n"])
+            self.assertIsNone(rows[0]["cache_n"])
+            self.assertIsNone(summ["total_prompt_tokens"])
+            self.assertIsNone(summ["total_cached_tokens"])
 
     def test_sweep_kernels_workload_invocation_without_sessions_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -785,8 +897,42 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertEqual(len(srv.requests), 2)
                 self.assertTrue(srv.requests[0][2]["ignore_eos"])
 
-            # Fix 4 (pass 4): warm23 primes sessions outside the timed window before measuring.
-            with MockServer(handle) as srv:
+            # Fix 1, 2, 3 (pass 5): warm23 primes sessions outside the timed window (allowing empty 1-token
+            # EOS primes), observes real Turn 0 cache hits, and exposes projected_later_turn_tok_s cleanly.
+            primed_prompts = set()
+            warm_eos_count = {"n": 0}
+
+            def handle_warm_cached(handler, method, path, body):
+                handler.send_response(200)
+                handler.end_headers()
+                key = json.dumps(body.get("messages", []), sort_keys=True)
+                was_primed = key in primed_prompts
+                if body.get("cache_prompt", True):
+                    primed_prompts.add(key)
+                req_max = int(body.get("max_tokens", 4))
+                if req_max == 1:
+                    # Simulate immediate EOS/control token on 1-token warmup prime (0 or 1 predicted_n, empty delta).
+                    warm_eos_count["n"] += 1
+                    pred_n = 0 if warm_eos_count["n"] == 1 else 1
+                    done = {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                            "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": pred_n, "predicted_ms": 0.0,
+                                        "predicted_per_second": 0.0}}
+                    handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
+                    handler.wfile.write(b"data: [DONE]\n\n")
+                    return
+                toks = ("a", "b", "c", "d")[:req_max]
+                for tok in toks:
+                    time.sleep(0.001)
+                    ev = {"choices": [{"delta": {"content": tok}}]}
+                    handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                    handler.wfile.flush()
+                done = {"choices": [{"delta": {}, "finish_reason": "length"}],
+                        "timings": {"prompt_n": 2 if was_primed else 20, "cache_n": 18 if was_primed else 0,
+                                    "predicted_n": len(toks), "predicted_ms": 10.0}}
+                handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_warm_cached) as srv:
                 with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
                     rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "2",
                                               "--turns", "2", "--max-tokens", "4", "--out", out_path])
@@ -797,13 +943,28 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertTrue(summ["warmup"])
                 self.assertEqual(summ["warmup_completed"], 2)
                 self.assertEqual(summ["warmup_errors"], [])
+                self.assertEqual(summ["turn0_cached_tokens"], 36)
                 self.assertEqual(summ["total_turns"], 4)
                 self.assertEqual(summ["completed_turns"], 4)
+                self.assertIn("projected_later_turn_tok_s", summ)
+                self.assertNotIn("later_turn_aggregate_tok_s", summ)
+                self.assertAlmostEqual(summ["projected_later_turn_tok_s"], 600.0, places=2)
                 # 2 warmup calls (max_tokens=1, cache_prompt=True) precede the 4 timed calls (max_tokens=4).
                 self.assertEqual(len(srv.requests), 6)
                 self.assertEqual([r[2]["max_tokens"] for r in srv.requests[:2]], [1, 1])
                 self.assertTrue(all(r[2]["cache_prompt"] for r in srv.requests[:2]))
                 self.assertEqual([r[2]["max_tokens"] for r in srv.requests[2:]], [4, 4, 4, 4])
+
+            # Negative test (Fix 3): warm23 completing Turn 0 with cache_n=0 must fail with warmup_cache_miss.
+            with MockServer(handle) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "2",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                summ = report["levels"][0]["summary"]
+                self.assertEqual(summ["turn0_cached_tokens"], 0)
+                self.assertTrue(any("warmup_cache_miss" in e["error"] for e in summ["warmup_errors"]))
 
             # Warmup failure must fail the benchmark with exit code 1.
             def handle_warm_fail(handler, method, path, body):
@@ -1190,6 +1351,62 @@ class LongCtxBenchTest(unittest.TestCase):
             r = long_ctx_bench.stream_chat(srv.url, "m", [{"role": "user", "content": "hi"}], 8)
             self.assertFalse(r["completed"])
             self.assertIn("missing token accounting", r["error"])
+
+        # Fix 7 (pass 5): non-object SSE JSON payloads record malformed SSE payload error cleanly.
+        for bad_payload in (b"[]", b'"hello"'):
+            def handle_bad_sse(handler, method, path, body, payload=bad_payload):
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(b"data: " + payload + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_bad_sse) as srv:
+                r = long_ctx_bench.stream_chat(srv.url, "m", [{"role": "user", "content": "hi"}], 8)
+                self.assertFalse(r["completed"])
+                self.assertIn("malformed SSE payload", r["error"])
+
+        # Fix 6 (pass 5): OpenAI usage prompt/cache fallback and None when absent (without crashing run_point).
+        self.assertEqual(
+            long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}}),
+            (20, 1000, 1020),
+        )
+        self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (500, None, 500))
+        self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"completion_tokens": 16}), (None, None, None))
+
+        def handle_usage_only(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            is_t1 = len(body["messages"]) > 2
+            ev = (
+                {"choices": [{"delta": {"content": "turn1 ok"}, "finish_reason": "stop"}],
+                 "usage": {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}, "completion_tokens": 4}}
+                if is_t1
+                else {"choices": [{"delta": {"content": "turn0 ok"}, "finish_reason": "stop"}],
+                      "usage": {"completion_tokens": 4}}
+            )
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_usage_only) as srv, tempfile.TemporaryDirectory() as tmp:
+            args = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "1",
+                "--shared-k", "1", "--unique-k", "0", "--turn0-tokens", "4", "--turn1-tokens", "4",
+                "--out", str(Path(tmp) / "usage_only.json"),
+            ])
+            summary = long_ctx_bench.run_point(args, 1, 1, 0)
+            # Turn 0 had neither timings nor prompt_tokens -> None, never silently 0.
+            self.assertIsNone(summary["turn0"]["total_prompt_tokens"])
+            self.assertIsNone(summary["turn0"]["total_cache_tokens"])
+            self.assertIsNone(summary["turn0"]["median_ctx_tokens"])
+            self.assertIsNone(summary["turn0"]["agg_prefill_tok_s"])
+            # Turn 1 fell back to OpenAI usage.prompt_tokens + cached_tokens cleanly.
+            self.assertEqual(summary["turn1"]["total_prompt_tokens"], 20)
+            self.assertEqual(summary["turn1"]["total_cache_tokens"], 1000)
+            self.assertEqual(summary["turn1"]["median_ctx_tokens"], 1020)
+            self.assertAlmostEqual(summary["turn1"]["cache_hit_pct"], 98.04, places=2)
 
         # Fix 2 (pass 3): finish_reason=length with predicted_n < max_tokens fails explicitly.
         def handle_short_length(handler, method, path, body):

@@ -254,9 +254,23 @@ def trial_sessions_of(argv, args):
     return requested if requested is not None else candidate_slots
 
 
-def measurement_of(args, sessions, draft_sampling):
+def plan_signature(argv, env):
+    """Canonical resolved server flags and env (excluding host, port, binary path) for cache key isolation."""
+    flags = []
+    i = 1
+    while i < len(argv):
+        if argv[i] in ("--port", "--host") and i + 1 < len(argv):
+            i += 2
+            continue
+        flags.append(argv[i])
+        i += 1
+    clean_env = sorted((k, v) for k, v in (env or {}).items() if k != "LD_LIBRARY_PATH")
+    return {"argv": flags, "env": clean_env}
+
+
+def measurement_of(args, sessions, draft_sampling, server_plan=None):
     """Measurement regime dimensions folded into the trial cache key."""
-    return {
+    m = {
         "depths": getattr(args, "depths", ""),
         "context": getattr(args, "context", 0),
         "tokens": getattr(args, "tokens", 0),
@@ -265,6 +279,9 @@ def measurement_of(args, sessions, draft_sampling):
         "temperature": getattr(args, "temperature", None),
         "draft_sampling": draft_sampling,
     }
+    if server_plan is not None:
+        m["plan"] = server_plan
+    return m
 
 
 def key_of(build, settings, measurement=None):
@@ -330,7 +347,10 @@ def run(args):
         launched = launched_of(settings, trial_env)
         trial_sessions = trial_sessions_of(trial_argv, args)
         trial_draft_sampling = settings.get("--draft-sampling", launched.get("--draft-sampling", base_draft_sampling))
-        trial_measurement = measurement_of(args, trial_sessions, trial_draft_sampling)
+        trial_measurement = measurement_of(
+            args, trial_sessions, trial_draft_sampling,
+            server_plan=plan_signature(trial_argv, trial_env),
+        )
         key = key_of(args.build, settings, trial_measurement)
         if key not in done:
             print(f"trial {len(done)}: {settings or 'the profile as it launches'}", flush=True)
@@ -349,6 +369,10 @@ def run(args):
                 send(args.out, args.experiment)
         return done[key]
 
+    pinned = {}
+    if getattr(args, "draft_sampling", None) is not None:
+        pinned["--draft-sampling"] = args.draft_sampling
+
     best, top = {}, trial({})
     if top["tokens_per_second"] is None:
         raise ValueError("the profile as it launches gave no rate: " + (top.get("error") or "no error recorded"))
@@ -357,7 +381,8 @@ def run(args):
     def keep():
         # Written after every setting, so a search that is cut short still leaves what it found
         (args.out / "best.json").write_text(json.dumps(
-            {"profile": args.profile, "build": args.build, "settings": best, "tokens_per_second": top["tokens_per_second"],
+            {"profile": args.profile, "build": args.build, "settings": {**pinned, **best},
+             "tokens_per_second": top["tokens_per_second"],
              "baseline_tokens_per_second": baseline}, indent=1) + "\n")
 
     keep()
