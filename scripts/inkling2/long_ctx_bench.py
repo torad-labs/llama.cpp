@@ -306,7 +306,7 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
 
 
 def extract_prompt_cache_counts(timings: dict, usage: dict) -> tuple[int | None, int | None, int | None]:
-    """Return (prompt_n, cache_n, total_ctx_n) from timings or OpenAI usage; None when unavailable."""
+    """Return (prompt_n, cache_n, prompt_tokens_total) from timings or OpenAI usage; None when unavailable."""
     raw_cache = timings.get("cache_n")
     if raw_cache is None:
         details = usage.get("prompt_tokens_details")
@@ -319,18 +319,19 @@ def extract_prompt_cache_counts(timings: dict, usage: dict) -> tuple[int | None,
     if raw_prompt is not None:
         prompt_n = int(raw_prompt)
         if cache_n is not None:
-            total_ctx_n = prompt_n + cache_n
+            prompt_tokens_total = prompt_n + cache_n
         elif raw_usage_prompt is not None:
-            total_ctx_n = int(raw_usage_prompt)
+            prompt_tokens_total = int(raw_usage_prompt)
         else:
-            total_ctx_n = None
+            prompt_tokens_total = None
     elif raw_usage_prompt is not None:
-        total_ctx_n = int(raw_usage_prompt)
-        prompt_n = max(0, total_ctx_n - cache_n) if cache_n is not None else total_ctx_n
+        prompt_tokens_total = int(raw_usage_prompt)
+        # Never credit unsplit usage.prompt_tokens as fresh prompt_n when cached_tokens is absent.
+        prompt_n = max(0, prompt_tokens_total - cache_n) if cache_n is not None else None
     else:
         prompt_n = None
-        total_ctx_n = None
-    return prompt_n, cache_n, total_ctx_n
+        prompt_tokens_total = None
+    return prompt_n, cache_n, prompt_tokens_total
 
 
 def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
@@ -383,16 +384,35 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
                     usage = obj["usage"]
                 if isinstance(obj.get("timings"), dict) and obj["timings"]:
                     timings = obj["timings"]
-                choices = obj.get("choices") or []
-                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                    c0 = choices[0]
+                raw_choices = obj.get("choices")
+                if raw_choices is not None and not isinstance(raw_choices, list):
+                    stream_error = f"malformed SSE payload: choices must be list, got {type(raw_choices).__name__}"
+                    break
+                if raw_choices:
+                    c0 = raw_choices[0]
+                    if not isinstance(c0, dict):
+                        stream_error = f"malformed SSE payload: choice must be object, got {type(c0).__name__}"
+                        break
                     if c0.get("finish_reason") is not None:
                         finish_reason = c0["finish_reason"]
-                    delta = c0.get("delta") or {}
-                    if not isinstance(delta, dict):
-                        delta = {}
-                    content_piece = delta.get("content") or ""
-                    reasoning_piece = delta.get("reasoning_content") or ""
+                    raw_delta = c0.get("delta")
+                    if raw_delta is not None and not isinstance(raw_delta, dict):
+                        stream_error = f"malformed SSE payload: delta must be object, got {type(raw_delta).__name__}"
+                        break
+                    delta = raw_delta or {}
+                    raw_content = delta.get("content")
+                    raw_reasoning = delta.get("reasoning_content")
+                    if raw_content is not None and not isinstance(raw_content, str):
+                        stream_error = f"malformed SSE payload: delta.content must be string, got {type(raw_content).__name__}"
+                        break
+                    if raw_reasoning is not None and not isinstance(raw_reasoning, str):
+                        stream_error = (
+                            f"malformed SSE payload: delta.reasoning_content must be string, "
+                            f"got {type(raw_reasoning).__name__}"
+                        )
+                        break
+                    content_piece = raw_content or ""
+                    reasoning_piece = raw_reasoning or ""
                     if content_piece or reasoning_piece:
                         now = time.monotonic()
                         if t_first is None:
@@ -433,7 +453,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     assistant_text = "".join(content_chunks) if completed else ""
     assistant_reasoning = "".join(reasoning_chunks) if completed else ""
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
-    prompt_n, cache_n, total_ctx_n = extract_prompt_cache_counts(timings, usage)
+    prompt_n, cache_n, prompt_tokens_total = extract_prompt_cache_counts(timings, usage)
     pred_ms = float(timings.get("predicted_ms") or 0.0)
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
@@ -462,7 +482,8 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "ttft_ms": round(ttft_ms, 1),
         "prompt_n": prompt_n,
         "cache_n": cache_n,
-        "total_ctx_n": total_ctx_n,
+        "prompt_tokens_total": prompt_tokens_total,
+        "total_ctx_n": prompt_tokens_total,
         "predicted_n": pred_n,
         "prompt_ms": round(prompt_ms, 1),
         "predicted_ms": round(pred_ms, 1),
@@ -625,6 +646,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "ttft_ms": 0.0,
                 "prompt_n": None,
                 "cache_n": None,
+                "prompt_tokens_total": None,
                 "total_ctx_n": None,
                 "predicted_n": 0,
                 "prompt_ms": 0.0,

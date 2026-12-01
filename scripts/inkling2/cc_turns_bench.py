@@ -18,6 +18,7 @@ import statistics
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 
 SHARED_CODE_BLOCK = (
@@ -344,10 +345,17 @@ def _validate_json_value(value, schema):
                 if isinstance(field, str) and field not in value:
                     return False
         props = schema.get("properties")
-        if isinstance(props, dict):
-            for field, prop_val in value.items():
-                prop_schema = props.get(field)
+        props_dict = props if isinstance(props, dict) else {}
+        addl = schema.get("additionalProperties", True)
+        for field, prop_val in value.items():
+            if field in props_dict:
+                prop_schema = props_dict[field]
                 if isinstance(prop_schema, dict) and not _validate_json_value(prop_val, prop_schema):
+                    return False
+            elif addl is False:
+                return False
+            elif isinstance(addl, dict):
+                if not _validate_json_value(prop_val, addl):
                     return False
     elif isinstance(value, list):
         prefix_items = schema.get("prefixItems")
@@ -473,7 +481,7 @@ def build_turn_payload(model, messages, tools, max_tokens, seed, temperature=1.0
 
 
 def extract_prompt_cache_counts(timings, usage):
-    """Return (prompt_n, cache_n, total_ctx_n) from timings or OpenAI usage; None when unavailable."""
+    """Return (prompt_n, cache_n, prompt_tokens_total) from timings or OpenAI usage; None when unavailable."""
     raw_cache = timings.get("cache_n")
     if raw_cache is None:
         details = usage.get("prompt_tokens_details")
@@ -486,18 +494,19 @@ def extract_prompt_cache_counts(timings, usage):
     if raw_prompt is not None:
         prompt_n = int(raw_prompt)
         if cache_n is not None:
-            total_ctx_n = prompt_n + cache_n
+            prompt_tokens_total = prompt_n + cache_n
         elif raw_usage_prompt is not None:
-            total_ctx_n = int(raw_usage_prompt)
+            prompt_tokens_total = int(raw_usage_prompt)
         else:
-            total_ctx_n = None
+            prompt_tokens_total = None
     elif raw_usage_prompt is not None:
-        total_ctx_n = int(raw_usage_prompt)
-        prompt_n = max(0, total_ctx_n - cache_n) if cache_n is not None else total_ctx_n
+        prompt_tokens_total = int(raw_usage_prompt)
+        # Never credit unsplit usage.prompt_tokens as fresh prompt_n when cached_tokens is absent.
+        prompt_n = max(0, prompt_tokens_total - cache_n) if cache_n is not None else None
     else:
         prompt_n = None
-        total_ctx_n = None
-    return prompt_n, cache_n, total_ctx_n
+        prompt_tokens_total = None
+    return prompt_n, cache_n, prompt_tokens_total
 
 
 def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, top_p=1.0,
@@ -552,31 +561,78 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
                     timings = ev["timings"]
                 if isinstance(ev.get("usage"), dict) and ev["usage"]:
                     usage = ev["usage"]
-                choices = ev.get("choices") or []
-                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                    c0 = choices[0]
+                raw_choices = ev.get("choices")
+                if raw_choices is not None and not isinstance(raw_choices, list):
+                    stream_error = f"malformed SSE payload: choices must be list, got {type(raw_choices).__name__}"
+                    break
+                if raw_choices:
+                    c0 = raw_choices[0]
+                    if not isinstance(c0, dict):
+                        stream_error = f"malformed SSE payload: choice must be object, got {type(c0).__name__}"
+                        break
                     if c0.get("finish_reason") is not None:
                         finish_reason = c0["finish_reason"]
-                    delta = c0.get("delta") or {}
-                    if not isinstance(delta, dict):
-                        delta = {}
+                    raw_delta = c0.get("delta")
+                    if raw_delta is not None and not isinstance(raw_delta, dict):
+                        stream_error = f"malformed SSE payload: delta must be object, got {type(raw_delta).__name__}"
+                        break
+                    delta = raw_delta or {}
                     has_tok = False
-                    if delta.get("content"):
-                        text_parts.append(delta["content"])
-                        has_tok = True
-                    if delta.get("reasoning_content"):
-                        reasoning_parts.append(delta["reasoning_content"])
-                        has_tok = True
-                    if delta.get("tool_calls"):
-                        has_tok = True
-                        for tc in delta["tool_calls"]:
-                            idx = tc.get("index", 0)
-                            entry = tool_calls.setdefault(idx, {"name": "", "arguments": ""})
-                            fn = tc.get("function") or {}
-                            if fn.get("name"):
-                                entry["name"] += fn["name"]
-                            if fn.get("arguments"):
-                                entry["arguments"] += fn["arguments"]
+                    content_piece = delta.get("content")
+                    if content_piece is not None:
+                        if not isinstance(content_piece, str):
+                            stream_error = f"malformed SSE payload: delta.content must be string, got {type(content_piece).__name__}"
+                            break
+                        if content_piece:
+                            text_parts.append(content_piece)
+                            has_tok = True
+                    reasoning_piece = delta.get("reasoning_content")
+                    if reasoning_piece is not None:
+                        if not isinstance(reasoning_piece, str):
+                            stream_error = (
+                                f"malformed SSE payload: delta.reasoning_content must be string, "
+                                f"got {type(reasoning_piece).__name__}"
+                            )
+                            break
+                        if reasoning_piece:
+                            reasoning_parts.append(reasoning_piece)
+                            has_tok = True
+                    raw_tcs = delta.get("tool_calls")
+                    if raw_tcs is not None:
+                        if not isinstance(raw_tcs, list):
+                            stream_error = f"malformed SSE payload: delta.tool_calls must be list, got {type(raw_tcs).__name__}"
+                            break
+                        if raw_tcs:
+                            has_tok = True
+                            for tc in raw_tcs:
+                                if not isinstance(tc, dict):
+                                    stream_error = f"malformed SSE payload: tool_call must be object, got {type(tc).__name__}"
+                                    break
+                                fn = tc.get("function")
+                                if fn is not None and not isinstance(fn, dict):
+                                    stream_error = f"malformed SSE payload: tool_call.function must be object, got {type(fn).__name__}"
+                                    break
+                                fn = fn or {}
+                                fn_name = fn.get("name")
+                                fn_args = fn.get("arguments")
+                                if fn_name is not None and not isinstance(fn_name, str):
+                                    stream_error = f"malformed SSE payload: tool_call.function.name must be string, got {type(fn_name).__name__}"
+                                    break
+                                if fn_args is not None and not isinstance(fn_args, str):
+                                    stream_error = (
+                                        f"malformed SSE payload: tool_call.function.arguments must be string, "
+                                        f"got {type(fn_args).__name__}"
+                                    )
+                                    break
+                                raw_idx = tc.get("index", 0)
+                                idx = raw_idx if (isinstance(raw_idx, int) and not isinstance(raw_idx, bool)) else 0
+                                entry = tool_calls.setdefault(idx, {"name": "", "arguments": ""})
+                                if fn_name:
+                                    entry["name"] += fn_name
+                                if fn_args:
+                                    entry["arguments"] += fn_args
+                            if stream_error is not None:
+                                break
                     if has_tok:
                         if first_tok_t is None:
                             first_tok_t = now
@@ -630,7 +686,7 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         decode_end = None
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
 
-    prompt_n, cache_n, total_ctx_n = extract_prompt_cache_counts(timings, usage)
+    prompt_n, cache_n, prompt_tokens_total = extract_prompt_cache_counts(timings, usage)
     pred_ms = float(timings.get("predicted_ms") or 0.0)
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     queue_ms = float(timings.get("queue_ms") or 0.0)
@@ -656,7 +712,8 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "t_end": t1,
         "prompt_n": prompt_n,
         "cache_n": cache_n,
-        "total_ctx_n": total_ctx_n,
+        "prompt_tokens_total": prompt_tokens_total,
+        "total_ctx_n": prompt_tokens_total,
         "prompt_ms": prompt_ms,
         "queue_ms": queue_ms,
         "start_wait_ms": start_wait_ms,
@@ -713,7 +770,7 @@ def warmup_sessions(url, model, chosen, seed, temperature=1.0, top_p=1.0, top_k=
 
 def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, seed,
               temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, ignore_eos=False,
-              cache_prompt=True, warmup=False):
+              cache_prompt=True, warmup=False, level_tag=None):
     chosen = sessions[:concurrency]
     if warmup:
         warmup_wall_s, warmup_completed, warmup_errors = warmup_sessions(
@@ -771,12 +828,17 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
         if (turn0 and len(turn0_cache_vals) == len(turn0))
         else (0 if not turn0 else None)
     )
-    if warmup and not warmup_errors and turn0 and turn0_cache_vals and sum(turn0_cache_vals) == 0:
-        warmup_errors.append({
-            "session_idx": None,
-            "task_id": None,
-            "error": "warmup_cache_miss: warmup=True completed Turn 0 with 0 cached prompt tokens",
-        })
+    if warmup and not warmup_errors:
+        for r in turn0:
+            if r["cache_n"] is None or r["cache_n"] <= 0:
+                warmup_errors.append({
+                    "session_idx": r["session_idx"],
+                    "task_id": r["task_id"],
+                    "error": (
+                        f"warmup_cache_miss: session {r['session_idx']} Turn 0 reported "
+                        f"cache_n={r['cache_n']!r} (expected > 0 after warmup)"
+                    ),
+                })
     per_stream_vals = [r["predicted_per_s"] for r in ok_results if r["predicted_per_s"] is not None]
     later_per_stream_vals = [r["predicted_per_s"] for r in later if r["predicted_per_s"] is not None]
     all_streams_timed = bool(ok_results) and len(per_stream_vals) == len(ok_results)
@@ -824,6 +886,7 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
         cache_hit_later = None
     summary = {
         "concurrency": concurrency,
+        "level_tag": level_tag,
         "turns_per_session": turns,
         "warmup": warmup,
         "warmup_wall_s": round(warmup_wall_s, 2),
@@ -936,6 +999,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-cache-prompt", action="store_true", default=None)
     ap.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
                     help="Prime session KV prefixes outside the timed window before measuring (default on for warm23)")
+    ap.add_argument("--run-id", default=None,
+                    help="Optional run nonce for per-level prompt isolation (default: fresh random id per run)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -1037,17 +1102,30 @@ def apply_target_ctx_padding(sessions, target_ctx_tokens, max_sessions=None):
     return pad_tokens
 
 
+def tag_sessions_for_level(sessions, level_tag):
+    """Clone session cuts with a shared per-level nonce prefix to prevent cross-level and cross-run KV carryover."""
+    if not level_tag:
+        return sessions
+    prefix = f"[bench {level_tag}]"
+    cache = {}
+    return [
+        {**sess, "cuts": pad_session_cuts(sess["cuts"], prefix, cache=cache)}
+        for sess in sessions
+    ]
+
+
 def main(argv=None):
     args = parse_args(argv)
     levels = args.level_list
     need = max(levels)
+    run_id = getattr(args, "run_id", None) or uuid.uuid4().hex[:8]
     selected = load_sessions(args, need)
     session_source = getattr(args, "session_source", "file")
     sessions_file = getattr(args, "resolved_sessions_file", None)
     if session_source == "synthetic":
         print("WARNING: using synthetic sessions (no real sessions file provided)", flush=True)
     pad_tokens = apply_target_ctx_padding(selected, args.target_ctx_tokens, max_sessions=need)
-    print(f"Loaded {len(selected)} sessions (source={session_source}, tools={len(selected[0]['tools'])}, "
+    print(f"Loaded {len(selected)} sessions (source={session_source}, run_id={run_id}, tools={len(selected[0]['tools'])}, "
           f"workload={args.workload}, target_ctx_tokens={args.target_ctx_tokens}, pad_tokens={pad_tokens}); "
           f"running levels {levels}", flush=True)
 
@@ -1055,6 +1133,7 @@ def main(argv=None):
         f"{args.workload}:synthetic" if (args.workload and session_source == "synthetic") else args.workload
     )
     report = {
+        "run_id": run_id,
         "workload": args.workload,
         "workload_effective": workload_effective,
         "warmup": args.warmup,
@@ -1071,11 +1150,14 @@ def main(argv=None):
         "pad_tokens": pad_tokens,
         "levels": [],
     }
-    for lvl in levels:
-        print(f"=== Running concurrency={lvl}, turns={args.turns}, max_tokens={args.max_tokens}, warmup={args.warmup} ===", flush=True)
-        summ, rows = run_level(args.url, args.model, selected, lvl, args.turns, args.max_tokens, args.stagger, args.seed,
+    for idx, lvl in enumerate(levels):
+        level_tag = f"run={run_id} level={lvl} idx={idx}"
+        level_sessions = tag_sessions_for_level(selected[:lvl], level_tag)
+        print(f"=== Running concurrency={lvl}, turns={args.turns}, max_tokens={args.max_tokens}, warmup={args.warmup}, tag={level_tag} ===", flush=True)
+        summ, rows = run_level(args.url, args.model, level_sessions, lvl, args.turns, args.max_tokens, args.stagger, args.seed,
                                temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, min_p=args.min_p,
-                               ignore_eos=args.ignore_eos, cache_prompt=not args.no_cache_prompt, warmup=args.warmup)
+                               ignore_eos=args.ignore_eos, cache_prompt=not args.no_cache_prompt,
+                               warmup=args.warmup, level_tag=level_tag)
         print(json.dumps(summ), flush=True)
         report["levels"].append({"summary": summ, "turns": [{k: v for k, v in r.items() if k != "inter_chunk_ms"} for r in rows]})
 

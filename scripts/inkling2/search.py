@@ -275,6 +275,7 @@ def measurement_of(args, sessions, draft_sampling, server_plan=None):
         "context": getattr(args, "context", 0),
         "tokens": getattr(args, "tokens", 0),
         "rounds": getattr(args, "rounds", 0),
+        "warm_rounds": getattr(args, "warm_rounds", 0),
         "sessions": sessions,
         "temperature": getattr(args, "temperature", None),
         "draft_sampling": draft_sampling,

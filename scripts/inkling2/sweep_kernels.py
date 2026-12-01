@@ -554,23 +554,30 @@ def wait_server_ready(url: str, timeout_s: int = 300) -> bool:
     return False
 
 
-def run_macro(args: argparse.Namespace) -> int:
-    out_dir = Path(args.out).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    presets_path = Path(args.presets).resolve()
-    presets = json.loads(presets_path.read_text(encoding="utf-8"))
+def resolve_server_bin(engine_dir: Path) -> Path:
+    """Resolve llama-server binary path from --engine-dir (bin dir or repo/build root)."""
+    for cand in (
+        engine_dir / "llama-server",
+        engine_dir / "bin" / "llama-server",
+        engine_dir / "build" / "bin" / "llama-server",
+    ):
+        if cand.is_file():
+            return cand
+    return engine_dir / "llama-server"
 
-    # Optional macro-level serving and AllReduce sweeps layered on top of top-presets.json.
-    ar_blocks = [x.strip() for x in args.ar_gather_blocks.split(",") if x.strip()]
-    ar_chunks = [x.strip() for x in args.ar_chunk_bytes.split(",") if x.strip()]
-    prompt_steps = [x.strip() for x in args.prompt_steps.split(",") if x.strip()]
-    prompt_chunks = [x.strip() for x in args.prompt_chunks.split(",") if x.strip()]
-    draft_depths = [x.strip() for x in args.draft_depths.split(",") if x.strip()]
-    workloads = [x.strip() for x in args.workloads.split(",") if x.strip()]
 
+def build_macro_trials(
+    presets: list[dict[str, Any]],
+    max_presets: int,
+    ar_blocks: list[str],
+    ar_chunks: list[str],
+    prompt_steps: list[str],
+    prompt_chunks: list[str],
+    draft_depths: list[str],
+) -> list[dict[str, Any]]:
     trials: list[dict[str, Any]] = []
     # Stage A: evaluate every kernel preset from top-presets.json with default serving args.
-    for p in presets[: args.max_presets]:
+    for p in presets[:max_presets]:
         trials.append({
             "name": f"preset_{p['name']}",
             "env": dict(p["env"]),
@@ -585,42 +592,72 @@ def run_macro(args: argparse.Namespace) -> int:
     for v in prompt_steps:
         trials.append({"name": f"prompt_step_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-step", v]})
     for v in prompt_chunks:
-        trials.append({"name": f"prompt_chunk_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-chunk", v]})
+        trials.append({"name": f"prompt_chunk_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-shape-rows", v]})
     for v in draft_depths:
         trials.append({"name": f"draft_depth_{v}", "env": dict(anchor_env), "serve_extra": ["--draft-depth", v]})
+    return trials
+
+
+def build_macro_commands(
+    args: argparse.Namespace,
+    trial: dict[str, Any],
+    workloads: list[str],
+    out_dir: Path,
+) -> tuple[list[str], list[tuple[str, list[str], Path]]]:
+    serve_cmd = [
+        sys.executable,
+        args.serve_script,
+        "--server", str(resolve_server_bin(Path(args.engine_dir))),
+        "--port", str(args.port),
+    ]
+    if args.profile:
+        serve_cmd += ["--profile", args.profile]
+    if args.model:
+        serve_cmd += ["--model", args.model]
+    if args.extra_serve_args:
+        serve_cmd += args.extra_serve_args.split()
+    serve_cmd += trial["serve_extra"]
+
+    bench_cmds = []
+    for wl in workloads:
+        wl_out = out_dir / f"{trial['name']}_{wl}.json"
+        bench_cmds.append((
+            wl,
+            [
+                sys.executable,
+                args.bench_script,
+                "--url", f"http://127.0.0.1:{args.port}",
+                "--workload", wl,
+                "--out", str(wl_out),
+            ],
+            wl_out,
+        ))
+    return serve_cmd, bench_cmds
+
+
+def run_macro(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    presets_path = Path(args.presets).resolve()
+    presets = json.loads(presets_path.read_text(encoding="utf-8"))
+
+    # Optional macro-level serving and AllReduce sweeps layered on top of top-presets.json.
+    ar_blocks = [x.strip() for x in args.ar_gather_blocks.split(",") if x.strip()]
+    ar_chunks = [x.strip() for x in args.ar_chunk_bytes.split(",") if x.strip()]
+    prompt_steps = [x.strip() for x in args.prompt_steps.split(",") if x.strip()]
+    prompt_chunks = [x.strip() for x in args.prompt_chunks.split(",") if x.strip()]
+    draft_depths = [x.strip() for x in args.draft_depths.split(",") if x.strip()]
+    workloads = [x.strip() for x in args.workloads.split(",") if x.strip()]
+
+    trials = build_macro_trials(
+        presets, args.max_presets, ar_blocks, ar_chunks, prompt_steps, prompt_chunks, draft_depths
+    )
 
     macro_log = out_dir / "macro-results.jsonl"
     summary_rows: list[dict[str, Any]] = []
     with macro_log.open("w", encoding="utf-8") as log_fp:
         for t in trials:
-            serve_cmd = [
-                sys.executable,
-                args.serve_script,
-                "--engine-dir", args.engine_dir,
-                "--port", str(args.port),
-            ]
-            if args.profile:
-                serve_cmd += ["--profile", args.profile]
-            if args.model:
-                serve_cmd += ["--model", args.model]
-            if args.extra_serve_args:
-                serve_cmd += args.extra_serve_args.split()
-            serve_cmd += t["serve_extra"]
-
-            bench_cmds = []
-            for wl in workloads:
-                wl_out = out_dir / f"{t['name']}_{wl}.json"
-                bench_cmds.append((
-                    wl,
-                    [
-                        sys.executable,
-                        args.bench_script,
-                        "--url", f"http://127.0.0.1:{args.port}",
-                        "--workload", wl,
-                        "--out", str(wl_out),
-                    ],
-                    wl_out,
-                ))
+            serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir)
 
             if args.dry_run:
                 env_s = " ".join(f"{k}={v}" for k, v in sorted(t["env"].items()))
@@ -686,7 +723,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--presets", default="", help="Path to top-presets.json for --mode macro")
     p.add_argument("--max-presets", type=int, default=6, help="Max presets from top-presets.json to test")
     p.add_argument("--serve-script", default="scripts/inkling2/serve.py", help="Server launcher script")
-    p.add_argument("--bench-script", default="cc_turns_bench.py", help="Path to cc_turns_bench.py")
+    p.add_argument("--bench-script", default="scripts/inkling2/cc_turns_bench.py", help="Path to cc_turns_bench.py")
     p.add_argument("--profile", default="", help="Profile name passed to serve.py")
     p.add_argument("--model", default="", help="Optional model path passed to serve.py")
     p.add_argument("--port", type=int, default=8080, help="Server HTTP port for macro-sweep")
@@ -694,7 +731,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--ar-gather-blocks", default="4,8,12,16", help="GGML_CUDA_AR_GATHER_BLOCKS values")
     p.add_argument("--ar-chunk-bytes", default="0,65536,131072,262144", help="GGML_CUDA_AR_COPY_CHUNK_BYTES values")
     p.add_argument("--prompt-steps", default="512,1024,2048", help="--prompt-step values")
-    p.add_argument("--prompt-chunks", default="64,128,256", help="--prompt-chunk values")
+    p.add_argument("--prompt-chunks", default="64,128,256", help="--prompt-shape-rows values")
     p.add_argument("--draft-depths", default="2,3,4", help="--draft-depth values")
     p.add_argument("--extra-serve-args", default="", help="Extra flags passed to serve.py")
     p.add_argument("--server-timeout", type=int, default=300, help="Seconds to wait for llama-server /health")

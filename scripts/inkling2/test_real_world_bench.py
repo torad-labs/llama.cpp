@@ -23,6 +23,7 @@ import mixed_prefill
 import qualify
 import search
 import serve
+import sweep_kernels
 
 
 class MockServer:
@@ -388,15 +389,18 @@ class ChurnRealWorldTest(unittest.TestCase):
 
 class SearchRealWorldTest(unittest.TestCase):
     def test_cache_key_isolation_for_sessions_temp_and_draft_sampling(self):
-        base = SimpleNamespace(depths="65536", context=0, tokens=192, rounds=3, temperature=1.0)
+        base = SimpleNamespace(depths="65536", context=0, tokens=192, rounds=3, warm_rounds=1, temperature=1.0)
         k_23_t1_g = search.key_of("b1", {}, search.measurement_of(base, 23, "greedy"))
         k_8_t1_g = search.key_of("b1", {}, search.measurement_of(base, 8, "greedy"))
         k_1_t1_g = search.key_of("b1", {}, search.measurement_of(base, 1, "greedy"))
         k_23_t1_p = search.key_of("b1", {}, search.measurement_of(base, 23, "probabilistic"))
-        t0 = SimpleNamespace(depths="65536", context=0, tokens=192, rounds=3, temperature=0.0)
+        t0 = SimpleNamespace(depths="65536", context=0, tokens=192, rounds=3, warm_rounds=1, temperature=0.0)
         k_23_t0_g = search.key_of("b1", {}, search.measurement_of(t0, 23, "greedy"))
+        # Fix 4 (pass 6): warm_rounds changes must produce a distinct cache key.
+        w0 = SimpleNamespace(depths="65536", context=0, tokens=192, rounds=3, warm_rounds=0, temperature=1.0)
+        k_23_w0_g = search.key_of("b1", {}, search.measurement_of(w0, 23, "greedy"))
 
-        keys = [k_23_t1_g, k_8_t1_g, k_1_t1_g, k_23_t1_p, k_23_t0_g]
+        keys = [k_23_t1_g, k_8_t1_g, k_1_t1_g, k_23_t1_p, k_23_t0_g, k_23_w0_g]
         self.assertEqual(len(keys), len(set(keys)))
         self.assertEqual(k_23_t1_g, search.key_of("b1", {}, search.measurement_of(base, 23, "greedy")))
 
@@ -734,6 +738,16 @@ class CcTurnsBenchTest(unittest.TestCase):
                             },
                             "target": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                             "one": {"oneOf": [{"type": "integer"}, {"type": "string"}]},
+                            "strict_obj": {
+                                "type": "object",
+                                "properties": {"a": {"type": "string"}},
+                                "additionalProperties": False,
+                            },
+                            "typed_map": {
+                                "type": "object",
+                                "properties": {"name": {"type": "string"}},
+                                "additionalProperties": {"type": "integer"},
+                            },
                         },
                         "required": ["path"],
                     },
@@ -749,6 +763,8 @@ class CcTurnsBenchTest(unittest.TestCase):
                 "edits": [{"path": "b.py", "line": 4}],
                 "cfg": {"host": "localhost", "port": 8080},
                 "pair": ["k", 2], "target": "ok", "one": 7,
+                "strict_obj": {"a": "ok"},
+                "typed_map": {"name": "m", "extra_count": 3},
             })},
             1: {"name": "ping", "arguments": ""},  # No required fields: empty args valid.
             # Invalid cases:
@@ -775,9 +791,13 @@ class CcTurnsBenchTest(unittest.TestCase):
             21: {"name": "read_file", "arguments": '{"path": "a.py", "pair": ["k", 1, "extra"]}'},  # Disallowed extra item.
             22: {"name": "read_file", "arguments": '{"path": "a.py", "target": 99}'},  # Fails anyOf.
             23: {"name": "read_file", "arguments": '{"path": "a.py", "one": true}'},  # Fails oneOf.
+            # Fix 6 (pass 6): additionalProperties False and typed schema dict.
+            24: {"name": "read_file", "arguments": '{"path": "a.py", "strict_obj": {"a": "ok", "extra": 1}}'},
+            25: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {"name": "m", "bad": "str"}}'},
+            26: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {"name": "m", "bad": true}}'},
         }, tools)
         self.assertEqual(valid, 2)
-        self.assertEqual(invalid, 22)
+        self.assertEqual(invalid, 25)
 
     def test_sse_error_and_truncated_stream_detection(self):
         mode = {"kind": "error"}
@@ -815,8 +835,18 @@ class CcTurnsBenchTest(unittest.TestCase):
             self.assertEqual(summ_trunc["completed_turns"], 0)
             self.assertEqual(summ_trunc["error_turns"], 1)
 
-        # Fix 7 (pass 5): non-object SSE JSON payloads (list/string) record structured error instead of crashing.
-        for bad_payload in (b"[]", b'"hello"'):
+        # Fix 7 (pass 5) + Fix 3 (pass 6): non-object SSE payloads and malformed nested delta/tool_calls fields
+        # record structured malformed SSE payload errors instead of raising AttributeError/TypeError.
+        bad_payloads = (
+            b"[]",
+            b'"hello"',
+            json.dumps({"choices": [{"delta": {"content": 123}}]}).encode(),
+            json.dumps({"choices": [{"delta": {"reasoning_content": ["x"]}}]}).encode(),
+            json.dumps({"choices": [{"delta": {"tool_calls": [123]}}]}).encode(),
+            json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": "bad"}]}}]}).encode(),
+            json.dumps({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "f", "arguments": 42}}]}}]}).encode(),
+        )
+        for bad_payload in bad_payloads:
             def handle_bad_sse(handler, method, path, body, payload=bad_payload):
                 handler.send_response(200)
                 handler.end_headers()
@@ -828,12 +858,13 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertFalse(r["completed"])
                 self.assertIn("malformed SSE payload", r["error"])
 
-        # Fix 6 (pass 5): OpenAI usage prompt/cache fallback and None when both timings and usage omit them.
+        # Fix 6 (pass 5) + Fix 2 (pass 6): OpenAI usage fallback keeps unsplit prompt_tokens in prompt_tokens_total
+        # without crediting it as fresh prompt_n when cached_tokens is absent.
         self.assertEqual(
             cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}}),
             (20, 1000, 1020),
         )
-        self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (500, None, 500))
+        self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (None, None, 500))
         self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"completion_tokens": 16}), (None, None, None))
 
         def handle_usage_only_no_prompt(handler, method, path, body):
@@ -955,7 +986,8 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertTrue(all(r[2]["cache_prompt"] for r in srv.requests[:2]))
                 self.assertEqual([r[2]["max_tokens"] for r in srv.requests[2:]], [4, 4, 4, 4])
 
-            # Negative test (Fix 3): warm23 completing Turn 0 with cache_n=0 must fail with warmup_cache_miss.
+            # Negative test (Fix 3 pass 5 + Fix 1 pass 6): warm23 must require EVERY Turn 0 session to report
+            # cache_n > 0; partial warm (1 warm + 1 cold) AND missing cache_n (None) must BOTH fail exit 1.
             with MockServer(handle) as srv:
                 with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
                     rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "2",
@@ -964,7 +996,105 @@ class CcTurnsBenchTest(unittest.TestCase):
                 report = json.loads(Path(out_path).read_text())
                 summ = report["levels"][0]["summary"]
                 self.assertEqual(summ["turn0_cached_tokens"], 0)
-                self.assertTrue(any("warmup_cache_miss" in e["error"] for e in summ["warmup_errors"]))
+                self.assertEqual(len(summ["warmup_errors"]), 2)
+                self.assertTrue(all("warmup_cache_miss" in e["error"] for e in summ["warmup_errors"]))
+
+            # Partial warm (session 0 cached, session 1 cold) must fail with per-session warmup_cache_miss.
+            def handle_partial_warm(handler, method, path, body):
+                handler.send_response(200)
+                handler.end_headers()
+                sys_txt = body["messages"][0]["content"]
+                req_max = int(body.get("max_tokens", 4))
+                is_sess0 = "synth-000" in sys_txt
+                ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                      "timings": {"prompt_n": 2 if (req_max > 1 and is_sess0) else 20,
+                                  "cache_n": 18 if (req_max > 1 and is_sess0) else 0,
+                                  "predicted_n": 1 if req_max == 1 else 4, "predicted_ms": 10.0}}
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_partial_warm) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "2",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                werrs = report["levels"][0]["summary"]["warmup_errors"]
+                self.assertEqual(len(werrs), 1)
+                self.assertEqual(werrs[0]["session_idx"], 1)
+                self.assertIn("warmup_cache_miss", werrs[0]["error"])
+
+            # Missing cache_n (usage-only without cached_tokens) on warm23 must ALSO fail exit 1.
+            def handle_no_cache_stats(handler, method, path, body):
+                handler.send_response(200)
+                handler.end_headers()
+                ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 20, "completion_tokens": 1}}
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_no_cache_stats) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "1",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                werrs = report["levels"][0]["summary"]["warmup_errors"]
+                self.assertEqual(len(werrs), 1)
+                self.assertIn("cache_n=None", werrs[0]["error"])
+
+            # Fix 5 (pass 6): multi-level --levels 1,2 isolates each level with a distinct shared level_tag prefix.
+            with MockServer(handle) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--levels", "1,2",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 0)
+                report = json.loads(Path(out_path).read_text())
+                tag0 = report["levels"][0]["summary"]["level_tag"]
+                tag1 = report["levels"][1]["summary"]["level_tag"]
+                self.assertNotEqual(tag0, tag1)
+                self.assertIn(report["run_id"], tag0)
+                self.assertIn(report["run_id"], tag1)
+                lvl1_sys = srv.requests[0][2]["messages"][0]["content"]
+                lvl2_sys_a = srv.requests[1][2]["messages"][0]["content"]
+                lvl2_sys_b = srv.requests[2][2]["messages"][0]["content"]
+                self.assertTrue(lvl1_sys.startswith(f"[bench {tag0}]"))
+                self.assertTrue(lvl2_sys_a.startswith(f"[bench {tag1}]"))
+                self.assertTrue(lvl2_sys_b.startswith(f"[bench {tag1}]"))
+                # Level 1 and Level 2 prompts diverge at token 1, while Level 2 sessions share the same prefix.
+                self.assertNotEqual(lvl1_sys[: len(f"[bench {tag0}]")], lvl2_sys_a[: len(f"[bench {tag1}]")])
+
+            # Fix 7 (pass 6): sweep_kernels macro command builder emits valid serve.py and cc_turns_bench.py CLI args.
+            engine_dir = Path(tmp) / "engine"
+            engine_dir.mkdir()
+            fake_srv = engine_dir / "llama-server"
+            fake_srv.write_text("#!/bin/sh\n", encoding="utf-8")
+            sw_args = sweep_kernels.parse_args([
+                "--mode", "macro", "--engine-dir", str(engine_dir),
+                "--out", str(Path(tmp) / "macro"), "--presets", str(Path(tmp) / "p.json"),
+                "--profile", "tensor-4",
+            ])
+            self.assertEqual(sw_args.bench_script, "scripts/inkling2/cc_turns_bench.py")
+            macro_trials = sweep_kernels.build_macro_trials(
+                [{"name": "base", "env": {}}, {"name": "top1", "env": {"FOO": "1"}}],
+                max_presets=2, ar_blocks=["8"], ar_chunks=["65536"],
+                prompt_steps=["512"], prompt_chunks=["64", "128", "256"], draft_depths=["3"],
+            )
+            for trial in macro_trials:
+                serve_cmd, bench_cmds = sweep_kernels.build_macro_commands(
+                    sw_args, trial, ["warm23", "c8-fixed"], Path(tmp) / "macro"
+                )
+                self.assertNotIn("--engine-dir", serve_cmd)
+                self.assertIn("--server", serve_cmd)
+                self.assertEqual(serve_cmd[serve_cmd.index("--server") + 1], str(fake_srv))
+                # Every generated serve_cmd must parse cleanly with real serve.arguments().
+                parsed_serve = serve.arguments([*serve_cmd[2:], "--tuned", os.devnull])
+                self.assertEqual(parsed_serve.server, fake_srv)
+                # Every generated bench_cmd must parse cleanly with real cc_turns_bench.parse_args().
+                for wl, bcmd, _ in bench_cmds:
+                    self.assertEqual(bcmd[1], "scripts/inkling2/cc_turns_bench.py")
+                    parsed_bench = cc_turns_bench.parse_args(bcmd[2:])
+                    self.assertEqual(parsed_bench.workload, wl)
 
             # Warmup failure must fail the benchmark with exit code 1.
             def handle_warm_fail(handler, method, path, body):
@@ -1352,8 +1482,14 @@ class LongCtxBenchTest(unittest.TestCase):
             self.assertFalse(r["completed"])
             self.assertIn("missing token accounting", r["error"])
 
-        # Fix 7 (pass 5): non-object SSE JSON payloads record malformed SSE payload error cleanly.
-        for bad_payload in (b"[]", b'"hello"'):
+        # Fix 7 (pass 5) + Fix 3 (pass 6): non-object SSE payloads and non-string delta fields fail cleanly.
+        bad_payloads = (
+            b"[]",
+            b'"hello"',
+            json.dumps({"choices": [{"delta": {"content": 123}}]}).encode(),
+            json.dumps({"choices": [{"delta": {"reasoning_content": {"bad": 1}}}]}).encode(),
+        )
+        for bad_payload in bad_payloads:
             def handle_bad_sse(handler, method, path, body, payload=bad_payload):
                 handler.send_response(200)
                 handler.end_headers()
@@ -1365,12 +1501,13 @@ class LongCtxBenchTest(unittest.TestCase):
                 self.assertFalse(r["completed"])
                 self.assertIn("malformed SSE payload", r["error"])
 
-        # Fix 6 (pass 5): OpenAI usage prompt/cache fallback and None when absent (without crashing run_point).
+        # Fix 6 (pass 5) + Fix 2 (pass 6): OpenAI usage fallback keeps unsplit prompt_tokens in prompt_tokens_total
+        # without crediting it as fresh prompt_n or agg_prefill_tok_s when cached_tokens is absent.
         self.assertEqual(
             long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}}),
             (20, 1000, 1020),
         )
-        self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (500, None, 500))
+        self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (None, None, 500))
         self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"completion_tokens": 16}), (None, None, None))
 
         def handle_usage_only(handler, method, path, body):
@@ -1385,7 +1522,7 @@ class LongCtxBenchTest(unittest.TestCase):
                  "usage": {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}, "completion_tokens": 4}}
                 if is_t1
                 else {"choices": [{"delta": {"content": "turn0 ok"}, "finish_reason": "stop"}],
-                      "usage": {"completion_tokens": 4}}
+                      "usage": {"prompt_tokens": 500, "completion_tokens": 4}}
             )
             handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
             handler.wfile.write(b"data: [DONE]\n\n")
@@ -1397,10 +1534,11 @@ class LongCtxBenchTest(unittest.TestCase):
                 "--out", str(Path(tmp) / "usage_only.json"),
             ])
             summary = long_ctx_bench.run_point(args, 1, 1, 0)
-            # Turn 0 had neither timings nor prompt_tokens -> None, never silently 0.
+            # Turn 0 had unsplit prompt_tokens=500 without cached_tokens: total_ctx=500, fresh prompt_n/prefill=None.
             self.assertIsNone(summary["turn0"]["total_prompt_tokens"])
             self.assertIsNone(summary["turn0"]["total_cache_tokens"])
-            self.assertIsNone(summary["turn0"]["median_ctx_tokens"])
+            self.assertEqual(summary["turn0"]["median_ctx_tokens"], 500)
+            self.assertEqual(summary["turn0_sessions"][0]["prompt_tokens_total"], 500)
             self.assertIsNone(summary["turn0"]["agg_prefill_tok_s"])
             # Turn 1 fell back to OpenAI usage.prompt_tokens + cached_tokens cleanly.
             self.assertEqual(summary["turn1"]["total_prompt_tokens"], 20)
