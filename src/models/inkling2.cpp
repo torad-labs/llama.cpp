@@ -104,6 +104,52 @@ void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
+// Allocate the stack before its GGUF members. The loader writes the original named views, not a second copy.
+std::vector<ggml_tensor *> llama_model_inkling2::pack_projections(llama_model_loader & ml, ggml_context * ctx) {
+    std::vector<ggml_tensor *> originals, parents;
+    for (auto * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) { originals.push_back(t); }
+    std::unordered_set<ggml_tensor *> available(originals.begin(), originals.end());
+    attn_stacks.resize(n_layer_phys());
+    const auto head_features = [](size_t i) { return i == 2 || i == 3; };
+    for (int il = 0; il < n_layer_phys(); ++il) {
+        auto & layer = layers[il];
+        const auto parts = layer.attn_projections();
+        const size_t n = hparams.is_swa(il) ? parts.size() : 4;
+        for (size_t i = 0; i < n; ++i) {
+            auto * first = parts[i];
+            if (!available.count(first) || first->view_src || first->type == GGML_TYPE_NVFP4 || hdmd.weight_blocks.count(first->name)) { continue; }
+            unsigned mask = 0;
+            int64_t rows = 0;
+            for (size_t j = i; j < n; ++j) {
+                auto * w = parts[j];
+                if (!available.count(w) || w->view_src || w->type != first->type || hdmd.weight_blocks.count(w->name) ||
+                        prec_policy.prec_src1.count(w) != prec_policy.prec_src1.count(first)) { continue; }
+                // Short relative/sink rows would send the entire Q/K/V product through the MMQ tail kernel.
+                if (head_features(i) != head_features(j)) { continue; }
+                mask |= 1u << j;
+                rows += w->ne[1];
+            }
+            if (rows == first->ne[1]) { continue; }
+            auto * parent = ggml_new_tensor_2d(ctx, first->type, first->ne[0], rows);
+            ggml_format_name(parent, "blk.%d.attn_stack_%u.weight", il, mask);
+            attn_stacks[il].push_back({parent, mask});
+            parents.push_back(parent);
+            ml.storage_only.insert(parent);
+            if (prec_policy.prec_src1.count(first)) { prec_policy.prec_src1[parent] = prec_policy.prec_src1.at(first); }
+            size_t offset = 0;
+            for (size_t j = i; j < n; ++j) {
+                if (!(mask & (1u << j))) { continue; }
+                auto * w = parts[j];
+                w->view_src = parent;
+                w->view_offs = offset;
+                offset += ggml_nbytes(w);
+            }
+        }
+    }
+    if (!parents.empty()) { parents.insert(parents.end(), originals.begin(), originals.end()); }
+    return parents;
+}
+
 bool llama_model_inkling2::load_tensors(llama_model_loader & ml) {
     if (!llama_model_base::load_tensors(ml)) {
         return false;
@@ -666,7 +712,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(ggml_tensor * cur, ggml_tens
     auto * past = ggml_view_3d(ctx0, history, kernel - 1, channels, ns, history->nb[1], history->nb[2], offset*history->nb[1]);
     auto * input = cur;
     if (input->ne[1] != nt || input->ne[2] != ns) {
-        input = ggml_reshape_3d(ctx0, input, channels, nt, ns);
+        input = ggml_is_contiguous(input) ? ggml_reshape_3d(ctx0, input, channels, nt, ns) :
+            ggml_view_3d(ctx0, input, channels, nt, ns, input->nb[1], nt*input->nb[1], 0);
     }
     auto * x = ggml_concat(ctx0, past, ggml_transpose(ctx0, input), 0);
     // Only the tail needed by build_conv_state_store has to be joined across channel groups.
@@ -958,12 +1005,29 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     // Group adjacent K-quant products ({q, gate}, {k, v_raw}) before F32 {r, sinks} for CUDA few-row MMQ groups.
     const bool proj_group_legacy = ggml_env_switch("LLAMA_INKLING2_PROJ_GROUP_LEGACY");
-    auto * q     = build_lora_mm(l.wq, inputs[0]);
-    auto * r     = build_lora_mm(l.attn_rel, inputs[0]);
-    auto * sinks = build_lora_mm(l.attn_sink_proj, inputs[0]);
-    auto * gate  = build_lora_mm(l.wqkv_gate, inputs[0]);
-    auto * k     = build_lora_mm(l.wk, inputs[1]);
-    auto * v_raw = proj_group_legacy ? nullptr : build_lora_mm(l.wv, inputs[2]);
+    const auto weights = l.attn_projections();
+    std::array<ggml_tensor *, 6> products = {};
+    const bool stack = !proj_group_legacy && !ggml_env_switch("LLAMA_INKLING2_STACK_PROJ_LEGACY") &&
+        loras->empty() && !cparams.cb_eval && !messages;
+    const auto & stacks = static_cast<const llama_model_inkling2 &>(model).attn_stacks;
+    if (stack && !stacks.empty()) {
+        for (const auto & group : stacks[il]) {
+            auto * mm = build_lora_mm(group.weight, inputs[0]);
+            // Schedule like quantizations together before a separate V product takes over the shared Q8 input.
+            if (ggml_is_quantized(group.weight->type)) { ggml_build_forward_expand(gf, mm); }
+            size_t offset = 0;
+            for (size_t i = 0; i < weights.size(); ++i) {
+                if (!(group.members & (1u << i))) { continue; }
+                products[i] = ggml_view_2d(ctx0, mm, weights[i]->ne[1], n_tokens, mm->nb[1], offset);
+                offset += weights[i]->ne[1]*mm->nb[0];
+            }
+        }
+    }
+    for (size_t i = 0; i < (proj_group_legacy ? 5u : weights.size()); ++i) {
+        if (!products[i]) { products[i] = build_lora_mm(weights[i], inputs[i < 4 ? 0 : i - 3]); }
+    }
+    auto [q, gate, r, sinks, k, v_raw] = products;
+    if (!ggml_is_contiguous(sinks)) { sinks = ggml_cont(ctx0, sinks); }
     if (proj_group_legacy) {
         for (auto * t : {q, r, sinks, gate, k}) {
             ggml_build_forward_expand(gf, t);
@@ -980,7 +1044,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     k = convolve(k, l.attn_k_conv, swa ? nullptr : build_lora_mm(l.attn_k_conv_proj, inputs[1]), history, 0, windows, il);
     auto * v = convolve(v_raw ? v_raw : build_lora_mm(l.wv, inputs[2]), l.attn_v_conv,
             swa ? nullptr : build_lora_mm(l.attn_v_conv_proj, inputs[2]), history, kv, windows, il);
-    q = clip(ggml_reshape_3d(ctx0, q, hd, nh, n_tokens), l.attn_q_clip, hparams.f_qk_clip, il);
+    const auto by_head = [&](ggml_tensor * x, int64_t width) {
+        return ggml_is_contiguous(x) ? ggml_reshape_3d(ctx0, x, width, nh, n_tokens) :
+            ggml_view_3d(ctx0, x, width, nh, n_tokens, width*x->nb[0], x->nb[1], 0);
+    };
+    q = clip(by_head(q, hd), l.attn_q_clip, hparams.f_qk_clip, il);
     k = clip(ggml_reshape_3d(ctx0, k, hd, nk, n_tokens), nullptr, hparams.f_qk_clip, il);
     v = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, v, hd, nk, n_tokens), hparams.f_norm_rms_eps);
     if (loop_diag_on()) {
@@ -1007,7 +1075,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             seen[3] = v;
         }
     }
-    r = clip(ggml_reshape_3d(ctx0, r, hparams.n_relative, nh, n_tokens), l.attn_rel_clip, hparams.f_relative_clip, il);
+    r = clip(by_head(r, hparams.n_relative), l.attn_rel_clip, hparams.f_relative_clip, il);
     if (!swa && tau) {
         q = ggml_mul(ctx0, q, tau);
         r = ggml_mul(ctx0, r, tau);

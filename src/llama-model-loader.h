@@ -71,6 +71,7 @@ struct llama_model_loader {
 
     int n_kv      = 0;
     int n_tensors = 0;
+    std::set<const ggml_tensor *> storage_only; // storage shared by named weight views, not an input tensor
     int n_created = 0;
 
     uint64_t n_elements = 0;

@@ -2615,6 +2615,13 @@ struct llama_model_inkling2 : public llama_model_base {
 
     bool load_tensors(llama_model_loader & ml) override;
 
+    struct projection_stack {
+        ggml_tensor * weight;
+        unsigned members;
+    };
+    std::vector<std::vector<projection_stack>> attn_stacks;
+    std::vector<ggml_tensor *> pack_projections(llama_model_loader & ml, ggml_context * ctx);
+
     struct router_bake {
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buffer;

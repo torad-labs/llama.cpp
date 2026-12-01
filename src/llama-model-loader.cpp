@@ -1231,6 +1231,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (it == ctx_map.end()) {
             // one ggml context per buffer type
             int max_n_tensors = n_tensors;
+            if (get_arch() == LLM_ARCH_INKLING2) { max_n_tensors += 3*hparams.n_layer(); }
             max_n_tensors += 1;                   // duplicated output tensor
             max_n_tensors += hparams.n_layer()*2; // duplicated rope freq tensors
             if (files.empty()) {
@@ -1662,7 +1663,7 @@ bool llama_model_loader::load_all_data(
         void * progress_callback_user_data) {
     if (files.empty()) {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            set_tensor_data(t, set_tensor_data_ud);
+            if (!storage_only.count(t)) { set_tensor_data(t, set_tensor_data_ud); }
         }
         return true;
     }
