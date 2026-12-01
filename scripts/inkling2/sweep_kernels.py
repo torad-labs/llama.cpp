@@ -615,8 +615,7 @@ def extract_tuned_from_extra_args(extra_args: list[str]) -> tuple[Path | None, l
 def resolve_default_tuned_path(serve_script: str | Path) -> Path | None:
     """Return tuned.json beside serve_script (matching serve.TUNED) when present."""
     script_path = Path(serve_script)
-    base_dir = script_path.resolve().parent if script_path.exists() else Path(__file__).resolve().parent
-    cand = base_dir / "tuned.json"
+    cand = script_path.with_name("tuned.json") if script_path.exists() else Path(__file__).with_name("tuned.json")
     return cand if cand.is_file() else None
 
 
