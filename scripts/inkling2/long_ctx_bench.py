@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import http.client
 import json
 import math
 import re
@@ -135,7 +136,7 @@ def scrape_spec_metrics(url: str, timeout: float = 15.0) -> dict | None:
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/metrics", timeout=timeout) as resp:
             body = resp.read().decode("utf-8", errors="replace")
-    except (OSError, urllib.error.URLError):
+    except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError):
         return None
     return parse_spec_metrics(body)
 
@@ -194,20 +195,24 @@ def build_assistant_turn(result: dict) -> dict:
         raise ValueError(f"cannot build assistant turn from incomplete response: {result.get('error')}")
     content = result.get("assistant_text") or ""
     reasoning = result.get("assistant_reasoning") or ""
+    if not content and not reasoning:
+        raise ValueError("cannot build assistant turn from empty assistant reply")
     if reasoning:
         return {"role": "assistant", "content": content, "reasoning_content": reasoning}
-    return {"role": "assistant", "content": content or "Understood."}
+    return {"role": "assistant", "content": content}
 
 
 def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
-    """Compute exact wave decode rates over actual [first_tok, end] decode spans."""
+    """Compute wave decode rates over post-first tokens (predicted_n - 1) and [t_first, t_last] spans."""
     completed = [s for s in sessions if s.get("completed") and not s.get("error")]
     total_pred = sum(s["predicted_n"] for s in completed)
     spans = [
-        (s["_t_first"], s["_t_end"], s["predicted_n"])
+        (s["_t_first"], s["_t_last"], max(0, s["predicted_n"] - 1))
         for s in completed
-        if s.get("_t_first") is not None and s["_t_end"] > s["_t_first"]
+        if s.get("_t_first") is not None and s.get("_t_last") is not None
+        and s["_t_last"] > s["_t_first"] and s["predicted_n"] >= 2
     ]
+    total_decode_tokens = sum(n for _, _, n in spans)
     active_span_s = (max(e for _, e, _ in spans) - min(st for st, _, _ in spans)) if spans else 0.0
     union_s = area = 0.0
     if spans:
@@ -222,9 +227,10 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
     stream_rates = [s["stream_tok_s"] for s in completed if s["stream_tok_s"] > 0]
     return {
         "active_decode_span_s": round(active_span_s, 3),
+        "decode_tokens": total_decode_tokens,
         "e2e_decode_tok_s": round(total_pred / wave_wall_s, 2) if wave_wall_s > 0 else 0.0,
-        "agg_decode_tok_s": round(total_pred / active_span_s, 2) if active_span_s > 0 else 0.0,
-        "measured_decode_tok_s": round(total_pred / union_s, 2) if union_s > 0 else 0.0,
+        "agg_decode_tok_s": round(total_decode_tokens / active_span_s, 2) if active_span_s > 0 else 0.0,
+        "measured_decode_tok_s": round(total_decode_tokens / union_s, 2) if union_s > 0 else 0.0,
         "mean_concurrent_decoding": round(area / union_s, 2) if union_s > 0 else 0.0,
         "median_per_stream_tok_s": round(statistics.median(stream_rates), 2) if stream_rates else 0.0,
         "mean_per_stream_tok_s": round(statistics.mean(stream_rates), 2) if stream_rates else 0.0,
@@ -246,6 +252,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     )
     t0 = time.monotonic()
     t_first = None
+    t_last = None
     chunk_ts = []
     content_chunks = []
     reasoning_chunks = []
@@ -289,6 +296,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
                         now = time.monotonic()
                         if t_first is None:
                             t_first = now
+                        t_last = now
                         chunk_ts.append(now)
                         if content_piece:
                             content_chunks.append(content_piece)
@@ -297,24 +305,46 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     except urllib.error.HTTPError as exc:
         err_body = exc.read(4096).decode("utf-8", errors="replace")
         stream_error = f"HTTP {exc.code}: {err_body}"
-    except (OSError, urllib.error.URLError) as exc:
-        stream_error = f"transport error: {exc}"
+    except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
+        stream_error = f"transport error: {type(exc).__name__}: {exc}"
 
     t1 = time.monotonic()
+    raw_pred_n = timings.get("predicted_n")
+    if raw_pred_n is None:
+        raw_pred_n = usage.get("completion_tokens")
+    has_output = bool(content_chunks or reasoning_chunks)
     if stream_error is None and not (saw_done or finish_reason is not None):
         stream_error = "truncated stream: EOF before terminal completion"
+    if stream_error is None and raw_pred_n is None:
+        stream_error = "missing token accounting: no timings.predicted_n or usage.completion_tokens"
+    if stream_error is None and not has_output:
+        stream_error = "empty reply: no assistant content or reasoning_content delivered"
+    if stream_error is None and int(raw_pred_n) <= 0:
+        stream_error = "invalid token accounting: non-positive completion token count"
+
     completed = stream_error is None
+    pred_n = int(raw_pred_n) if raw_pred_n is not None else 0
     assistant_text = "".join(content_chunks) if completed else ""
     assistant_reasoning = "".join(reasoning_chunks) if completed else ""
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
-    pred_n = int(timings.get("predicted_n") or usage.get("completion_tokens") or 0)
     prompt_n = int(timings.get("prompt_n") or 0)
     cache_n = int(timings.get("cache_n") or 0)
     pred_ms = float(timings.get("predicted_ms") or 0.0)
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
-    decode_s = (t1 - t_first) if (t_first is not None and t1 > t_first) else (pred_ms / 1000.0 if pred_ms > 0 else 0.0)
-    stream_tok_s = (pred_n / decode_s) if (completed and pred_n > 0 and decode_s > 0) else 0.0
+    decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
+    decode_s = (
+        (t_last - t_first)
+        if (completed and t_first is not None and t_last is not None and t_last > t_first and pred_n >= 2)
+        else 0.0
+    )
+    client_stream_tok_s = (decode_tokens / decode_s) if (decode_tokens > 0 and decode_s > 0) else 0.0
+    server_tok_s = (
+        float(timings["predicted_per_second"])
+        if timings.get("predicted_per_second")
+        else (pred_n / (pred_ms / 1000.0) if pred_ms > 0 else 0.0)
+    )
+    stream_tok_s = (server_tok_s if server_tok_s > 0 else client_stream_tok_s) if completed else 0.0
     display_text = assistant_text or assistant_reasoning
     return {
         "completed": completed,
@@ -323,6 +353,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "saw_done": saw_done,
         "wall_s": round(t1 - t0, 3),
         "decode_s": round(decode_s, 3),
+        "decode_tokens": decode_tokens,
         "ttft_ms": round(ttft_ms, 1),
         "prompt_n": prompt_n,
         "cache_n": cache_n,
@@ -330,6 +361,8 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "predicted_n": pred_n,
         "prompt_ms": round(prompt_ms, 1),
         "predicted_ms": round(pred_ms, 1),
+        "server_tok_s": round(server_tok_s, 2) if completed else 0.0,
+        "client_stream_tok_s": round(client_stream_tok_s, 2),
         "stream_tok_s": round(stream_tok_s, 2),
         "icl_p50_ms": round(pct(inter_chunk_ms, 50), 2),
         "icl_p95_ms": round(pct(inter_chunk_ms, 95), 2),
@@ -340,6 +373,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "text_tail": display_text[-80:],
         "_inter_chunk_ms": inter_chunk_ms,
         "_t_first": t_first,
+        "_t_last": t_last,
         "_t_end": t1,
     }
 
@@ -468,6 +502,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "saw_done": False,
                 "wall_s": 0.0,
                 "decode_s": 0.0,
+                "decode_tokens": 0,
                 "ttft_ms": 0.0,
                 "prompt_n": 0,
                 "cache_n": 0,
@@ -475,6 +510,8 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "predicted_n": 0,
                 "prompt_ms": 0.0,
                 "predicted_ms": 0.0,
+                "server_tok_s": 0.0,
+                "client_stream_tok_s": 0.0,
                 "stream_tok_s": 0.0,
                 "icl_p50_ms": 0.0,
                 "icl_p95_ms": 0.0,
@@ -485,6 +522,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "text_tail": "",
                 "_inter_chunk_ms": [],
                 "_t_first": None,
+                "_t_last": None,
                 "_t_end": 0.0,
             })
 

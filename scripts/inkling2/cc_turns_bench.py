@@ -9,6 +9,7 @@ tool-call validity across concurrency levels (e.g. 1, 4, 8, 23 sessions).
 """
 import argparse
 import concurrent.futures
+import http.client
 import json
 import math
 import os
@@ -89,22 +90,50 @@ def build_shared_code_prefix(approx_tokens, chars_per_token=2.45):
     return "".join(parts)
 
 
+def _system_content_key(content):
+    if content is None:
+        return ("none", "")
+    if isinstance(content, str):
+        return ("str", content)
+    return ("json", json.dumps(content, sort_keys=True, separators=(",", ":")))
+
+
+def _prepend_shared_prefix(content, shared_prefix):
+    if content is None or content == "":
+        return shared_prefix
+    if isinstance(content, str):
+        return shared_prefix + "\n\n" + content
+    if isinstance(content, list):
+        parts = [dict(p) if isinstance(p, dict) else p for p in content]
+        if (parts and isinstance(parts[0], dict)
+                and parts[0].get("type") in ("text", "input_text", None)
+                and isinstance(parts[0].get("text"), str)):
+            parts[0]["text"] = shared_prefix + "\n\n" + parts[0]["text"]
+        elif parts and isinstance(parts[0], str):
+            parts[0] = shared_prefix + "\n\n" + parts[0]
+        else:
+            parts.insert(0, {"type": "text", "text": shared_prefix})
+        return parts
+    return shared_prefix + "\n\n" + str(content)
+
+
 def pad_session_cuts(cuts, shared_prefix, cache=None):
     """Prepend shared_prefix before any per-session system tail, deduplicating padded system dicts."""
     if not shared_prefix:
         return cuts
     if cache is None:
         cache = {}
-    bare_sys = cache.setdefault(None, {"role": "system", "content": shared_prefix})
+    bare_sys = cache.setdefault(("bare", ""), {"role": "system", "content": shared_prefix})
     padded = []
     for prefix in cuts:
         msgs = list(prefix)
         if msgs and msgs[0].get("role") == "system":
-            orig_content = msgs[0].get("content") or ""
-            sys_msg = cache.get(orig_content)
+            orig_content = msgs[0].get("content")
+            key = _system_content_key(orig_content)
+            sys_msg = cache.get(key)
             if sys_msg is None:
-                sys_msg = {**msgs[0], "content": shared_prefix + "\n\n" + orig_content}
-                cache[orig_content] = sys_msg
+                sys_msg = {**msgs[0], "content": _prepend_shared_prefix(orig_content, shared_prefix)}
+                cache[key] = sys_msg
             msgs[0] = sys_msg
         else:
             msgs.insert(0, bare_sys)
@@ -189,20 +218,22 @@ def normalize_messages(raw_msgs):
         elif role == "tool":
             cid = m.get("tool_call_id")
             name = m.get("name")
+            matched_id = False
             if cid:
                 # Match by tool_call_id first so out-of-order parallel tool results keep exact names.
-                if not name and cid in id_to_name:
-                    name = id_to_name[cid]
+                if cid in id_to_name:
+                    matched_id = True
+                    if not name:
+                        name = id_to_name[cid]
                 for k, (p_cid, p_name) in enumerate(pending_calls):
                     if p_cid == cid:
+                        matched_id = True
                         if not name:
                             name = p_name
                         pending_calls.pop(k)
                         break
-                if not name and pending_calls:
-                    _, p_name = pending_calls.pop(0)
-                    name = p_name
-            elif pending_calls:
+            if not matched_id and pending_calls:
+                # Missing or unmatched tool_call_id: pair with both the popped call's id and name.
                 p_cid, p_name = pending_calls.pop(0)
                 cid = p_cid
                 name = name or p_name
@@ -319,8 +350,10 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
     )
     t0 = time.monotonic()
     first_tok_t = None
+    last_tok_t = None
     chunk_ts = []
     text_parts = []
+    reasoning_parts = []
     tool_calls = {}
     timings = {}
     usage = {}
@@ -362,6 +395,7 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
                         text_parts.append(delta["content"])
                         has_tok = True
                     if delta.get("reasoning_content"):
+                        reasoning_parts.append(delta["reasoning_content"])
                         has_tok = True
                     if delta.get("tool_calls"):
                         has_tok = True
@@ -376,32 +410,56 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
                     if has_tok:
                         if first_tok_t is None:
                             first_tok_t = now
+                        last_tok_t = now
                         chunk_ts.append(now)
     except urllib.error.HTTPError as exc:
         body = exc.read(4096).decode("utf-8", "replace")
         stream_error = f"HTTP {exc.code} on /v1/chat/completions: {body}"
-    except (OSError, urllib.error.URLError) as exc:
-        stream_error = f"transport error: {exc}"
+    except (http.client.HTTPException, urllib.error.URLError, OSError, TimeoutError) as exc:
+        stream_error = f"transport error: {type(exc).__name__}: {exc}"
 
     t1 = time.monotonic()
+    raw_pred_n = timings.get("predicted_n")
+    if raw_pred_n is None:
+        raw_pred_n = usage.get("completion_tokens")
+    has_output = bool(text_parts or reasoning_parts or tool_calls)
+
     if stream_error is None and not (saw_done or finish_reason is not None):
         stream_error = "truncated stream: EOF before terminal completion"
+    if stream_error is None and raw_pred_n is None:
+        stream_error = "missing token accounting: no timings.predicted_n or usage.completion_tokens"
+    if stream_error is None and has_output and int(raw_pred_n) <= 0:
+        stream_error = "invalid token accounting: reported 0 tokens despite delivered output"
+    if stream_error is None and ignore_eos and int(raw_pred_n) < max_tokens:
+        stream_error = (
+            f"short fixed-length generation: predicted {int(raw_pred_n)} < max_tokens {max_tokens} "
+            f"with ignore_eos=True"
+        )
+
     completed = stream_error is None
-    ttft_ms = ((first_tok_t - t0) * 1000.0) if first_tok_t else (t1 - t0) * 1000.0
-    gen_s = (t1 - first_tok_t) if first_tok_t else 0.0
+    pred_n = int(raw_pred_n) if raw_pred_n is not None else 0
+    ttft_ms = ((first_tok_t - t0) * 1000.0) if first_tok_t is not None else (t1 - t0) * 1000.0
+    decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
+    decode_s = (
+        (last_tok_t - first_tok_t)
+        if (completed and first_tok_t is not None and last_tok_t is not None and last_tok_t > first_tok_t and pred_n >= 2)
+        else 0.0
+    )
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
 
-    pred_n = int(timings.get("predicted_n") or usage.get("completion_tokens") or len(chunk_ts))
     prompt_n = int(timings.get("prompt_n") or 0)
     cache_n = int(timings.get("cache_n") or 0)
-    pred_ms = float(timings.get("predicted_ms") or (gen_s * 1000.0))
+    pred_ms = float(timings.get("predicted_ms") or 0.0)
     prompt_ms = float(timings.get("prompt_ms") or 0.0)
     queue_ms = float(timings.get("queue_ms") or 0.0)
     start_wait_ms = float(timings.get("start_wait_ms") or 0.0)
-    pred_per_s = (
-        float(timings.get("predicted_per_second") or (pred_n / (pred_ms / 1000.0) if pred_ms > 0 else 0.0))
-        if completed else 0.0
+    server_pred_per_s = (
+        float(timings["predicted_per_second"])
+        if timings.get("predicted_per_second")
+        else (pred_n / (pred_ms / 1000.0) if pred_ms > 0 else 0.0)
     )
+    client_pred_per_s = (decode_tokens / decode_s) if (decode_tokens > 0 and decode_s > 0) else 0.0
+    pred_per_s = (server_pred_per_s if server_pred_per_s > 0 else client_pred_per_s) if completed else 0.0
 
     if completed:
         valid_tools, invalid_tools = validate_tool_calls(tool_calls, tools)
@@ -413,8 +471,11 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "error": stream_error,
         "saw_done": saw_done,
         "wall_s": t1 - t0,
+        "decode_s": decode_s,
+        "decode_tokens": decode_tokens,
         "ttft_ms": ttft_ms,
-        "t_first": first_tok_t or t0,
+        "t_first": first_tok_t,
+        "t_last": last_tok_t,
         "t_end": t1,
         "prompt_n": prompt_n,
         "cache_n": cache_n,
@@ -423,6 +484,8 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "start_wait_ms": start_wait_ms,
         "predicted_n": pred_n,
         "predicted_ms": pred_ms,
+        "server_predicted_per_s": server_pred_per_s if completed else 0.0,
+        "client_predicted_per_s": client_pred_per_s,
         "predicted_per_s": pred_per_s,
         "inter_chunk_ms": inter_chunk_ms,
         "icl_p50_ms": round(pct(inter_chunk_ms, 50), 2),
@@ -431,7 +494,7 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
         "finish_reason": finish_reason,
         "valid_tools": valid_tools,
         "invalid_tools": invalid_tools,
-        "non_empty": completed and bool(text_parts or tool_calls or pred_n > 0),
+        "non_empty": completed and (has_output or pred_n > 0),
     }
 
 
@@ -503,10 +566,19 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
     later_http_tok_ms = [r["http_tok_overhead_ms"] for r in later]
     if ok_results:
         max_turn = max(r["turn_idx"] for r in ok_results)
-        last_wave = [r for r in ok_results if r["turn_idx"] == max_turn]
-        w0 = max(r["t_first"] for r in last_wave)
-        w1 = min(r["t_end"] for r in last_wave)
-        overlap_s = max(0.0, w1 - w0)
+        last_wave = [
+            r for r in ok_results
+            if r["turn_idx"] == max_turn
+            and r["t_first"] is not None
+            and r["t_last"] is not None
+            and r["t_last"] > r["t_first"]
+        ]
+        if last_wave:
+            w0 = max(r["t_first"] for r in last_wave)
+            w1 = min(r["t_last"] for r in last_wave)
+            overlap_s = max(0.0, w1 - w0)
+        else:
+            overlap_s = 0.0
     else:
         overlap_s = 0.0
 
@@ -562,12 +634,20 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
 
 
 def measured_decode(turns):
-    """Tokens over the time some stream decodes, and the mean number decoding, from each turn's first token to its end.
+    """Post-first tokens (predicted_n - 1) over the union of active [t_first, t_last] decode intervals.
 
     later_turn_aggregate_tok_s is the median per-stream rate times the user count: it assumes every user decodes at
     once, and reads high when turns do not overlap. This is what the streams produced together.
     """
-    spans = [(r["t_first"], r["t_end"], r["predicted_n"]) for r in turns if r["t_end"] > r["t_first"]]
+    spans = [
+        (r["t_first"], r["t_last"], max(0, r["predicted_n"] - 1))
+        for r in turns
+        if r.get("completed", True)
+        and r.get("t_first") is not None
+        and r.get("t_last") is not None
+        and r["t_last"] > r["t_first"]
+        and r["predicted_n"] >= 2
+    ]
     if not spans:
         return 0.0, 0.0
     union = area = 0.0
@@ -662,7 +742,7 @@ def load_sessions(args, need):
                 continue
             row = json.loads(line)
             cuts, tools = extract_turn_cuts(row, max_turns=args.turns, max_chars=effective_max_chars)
-            if len(cuts) >= min(2, args.turns):
+            if len(cuts) >= args.turns:
                 loaded.append({
                     "task_id": (row.get("metadata") or {}).get("task_id", f"sess-{idx}"),
                     "cuts": cuts,
@@ -671,7 +751,7 @@ def load_sessions(args, need):
                 if len(loaded) >= need:
                     break
     if len(loaded) < need:
-        raise SystemExit(f"Need {need} sessions, only found {len(loaded)}")
+        raise SystemExit(f"Need {need} sessions with >= {args.turns} turns, only found {len(loaded)}")
     return loaded
 
 

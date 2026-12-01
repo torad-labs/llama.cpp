@@ -1,4 +1,5 @@
 """Unit tests for real-world non-greedy, multi-session, long-context Inkling 2 benchmarks."""
+import http.client
 import http.server
 import io
 import json
@@ -575,12 +576,14 @@ class CcTurnsBenchTest(unittest.TestCase):
                     {"id": "call_A", "type": "function", "function": {"name": "read_file", "arguments": {"path": "a.py"}}},
                     {"id": "call_B", "type": "function", "function": {"name": "run_tests", "arguments": {"target": "t"}}},
                     {"id": "call_C", "type": "function", "function": {"name": "grep", "arguments": {"pattern": "x"}}},
+                    {"id": "call_D", "type": "function", "function": {"name": "stat", "arguments": {"path": "d.py"}}},
                 ],
             },
-            # Out-of-order parallel tool results lacking explicit name, plus one id-less fallback.
+            # Out-of-order parallel tool results lacking explicit name, plus id-less and unmatched-id fallbacks.
             {"role": "tool", "tool_call_id": "call_B", "content": "tests ok"},
             {"role": "tool", "tool_call_id": "call_A", "content": "file body"},
             {"role": "tool", "content": "grep match"},
+            {"role": "tool", "tool_call_id": "orphan_unmatched", "content": "stat ok"},
         ]
         norm = cc_turns_bench.normalize_messages(raw)
         self.assertEqual(norm[2]["tool_call_id"], "call_B")
@@ -589,6 +592,37 @@ class CcTurnsBenchTest(unittest.TestCase):
         self.assertEqual(norm[3]["name"], "read_file")
         self.assertEqual(norm[4]["tool_call_id"], "call_C")
         self.assertEqual(norm[4]["name"], "grep")
+        # Unmatched tool_call_id must be rewritten to the popped pending call's id and name.
+        self.assertEqual(norm[5]["tool_call_id"], "call_D")
+        self.assertEqual(norm[5]["name"], "stat")
+
+    def test_list_of_parts_system_content_padding(self):
+        sessions = [
+            {"task_id": "p0", "tools": [], "cuts": [
+                [{"role": "system", "content": [{"type": "text", "text": "part sys A"}]},
+                 {"role": "user", "content": "u0"}],
+                [{"role": "system", "content": [{"type": "text", "text": "part sys A"}]},
+                 {"role": "user", "content": "u0"}, {"role": "assistant", "content": "a0"},
+                 {"role": "user", "content": "u1"}],
+            ]},
+            {"task_id": "p1", "tools": [], "cuts": [
+                [{"role": "system", "content": [{"type": "image_url", "image_url": {"url": "x"}}]},
+                 {"role": "user", "content": "v0"}],
+            ]},
+        ]
+        pad = cc_turns_bench.apply_target_ctx_padding(sessions, 4096)
+        self.assertGreater(pad, 3500)
+        # Same list-of-parts system content deduplicates across turns without unhashable list error.
+        self.assertIs(sessions[0]["cuts"][0][0], sessions[0]["cuts"][1][0])
+        c0 = sessions[0]["cuts"][0][0]["content"]
+        self.assertIsInstance(c0, list)
+        self.assertTrue(c0[0]["text"].startswith("# Shared repository context snapshot"))
+        self.assertTrue(c0[0]["text"].endswith("part sys A"))
+        # Non-text first part gets a prepended text part.
+        c1 = sessions[1]["cuts"][0][0]["content"]
+        self.assertEqual(c1[0]["type"], "text")
+        self.assertTrue(c1[0]["text"].startswith("# Shared repository context snapshot"))
+        self.assertEqual(c1[1]["type"], "image_url")
 
     def test_strict_tool_call_validation(self):
         tools = [
@@ -656,9 +690,14 @@ class CcTurnsBenchTest(unittest.TestCase):
             def handle(handler, method, path, body):
                 handler.send_response(200)
                 handler.end_headers()
-                ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
-                      "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": 2, "predicted_ms": 10.0}}
-                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                for tok in ("a", "b", "c", "d"):
+                    time.sleep(0.001)
+                    ev = {"choices": [{"delta": {"content": tok}}]}
+                    handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                    handler.wfile.flush()
+                done = {"choices": [{"delta": {}, "finish_reason": "length"}],
+                        "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": 4, "predicted_ms": 10.0}}
+                handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
                 handler.wfile.write(b"data: [DONE]\n\n")
 
             with MockServer(handle) as srv:
@@ -669,6 +708,76 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertEqual(report["workload"], "c1-fixed")
                 self.assertEqual(report["levels"][0]["summary"]["completed_turns"], 2)
                 self.assertTrue(srv.requests[0][2]["ignore_eos"])
+
+            # Negative test: short generation on ignore_eos=True / c1-fixed must fail with exit code 1.
+            def handle_short(handler, method, path, body):
+                handler.send_response(200)
+                handler.end_headers()
+                ev = {"choices": [{"delta": {"content": "ab"}, "finish_reason": "stop"}],
+                      "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": 2, "predicted_ms": 5.0}}
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_short) as srv:
+                rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--turns", "2",
+                                          "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                self.assertEqual(report["levels"][0]["summary"]["completed_turns"], 0)
+                self.assertEqual(report["levels"][0]["summary"]["error_turns"], 1)
+                self.assertIn("short fixed-length generation", report["levels"][0]["summary"]["errors"][0]["error"])
+
+    def test_incomplete_read_missing_accounting_and_one_token_decode(self):
+        # Fix 1: IncompleteRead mid-stream records structured transport error without crashing run_level.
+        class BrokenResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def __iter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n'
+                raise http.client.IncompleteRead(b"partial")
+
+        sessions = [{"task_id": "t0", "tools": [], "cuts": [[{"role": "user", "content": "hi"}]]}]
+        with mock.patch("urllib.request.urlopen", return_value=BrokenResp()):
+            summ, rows = cc_turns_bench.run_level("http://fake", "m", sessions, 1, 1, 8, 0.0, 42)
+        self.assertEqual(summ["completed_turns"], 0)
+        self.assertEqual(summ["error_turns"], 1)
+        self.assertIn("IncompleteRead", rows[0]["error"])
+
+        # Fix 2: terminal stream with text but no timings.predicted_n or usage.completion_tokens fails explicitly.
+        def handle_no_accounting(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "hello"}, "finish_reason": "stop"}]}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_no_accounting) as srv:
+            r = cc_turns_bench.send_turn(srv.url, "m", [{"role": "user", "content": "hi"}], [], 8, 42)
+            self.assertFalse(r["completed"])
+            self.assertIn("missing token accounting", r["error"])
+
+        # Fix 3: 1-token terminal answer must not divide 1 token by an EOF tail.
+        def handle_one_tok(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                  "usage": {"completion_tokens": 1}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.flush()
+            time.sleep(0.002)
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_one_tok) as srv:
+            summ, rows = cc_turns_bench.run_level(srv.url, "m", sessions, 1, 1, 8, 0.0, 42)
+            self.assertEqual(summ["completed_turns"], 1)
+            self.assertEqual(rows[0]["decode_tokens"], 0)
+            self.assertEqual(rows[0]["client_predicted_per_s"], 0.0)
+            self.assertEqual(summ["all_turn_measured_tok_s"], 0.0)
+            self.assertGreater(summ["end_to_end_decode_tok_s"], 0.0)
 
     def test_load_and_pad_only_max_levels_sessions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -693,6 +802,15 @@ class CcTurnsBenchTest(unittest.TestCase):
             ])
             loaded = cc_turns_bench.load_sessions(args, max(args.level_list))
             self.assertEqual(len(loaded), 2)
+
+            # Fix 5: requesting 4 turns when file only has 2-turn sessions must fail explicitly.
+            args4 = cc_turns_bench.parse_args([
+                "--sessions-file", str(path), "--levels", "1", "--turns", "4",
+                "--out", str(Path(tmp) / "out4.json"),
+            ])
+            with self.assertRaises(SystemExit) as ctx:
+                cc_turns_bench.load_sessions(args4, 1)
+            self.assertIn(">= 4 turns", str(ctx.exception))
 
             all_sessions = cc_turns_bench.build_synthetic_sessions(6, turns=3)
             orig_unselected = all_sessions[2]["cuts"][0][0]["content"]
@@ -723,21 +841,97 @@ class LongCtxBenchTest(unittest.TestCase):
         self.assertEqual(pure_unique[-1], {"concurrency": 8, "context_k": 128, "shared_k": 0, "unique_k": 128})
 
     def test_skewed_ttft_aggregate_decode_metrics(self):
-        # Heavily skewed TTFTs: 0.1s vs 2.8s vs 2.8s; wave_wall=3.8s, active decode span=[0.1, 3.8]=3.7s.
+        # Skewed TTFTs with 101 tokens each (100 post-first decode tokens) over [t_first, t_last].
         sessions = [
-            {"completed": True, "error": None, "predicted_n": 100, "stream_tok_s": 100.0, "_t_first": 10.1, "_t_end": 11.1},
-            {"completed": True, "error": None, "predicted_n": 100, "stream_tok_s": 100.0, "_t_first": 12.8, "_t_end": 13.8},
-            {"completed": True, "error": None, "predicted_n": 100, "stream_tok_s": 100.0, "_t_first": 12.8, "_t_end": 13.8},
+            {"completed": True, "error": None, "predicted_n": 101, "stream_tok_s": 100.0,
+             "_t_first": 10.1, "_t_last": 11.1, "_t_end": 11.15},
+            {"completed": True, "error": None, "predicted_n": 101, "stream_tok_s": 100.0,
+             "_t_first": 12.8, "_t_last": 13.8, "_t_end": 13.85},
+            {"completed": True, "error": None, "predicted_n": 101, "stream_tok_s": 100.0,
+             "_t_first": 12.8, "_t_last": 13.8, "_t_end": 13.85},
         ]
-        m = long_ctx_bench.compute_decode_metrics(sessions, wave_wall_s=3.8)
+        m = long_ctx_bench.compute_decode_metrics(sessions, wave_wall_s=3.85)
         self.assertAlmostEqual(m["active_decode_span_s"], 3.7, places=3)
+        self.assertEqual(m["decode_tokens"], 300)
         self.assertAlmostEqual(m["agg_decode_tok_s"], 300.0 / 3.7, places=2)
         # Union of [10.1, 11.1] and [12.8, 13.8] is 2.0s -> 150.0 tok/s, mean concurrency 1.5.
         self.assertAlmostEqual(m["measured_decode_tok_s"], 150.0, places=2)
         self.assertAlmostEqual(m["mean_concurrent_decoding"], 1.5, places=2)
+        self.assertAlmostEqual(m["e2e_decode_tok_s"], 303.0 / 3.85, places=2)
         self.assertEqual(m["median_per_stream_tok_s"], 100.0)
         self.assertEqual(m["mean_per_stream_tok_s"], 100.0)
         self.assertNotIn("agg_decode_excl_ttft_tok_s", m)
+
+        # 1-token sessions must not produce fake decode tok/s from EOF tail.
+        one_tok = [
+            {"completed": True, "error": None, "predicted_n": 1, "stream_tok_s": 0.0,
+             "_t_first": 10.1, "_t_last": 10.1, "_t_end": 10.1001},
+        ]
+        m1 = long_ctx_bench.compute_decode_metrics(one_tok, wave_wall_s=0.1001)
+        self.assertEqual(m1["decode_tokens"], 0)
+        self.assertEqual(m1["agg_decode_tok_s"], 0.0)
+        self.assertEqual(m1["measured_decode_tok_s"], 0.0)
+        self.assertGreater(m1["e2e_decode_tok_s"], 0.0)
+
+    def test_incomplete_read_missing_accounting_and_empty_turn0_reply(self):
+        # Fix 1: IncompleteRead mid-stream records structured transport error instead of crashing.
+        class BrokenResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def __iter__(self):
+                yield b'data: {"choices":[{"delta":{"content":"hi"}}]}\n'
+                raise http.client.IncompleteRead(b"partial")
+
+        with mock.patch("urllib.request.urlopen", return_value=BrokenResp()):
+            r = long_ctx_bench.stream_chat("http://fake", "m", [{"role": "user", "content": "hi"}], 8)
+        self.assertFalse(r["completed"])
+        self.assertIn("IncompleteRead", r["error"])
+
+        # Fix 2: missing token accounting on terminal stream marks error explicitly.
+        def handle_no_accounting(handler, method, path, body):
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "hello"}, "finish_reason": "stop"}]}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_no_accounting) as srv:
+            r = long_ctx_bench.stream_chat(srv.url, "m", [{"role": "user", "content": "hi"}], 8)
+            self.assertFalse(r["completed"])
+            self.assertIn("missing token accounting", r["error"])
+
+        # Fix 8: empty Turn 0 reply must fail explicitly and skip Turn 1 (never fabricate "Understood.").
+        def handle_empty(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {}, "finish_reason": "stop"}],
+                  "timings": {"prompt_n": 100, "cache_n": 0, "predicted_n": 1, "predicted_ms": 5.0}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_empty) as srv, tempfile.TemporaryDirectory() as tmp:
+            args = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "1",
+                "--shared-k", "1", "--unique-k", "0", "--turn0-tokens", "3", "--turn1-tokens", "3",
+                "--out", str(Path(tmp) / "out.json"),
+            ])
+            summary = long_ctx_bench.run_point(args, 1, 1, 0)
+            chat_reqs = [b for _, p, b in srv.requests if p == "/v1/chat/completions"]
+            self.assertEqual(len(chat_reqs), 1)
+            self.assertEqual(summary["turn0"]["completed_sessions"], 0)
+            self.assertEqual(summary["turn0"]["error_sessions"], 1)
+            self.assertIn("empty reply", summary["turn0"]["errors"][0]["error"])
+            self.assertEqual(summary["turn1"]["completed_sessions"], 0)
+            with self.assertRaises(ValueError):
+                long_ctx_bench.build_assistant_turn({"completed": True, "error": None,
+                                                     "assistant_text": "", "assistant_reasoning": ""})
 
     def test_full_assistant_history_icl_and_spec_metrics(self):
         long_reply = "A" * 160 + " END_OF_FULL_TURN0_REPLY"
