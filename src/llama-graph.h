@@ -1614,7 +1614,7 @@ struct llm_graph_context {
 
     // a relative position bias that flash attention adds inside its kernel, see ggml_flash_attn_ext_add_rel_pos
     struct rel_pos {
-        ggml_tensor * table;  // [n_dist, n_head_q, n_tokens] f32
+        ggml_tensor * table;  // [distances or relative features, n_head_q, n_tokens] f32
         ggml_tensor * q_pos;  // [n_tokens] i32
         ggml_tensor * kv_pos; // [n_kv, n_stream] i32, the position of each cache cell
         ggml_tensor * sinks;  // [n_head_q, n_tokens] f32
@@ -1625,6 +1625,7 @@ struct llm_graph_context {
         ggml_tensor * hot_kv = nullptr;  // F16 hot KV pool [hd, nk, 2*(hot_rows + 1), ns]
         int32_t hot_extent = 0;
         bool swa_ring = false;
+        ggml_tensor * weights = nullptr; // [16, distances] for inline projection
     };
 
     ggml_tensor * build_attn_mha(

@@ -783,12 +783,19 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
     }
     const auto all = cases(seed, devs);
     const bool banks = name == "expert-banks";
-    const auto it = all.find(banks ? "decode" : name);
+    const bool bias_table = name == "rel-bias-table";
+    const auto it = all.find(banks || bias_table ? "decode" : name);
     if (it == all.end()) {
         fprintf(stderr, "inkling2 split: no case %s\n", name.c_str());
         return 1;
     }
     auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    if (bias_table) {
+        kv_writer write(LLM_ARCH_INKLING2, gguf.get());
+        write.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH, uint32_t(16));
+        write.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT, uint32_t(1024));
+        write.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, uint32_t(1024));
+    }
     if (banks) {
         if (devs.size() != 4) {
             throw std::runtime_error("expert banks need four ranks");
@@ -830,6 +837,7 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
     }
     record expected, actual;
     {
+        if (bias_table) { set_env("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY", "1"); }
         auto ctx = make_context(one.get(), it->second.shape, banks ? &expected : nullptr);
         it->second.run(ctx.get(), expected);
     }
@@ -838,6 +846,7 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
             set_env("LLAMA_RS_FIXED_ROWS", "1");
             set_env("LLAMA_GRAPH_ANY_SEQS", "1");
         }
+        if (bias_table) { set_env("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY", "0"); }
         auto ctx = make_context(split.get(), it->second.shape, banks ? &actual : nullptr);
         it->second.run(ctx.get(), actual);
         if (name == "state") {

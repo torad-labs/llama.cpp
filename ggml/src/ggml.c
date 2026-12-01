@@ -1879,7 +1879,6 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         /*.data         =*/ obj_alloc_size > 0 ? (void *)(result + 1) : data,
         /*.name         =*/ { 0 },
         /*.extra        =*/ NULL,
-        /*.padding      =*/ { 0 },
     };
 
     // TODO: this should not be needed as long as we don't rely on aligned SIMD loads
@@ -5917,6 +5916,14 @@ void ggml_flash_attn_ext_add_rel_pos_sinks(struct ggml_tensor * a, struct ggml_t
     GGML_ASSERT(sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks));
     GGML_ASSERT(sinks->ne[0] == q->ne[2] && sinks->ne[1] == q->ne[1] && sinks->ne[2] == 1 && sinks->ne[3] == q->ne[3]);
     a->src[9] = sinks;
+}
+
+void ggml_flash_attn_ext_set_rel_pos_weights(struct ggml_tensor * a, struct ggml_tensor * weights) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT && a->src[6] && a->src[9]);
+    GGML_ASSERT(a->src[6]->ne[0] == 16 && weights->ne[0] == 16 && weights->ne[1] > 0 && weights->ne[1] <= INT32_MAX && ggml_is_matrix(weights));
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
+    GGML_ASSERT((weights->view_offs | a->src[6]->view_offs) % 16 == 0);
+    a->src[10] = weights;
 }
 
 void ggml_flash_attn_ext_set_mask_prefix(

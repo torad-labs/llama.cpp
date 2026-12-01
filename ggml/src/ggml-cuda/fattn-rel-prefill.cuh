@@ -131,7 +131,7 @@ static __global__ void fattn_rel_prefill_spans(const uint16_t * mask, size_t str
 
 template<int dim>
 static __global__ void fattn_rel_prefill_tiles(
-        const char * q, const char * k, const char * v, const uint16_t * mask, const float * table,
+        const char * q, const char * k, const char * v, const uint16_t * mask, const fattn_rel_bias table,
         const int * q_pos, const int * k_pos, const float * sinks, float * partial, const fattn_rel_prefill_ranges * spans,
         float scale, int nq, int nh, int n_dist, int gqa, size_t mask_stride,
         size_t q_row, size_t q_head, size_t k_row, size_t k_head, size_t v_row, size_t v_head,
@@ -227,7 +227,7 @@ static __global__ void fattn_rel_prefill_tiles(
                 float score = -INFINITY;
                 if (lane < rows && key >= 0 && (mask[row*mask_stride + key/16] & (1u << (key%16)))) {
                     const int64_t dist = int64_t(q_pos[row]) - k_pos[key];
-                    score = scores[lane][col] + (dist >= 0 && dist < n_dist ? table[(int64_t(row)*nh + head)*n_dist + dist] : 0.0f);
+                    score = scores[lane][col] + (dist >= 0 && dist < n_dist ? table.row(int64_t(row)*nh + head)[dist] : 0.0f);
                 }
                 scores[lane][col] = score;
                 next = fmaxf(next, score);
@@ -335,7 +335,7 @@ static __global__ void fattn_rel_prefill_merge(const float * partial, float * ou
 template<int dim, ggml_type kv_type = GGML_TYPE_F16, int max_warps = 8>
 __launch_bounds__(max_warps*WARP_SIZE, max_warps <= 6 ? 2 : 1)
 static __global__ void fattn_rel_prefill_gqa_packed_tiles(
-        const char * q, const char * k, const char * v, const uint16_t * mask, const float * table,
+        const char * q, const char * k, const char * v, const uint16_t * mask, const fattn_rel_bias table,
         const int * q_pos, const int * k_pos, const float * sinks, float * out, const fattn_rel_prefill_ranges * spans,
         float scale, int nq, int nh, int n_dist, int gqa, size_t mask_stride,
         size_t q_row, size_t q_head, size_t k_row, size_t k_head, size_t v_row, size_t v_head,
@@ -586,8 +586,8 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
                 }
             } else if (tile_unm) {
                 const int qp[2] = {valid_q[0] ? q_pos[query + r0] : 0, valid_q[1] ? q_pos[query + r1] : 0};
-                const float * b0 = table + (int64_t(query + (valid_q[0] ? r0 : 0))*nh + head)*n_dist;
-                const float * b1 = table + (int64_t(query + (valid_q[1] ? r1 : 0))*nh + head)*n_dist;
+                const auto b0 = table.row(int64_t(query + (valid_q[0] ? r0 : 0))*nh + head);
+                const auto b1 = table.row(int64_t(query + (valid_q[1] ? r1 : 0))*nh + head);
 #pragma unroll
                 for (int k_idx = 0; k_idx < 4; ++k_idx) {
                     const int col = ((k_idx & 2) << 2) + 2*sub + (k_idx & 1);
@@ -618,8 +618,8 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
                 }
             } else {
                 const int qp[2] = {valid_q[0] ? q_pos[query + r0] : 0, valid_q[1] ? q_pos[query + r1] : 0};
-                const float * b0 = table + (int64_t(query + (valid_q[0] ? r0 : 0))*nh + head)*n_dist;
-                const float * b1 = table + (int64_t(query + (valid_q[1] ? r1 : 0))*nh + head)*n_dist;
+                const auto b0 = table.row(int64_t(query + (valid_q[0] ? r0 : 0))*nh + head);
+                const auto b1 = table.row(int64_t(query + (valid_q[1] ? r1 : 0))*nh + head);
 #pragma unroll
                 for (int k_idx = 0; k_idx < 4; ++k_idx) {
                     const int col = ((k_idx & 2) << 2) + 2*sub + (k_idx & 1);
@@ -790,8 +790,8 @@ static void ggml_cuda_flash_attn_ext_rel_prefill(ggml_backend_cuda_context & ctx
                 }
                 kernel<<<dim3(tiles, unsigned(k->ne[2]), parts), dim3(WARP_SIZE, unsigned(gqa), 1), int(smem_bytes), ctx.stream()>>>(
                     (const char *) q->data, (const char *) k->data, (const char *) v->data, (const uint16_t *) mask->data,
-                    (const float *) dst->src[6]->data, (const int *) dst->src[7]->data, (const int *) dst->src[8]->data,
-                    (const float *) dst->src[9]->data, partial, spans, scale, q->ne[1], q->ne[2], dst->src[6]->ne[0],
+                    fattn_rel_bias_from(dst), (const int *) dst->src[7]->data, (const int *) dst->src[8]->data,
+                    (const float *) dst->src[9]->data, partial, spans, scale, q->ne[1], q->ne[2], fattn_rel_bias_extent(dst),
                     int(gqa), mask->nb[1]/2, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
                     hot_kv_d, hot_row, hot_head, hot_map);
             };
@@ -825,8 +825,8 @@ static void ggml_cuda_flash_attn_ext_rel_prefill(ggml_backend_cuda_context & ctx
         constexpr int dim = decltype(size)::value;
         fattn_rel_prefill_tiles<dim><<<dim3(tiles, q->ne[2], parts), 32, 0, ctx.stream()>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data, (const uint16_t *) mask->data,
-            (const float *) dst->src[6]->data, (const int *) dst->src[7]->data, (const int *) dst->src[8]->data,
-            (const float *) dst->src[9]->data, partial, spans, scale, q->ne[1], q->ne[2], dst->src[6]->ne[0],
+            fattn_rel_bias_from(dst), (const int *) dst->src[7]->data, (const int *) dst->src[8]->data,
+            (const float *) dst->src[9]->data, partial, spans, scale, q->ne[1], q->ne[2], fattn_rel_bias_extent(dst),
             q->ne[2]/k->ne[2], mask->nb[1]/2, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
             hot_kv_d, hot_row, hot_head, hot_map);
         if (parts > 1) {

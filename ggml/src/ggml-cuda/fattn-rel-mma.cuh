@@ -160,7 +160,7 @@ static __device__ __forceinline__ void fattn_rel_mma_stage(int4 * k_dst, int4 * 
 // elem: rows are staged through fattn_rel_elem. query_first: the grid's x is the query and z the stream.
 template <bool query_first, ggml_type type, bool elem, int ncols, int max_group>
 static __global__ void fattn_rel_mma_rows(
-        const char * q, const char * k, const char * v, const uint32_t * mask, const float * table,
+        const char * q, const char * k, const char * v, const uint32_t * mask, const fattn_rel_bias table,
         const int32_t * q_pos, const int32_t * kv_pos, const float * shift, float * partial, float scale, int n_kv, int n_dist, int gqa,
         int group, int run_log2, size_t q_row, size_t q_head, size_t k_row, size_t k_head, size_t v_row, size_t v_head,
         const bool fp8, const char * hot_kv, size_t hot_row, size_t hot_head, const int32_t * hot_map) {
@@ -319,7 +319,7 @@ static __global__ void fattn_rel_mma_rows(
                     for (int l = 0; l < 4; ++l) {
                         const int p = l%2;
                         const int64_t distance = int64_t(pos[t][p]) - cell_pos[l/2];
-                        const float b = distance >= 0 && distance < n_dist ? table[int64_t(row[t][p])*n_dist + distance] : 0.0f;
+                        const float b = distance >= 0 && distance < n_dist ? table.row(row[t][p])[distance] : 0.0f;
                         bias[t][l] = shift ? __half2float(__float2half(b - sink[t][p])) : b;
                         use[t][l] = valid[t][p] && ((l < 2 ? held_a : held_b) >> member[t][p] & 1);
                     }
@@ -507,9 +507,9 @@ static void ggml_cuda_fattn_rel_mma(ggml_backend_cuda_context & ctx, ggml_tensor
     const dim3 grid = query_first ? dim3(q->ne[1], k->ne[2], n_streams) : dim3(n_streams, k->ne[2], q->ne[1]/group);
     kernel<<<grid, WARP_SIZE, 0, ctx.stream()>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data,
-            (const uint32_t *) dst->src[3]->data, (const float *) dst->src[6]->data,
+            (const uint32_t *) dst->src[3]->data, fattn_rel_bias_from(dst),
             (const int32_t *) dst->src[7]->data, (const int32_t *) dst->src[8]->data, shift ? sinks : nullptr, partial,
-            scale, k->ne[1], dst->src[6]->ne[0], gqa, group, fattn_rel_mma_run_log2(),
+            scale, k->ne[1], fattn_rel_bias_extent(dst), gqa, group, fattn_rel_mma_run_log2(),
             q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
             hot_kv ? (const char *) hot_kv->data : nullptr, hot_kv ? hot_kv->nb[1] : 0, hot_kv ? hot_kv->nb[2] : 0, hot_map);
     fattn_rel_launch_merge(ctx, dst, partial, n_streams, shift ? nullptr : sinks, (float *) dst->data);

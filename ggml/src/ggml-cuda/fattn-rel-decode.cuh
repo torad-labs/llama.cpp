@@ -64,7 +64,7 @@ static __device__ __forceinline__ float fattn_rel_decode_value(const char * row,
 // One warp sums visible rows in order. Masked cells must not affect the rounding of another sequence's attention.
 template<int dim, typename acc, ggml_type type = GGML_TYPE_F16>
 static __global__ void fattn_rel_short_rows(
-        const char * q, const char * k, const char * v, const half * mask, const float * table,
+        const char * q, const char * k, const char * v, const half * mask, const fattn_rel_bias table,
         const int32_t * q_pos, const int32_t * kv_pos, const float * sinks, float * out,
         float scale, int n_kv, int n_dist, int gqa, bool packed, size_t mask_stride,
         size_t q_row, size_t q_head, size_t k_row, size_t k_head, size_t v_row, size_t v_head,
@@ -78,7 +78,7 @@ static __global__ void fattn_rel_short_rows(
         hot_kv += (head/gqa)*hot_head;
     }
     mask += query*mask_stride;
-    table += int64_t(row)*n_dist;
+    const auto bias_row = table.row(row);
     acc vals[dim/32] = {};
     float query_vals[dim/32];
 #pragma unroll
@@ -99,6 +99,8 @@ static __global__ void fattn_rel_short_rows(
             }
         }
         const float mask_value = fattn_mask_value(mask, packed, 0, base + lane);
+        const int64_t dist = int64_t(q_pos[query]) - kv_pos[base + lane];
+        const float bias = mask_value != -INFINITY && dist >= 0 && dist < n_dist ? bias_row[dist] : 0.0f;
         uint32_t live = __ballot_sync(0xffffffff, mask_value != -INFINITY);
         while (live) {
             const int bit = __ffs(live) - 1;
@@ -114,9 +116,7 @@ static __global__ void fattn_rel_short_rows(
                                             : fattn_rel_decode_value<type>(key, 32*i + lane);
                 dot += query_vals[i]*kv;
             }
-            const int64_t dist = int64_t(q_pos[query]) - kv_pos[cell];
-            const float bias = dist >= 0 && dist < n_dist ? table[dist] : 0.0f;
-            dot = warp_reduce_sum<32>(dot) + bias + __shfl_sync(0xffffffff, mask_value, bit);
+            dot = warp_reduce_sum<32>(dot) + __shfl_sync(0xffffffff, bias, bit) + __shfl_sync(0xffffffff, mask_value, bit);
             const acc next = max(maximum, acc(dot));
             const acc old_weight = exp(maximum - next);
             const acc weight = exp(acc(dot) - next);
@@ -141,7 +141,7 @@ static __global__ void fattn_rel_short_rows(
 // they are one sequence's rows (a token and its drafts): each row still takes only the cells its own mask holds.
 template <ggml_type type, int heads, int group>
 static __global__ void fattn_rel_decode_rows(
-        const char * q, const char * k, const char * v, const uint32_t * mask, const float * table,
+        const char * q, const char * k, const char * v, const uint32_t * mask, const fattn_rel_bias table,
         const int32_t * q_pos, const int32_t * kv_pos, const float * shift, float * partial, float scale, int n_kv, int n_dist, int gqa,
         size_t q_row, size_t q_head, size_t k_row, size_t k_head, size_t v_row, size_t v_head,
         const bool fp8, const char * hot_kv, size_t hot_row, size_t hot_head, const int32_t * hot_map) {
@@ -168,8 +168,7 @@ static __global__ void fattn_rel_decode_rows(
             sink_shift[g][h] = shift ? shift[row0 + h] : 0.0f;
         }
     }
-    const float * tables = table + (int64_t(query0)*n_heads + head0)*n_dist;
-    const int64_t table_query = int64_t(n_heads)*n_dist;
+    const int64_t row0 = int64_t(query0)*n_heads + head0;
     mask += int64_t(query0)*(n_kv/32);
 
     // A warp shares each visible KV row across query heads in the same GQA group, and across the group's queries.
@@ -210,7 +209,7 @@ static __global__ void fattn_rel_decode_rows(
                         dot += query_value[g][h][i]*key_value[i];
                     }
                     dot = warp_reduce_sum<32>(dot);
-                    const float bias = distance >= 0 && distance < n_dist ? tables[g*table_query + h*n_dist + distance] : 0.0f;
+                    const float bias = distance >= 0 && distance < n_dist ? table.row(row0 + int64_t(g)*n_heads + h)[distance] : 0.0f;
                     dot += shift ? __half2float(__float2half(bias - sink_shift[g][h])) : bias;
                     const float next = fmaxf(maximum[g][h], dot);
                     const float old_weight = expf(maximum[g][h] - next);
@@ -471,9 +470,9 @@ static void ggml_cuda_fattn_rel_decode(ggml_backend_cuda_context & ctx, ggml_ten
     const dim3 blocks(n_parts, q->ne[2]/(group_heads ? 3 : 1), q->ne[1]/group);
     kernel<<<blocks, dim3(32, 4), 0, ctx.stream()>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data,
-            (const uint32_t *) dst->src[3]->data, (const float *) dst->src[6]->data,
+            (const uint32_t *) dst->src[3]->data, fattn_rel_bias_from(dst),
             (const int32_t *) dst->src[7]->data, (const int32_t *) dst->src[8]->data, shift ? sinks : nullptr, partial,
-            scale, k->ne[1], dst->src[6]->ne[0], gqa, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
+            scale, k->ne[1], fattn_rel_bias_extent(dst), gqa, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
             hot_kv ? (const char *) hot_kv->data : nullptr, hot_kv ? hot_kv->nb[1] : 0, hot_kv ? hot_kv->nb[2] : 0, hot_map);
     fattn_rel_launch_merge(ctx, dst, partial, n_parts, shift ? nullptr : sinks, (float *) dst->data);
     CUDA_CHECK(cudaGetLastError());
@@ -512,9 +511,9 @@ static void ggml_cuda_fattn_rel_short(ggml_backend_cuda_context & ctx, ggml_tens
         ? (const int32_t *) ((const char *) dst->src[8]->data + dst->src[8]->nb[2]) : nullptr;
     kernel<<<dim3(q->ne[2], q->ne[1]), 32, 0, ctx.stream()>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data,
-            (const half *) mask->data, (const float *) dst->src[6]->data,
+            (const half *) mask->data, fattn_rel_bias_from(dst),
             (const int32_t *) dst->src[7]->data, (const int32_t *) dst->src[8]->data,
-            (const float *) dst->src[9]->data, (float *) dst->data, scale, k->ne[1], dst->src[6]->ne[0],
+            (const float *) dst->src[9]->data, (float *) dst->data, scale, k->ne[1], fattn_rel_bias_extent(dst),
             q->ne[2]/k->ne[2], mask->type == GGML_TYPE_I16, mask->nb[1]/sizeof(half),
             q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
             hot_kv ? (const char *) hot_kv->data : nullptr, hot_kv ? hot_kv->nb[1] : 0, hot_kv ? hot_kv->nb[2] : 0, hot_map);

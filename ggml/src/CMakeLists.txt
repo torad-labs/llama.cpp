@@ -206,9 +206,13 @@ add_library(ggml-base
             ggml-quants.h
             gguf.cpp)
 
+# Shared libraries with the 11-source tensor layout cannot replace the 10-source ABI.
+set(GGML_SOVERSION 2)
+set(GGML_LIBRARY_VERSION "${GGML_SOVERSION}.${GGML_VERSION_MINOR}.${GGML_VERSION_PATCH}")
+
 set_target_properties(ggml-base PROPERTIES
-    VERSION ${GGML_VERSION}
-    SOVERSION ${GGML_VERSION_MAJOR}
+    VERSION ${GGML_LIBRARY_VERSION}
+    SOVERSION ${GGML_SOVERSION}
 )
 
 configure_file(ggml-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/ggml-version.h @ONLY)
@@ -365,8 +369,8 @@ add_library(ggml
 add_library(ggml::ggml ALIAS ggml)
 
 set_target_properties(ggml PROPERTIES
-    VERSION ${GGML_VERSION}
-    SOVERSION ${GGML_VERSION_MAJOR}
+    VERSION ${GGML_LIBRARY_VERSION}
+    SOVERSION ${GGML_SOVERSION}
 )
 
 if (GGML_BACKEND_DIR)
@@ -412,8 +416,8 @@ function(ggml_add_backend_library backend)
     # Building a MODULE library with a version is not supported on macOS (https://gitlab.kitware.com/cmake/cmake/-/issues/20782)
     if (NOT (APPLE AND GGML_BACKEND_DL))
         set_target_properties(${backend} PROPERTIES
-            VERSION ${GGML_VERSION}
-            SOVERSION ${GGML_VERSION_MAJOR}
+            VERSION ${GGML_LIBRARY_VERSION}
+            SOVERSION ${GGML_SOVERSION}
         )
     endif()
 

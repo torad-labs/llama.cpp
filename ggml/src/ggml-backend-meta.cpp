@@ -1215,7 +1215,7 @@ struct ggml_backend_meta_buffer_context {
     // the simple buffers are another meta buffer's, which frees them (ggml_backend_meta_buffer_alias)
     bool alias = false;
 
-    static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
+    static constexpr size_t nbtc = offsetof(ggml_tensor, extra) + sizeof(ggml_tensor::extra);
     struct cached_split {
         ggml_backend_meta_split_state first;
         char second[nbtc];
@@ -2178,6 +2178,7 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
     };
 
     auto handle_flash_attn_ext = [&](const ggml_backend_meta_src_splits & src_ss) -> ggml_backend_meta_split_state {
+        GGML_ASSERT(!tensor->src[10] || src_ss[10].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_3) {
             return handle_batch_axes(src_ss, 3, {3, 3, 3, 3, -1, 3, 3, 1, 1, 3});
         }

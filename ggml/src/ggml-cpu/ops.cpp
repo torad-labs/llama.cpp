@@ -9230,6 +9230,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     const ggml_tensor * kv_rows = ggml_flash_attn_ext_get_kv_rows(dst);
     const ggml_tensor * hot_kv  = ggml_flash_attn_ext_get_hot_kv(dst);
     const ggml_tensor * rel_table  = dst->src[6];
+    const ggml_tensor * rel_weights = dst->src[10];
     const ggml_tensor * rel_q_pos  = dst->src[7];
     const ggml_tensor * rel_kv_pos = dst->src[8];
     const ggml_tensor * query_sinks = dst->src[9];
@@ -9368,7 +9369,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const int32_t * rel_kv  = rel_table ? (const int32_t *) ((const char *) rel_kv_pos->data + (iq3 % rel_kv_pos->ne[1])*rel_kv_pos->nb[1]) : nullptr;
         const int32_t * rel_hot = (hot_kv && rel_kv_pos && rel_kv_pos->ne[2] == 2)
             ? (const int32_t *) ((const char *) rel_kv_pos->data + (iq3 % rel_kv_pos->ne[1])*rel_kv_pos->nb[1] + rel_kv_pos->nb[2]) : nullptr;
-        const int64_t   rel_end = rel_table ? rel_table->ne[0] - (query_sinks ? 0 : 1) : 0;
+        const int64_t   rel_end = rel_weights ? rel_weights->ne[1] : rel_table ? rel_table->ne[0] - (query_sinks ? 0 : 1) : 0;
 
         for (int64_t slot = ic_start; slot < ic_end; ++slot) {
             const int64_t ic = ids ? ids[slot] : slot;
@@ -9381,7 +9382,20 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             }
             if (rel_row) {
                 const int64_t d = int64_t(rel_q) - rel_kv[ic];
-                mv += d >= 0 && d < rel_end ? rel_row[d] : (query_sinks ? 0.0f : rel_row[rel_end]);
+                if (d >= 0 && d < rel_end) {
+                    if (rel_weights) {
+                        const float * w = (const float *) rel_weights->data + 16*d;
+                        float bias = 0.0f;
+                        for (int j = 0; j < 16; ++j) {
+                            bias += rel_row[j]*w[j];
+                        }
+                        mv += bias;
+                    } else {
+                        mv += rel_row[d];
+                    }
+                } else if (!query_sinks) {
+                    mv += rel_row[rel_end];
+                }
             }
 
             const int64_t ik1 = rows ? rows[ic] : ic;

@@ -387,7 +387,7 @@ static __device__ __forceinline__ void fattn_rel_runs_dequant_coop(
 template <bool use_log2, bool swa_mask, bool ring = false>
 static __device__ __forceinline__ ggml_cuda_mma::tile<8, 8, half2> fattn_rel_runs_weights(
         ggml_cuda_mma::tile<16, 8, float> S, const int * staged_pos, const int n, const int * pos_q, const int pos_q_min,
-        const bool * use_head, const uint32_t * row_bits, const uint32_t * staged_rows, const float * const * bias_row,
+        const bool * use_head, const uint32_t * row_bits, const uint32_t * staged_rows, const fattn_rel_bias_row * bias_row,
         const float * sink, const float * far, const bool shift, const int n_dist,
         float * maximum, float * denominator, ggml_cuda_mma::tile<16, 8, float> * O) {
     using namespace ggml_cuda_mma;
@@ -483,7 +483,7 @@ template <bool use_log2, bool swa_mask = false, bool ring = false>
 static __device__ __forceinline__ void fattn_rel_runs_tile(
         const ggml_cuda_mma::tile<8, 8, half2> * Q_B, const int4 * staged_k, const int4 * staged_v, const int * staged_pos,
         const int n, const int * pos_q, const int pos_q_min, const bool * use_head, const uint32_t * row_bits,
-        const uint32_t * staged_rows, const float * const * bias_row, const float * sink, const float * far,
+        const uint32_t * staged_rows, const fattn_rel_bias_row * bias_row, const float * sink, const float * far,
         const bool shift, const int n_dist, float * maximum, float * denominator, ggml_cuda_mma::tile<16, 8, float> * O) {
 #ifdef AMPERE_MMA_AVAILABLE
     using namespace ggml_cuda_mma;
@@ -582,8 +582,8 @@ template <ggml_type type, bool query_first, bool use_log2, bool swa_mask, bool d
 __launch_bounds__(WARPS*WARP_SIZE, WARPS >= 8 ? 2 : 4)
 static __global__ void fattn_rel_runs_rows(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const int4 * __restrict__ runs,
-        const float * __restrict__ table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
-        float * __restrict__ out, const float scale, const int n_entries, const int table_stride, const int n_dist, const int gqa,
+        const fattn_rel_bias table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
+        float * __restrict__ out, const float scale, const int n_entries, const int n_dist, const int gqa,
         const int slot0, const int n_slots, const bool after_shared,
         const size_t q_row, const size_t q_head, const size_t k_row, const size_t k_head, const size_t v_row, const size_t v_head,
         const bool fp8, const char * __restrict__ hot_kv, const size_t hot_row, const size_t hot_head, const int32_t * __restrict__ hot_map) {
@@ -644,7 +644,7 @@ static __global__ void fattn_rel_runs_rows(
     int pos_q[2];
     int64_t row[2];
     float sink[2], far[2], maximum[2], denominator[2];
-    const float * bias_row[2];
+    fattn_rel_bias_row bias_row[2];
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         valid[p] = j0 + p < gqa;
@@ -652,7 +652,7 @@ static __global__ void fattn_rel_runs_rows(
         sink[p] = sinks[row[p]];
         const float far_raw = shift ? __half2float(__float2half(0.0f - sink[p])) : 0.0f;
         far[p] = use_log2 ? far_raw*LOG2E : far_raw;
-        bias_row[p] = table + row[p]*table_stride;
+        bias_row[p] = table.row(row[p]);
         pos_q[p] = q_pos_row;
         maximum[p] = -FLT_MAX;
         denominator[p] = 0.0f;
@@ -886,7 +886,7 @@ static __global__ void fattn_rel_runs_rows(
         }
     }
 #else
-    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, sinks, shift, out, scale, n_entries, table_stride, n_dist, gqa, slot0, n_slots,
+    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, sinks, shift, out, scale, n_entries, n_dist, gqa, slot0, n_slots,
         after_shared, q_row, q_head, k_row, k_head, v_row, v_head, fp8, hot_kv, hot_row, hot_head, hot_map);
     NO_DEVICE_CODE;
 #endif // defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
@@ -898,8 +898,8 @@ template <ggml_type type, bool use_log2, bool ring = false>
 __launch_bounds__(4*WARP_SIZE, 2)
 static __global__ void fattn_rel_runs_swa_direct(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const int4 * __restrict__ runs,
-        const float * __restrict__ table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
-        float * __restrict__ out, const float scale, const int n_entries, const int table_stride, const int n_dist, const int gqa,
+        const fattn_rel_bias table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
+        float * __restrict__ out, const float scale, const int n_entries, const int n_dist, const int gqa,
         const size_t q_row, const size_t q_head, const size_t k_row, const size_t k_head, const size_t v_row, const size_t v_head,
         const char * __restrict__ hot_kv, const size_t hot_row, const size_t hot_head, const int32_t * __restrict__ hot_map) {
 #if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
@@ -940,7 +940,7 @@ static __global__ void fattn_rel_runs_swa_direct(
     int pos_q[2];
     int64_t row[2];
     float sink[2], far[2], maximum[2], denominator[2];
-    const float * bias_row[2];
+    fattn_rel_bias_row bias_row[2];
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         valid[p] = j0 + p < gqa;
@@ -948,7 +948,7 @@ static __global__ void fattn_rel_runs_swa_direct(
         sink[p] = sinks[row[p]];
         const float far_raw = shift ? __half2float(__float2half(0.0f - sink[p])) : 0.0f;
         far[p] = use_log2 ? far_raw*LOG2E : far_raw;
-        bias_row[p] = table + row[p]*table_stride;
+        bias_row[p] = table.row(row[p]);
         pos_q[p] = q_pos_row;
         maximum[p] = -FLT_MAX;
         denominator[p] = 0.0f;
@@ -1101,7 +1101,7 @@ static __global__ void fattn_rel_runs_swa_direct(
         out[out_row*128 + tid] = denom_all > 0.0f ? sum_all/denom_all : 0.0f;
     }
 #else
-    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, sinks, shift, out, scale, n_entries, table_stride, n_dist, gqa,
+    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, sinks, shift, out, scale, n_entries, n_dist, gqa,
         q_row, q_head, k_row, k_head, v_row, v_head, hot_kv, hot_row, hot_head, hot_map);
     NO_DEVICE_CODE;
 #endif // defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
@@ -1112,8 +1112,8 @@ template <ggml_type type, bool query_first, bool use_log2, bool swa_mask, bool d
 __launch_bounds__(6*WARP_SIZE, 2)
 static __global__ void fattn_rel_runs_rows_grouped(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const int4 * __restrict__ runs,
-        const float * __restrict__ table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
-        float * __restrict__ out, const float scale, const int n_entries, const int table_stride, const int n_dist, const int gqa,
+        const fattn_rel_bias table, const int32_t * __restrict__ q_pos, const float * __restrict__ sinks, const bool shift,
+        float * __restrict__ out, const float scale, const int n_entries, const int n_dist, const int gqa,
         const int q_group, const int slot0, const int n_slots, const bool after_shared,
         const size_t q_row, const size_t q_head, const size_t k_row, const size_t k_head, const size_t v_row, const size_t v_head,
         const bool fp8, const char * __restrict__ hot_kv, const size_t hot_row, const size_t hot_head, const int32_t * __restrict__ hot_map) {
@@ -1163,7 +1163,7 @@ static __global__ void fattn_rel_runs_rows_grouped(
     int pos_q[2];
     int64_t row[2];
     float sink[2], far[2], maximum[2], denominator[2];
-    const float * bias_row[2];
+    fattn_rel_bias_row bias_row[2];
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
         int h;
@@ -1173,7 +1173,7 @@ static __global__ void fattn_rel_runs_rows_grouped(
         sink[p] = sinks[row[p]];
         const float far_raw = shift ? __half2float(__float2half(0.0f - sink[p])) : 0.0f;
         far[p] = use_log2 ? far_raw*LOG2E : far_raw;
-        bias_row[p] = table + row[p]*table_stride;
+        bias_row[p] = table.row(row[p]);
         pos_q[p] = q_pos[valid[p] ? r : 0];
         maximum[p] = -FLT_MAX;
         denominator[p] = 0.0f;
@@ -1233,7 +1233,7 @@ static __global__ void fattn_rel_runs_rows_grouped(
         fattn_rel_runs_store<use_log2>(maximum, denominator, O, valid, row, out, n_slots, slot0 + part, fp8);
     }
 #else
-    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, sinks, shift, out, scale, n_entries, table_stride, n_dist, gqa, q_group, slot0, n_slots,
+    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, sinks, shift, out, scale, n_entries, n_dist, gqa, q_group, slot0, n_slots,
         after_shared, q_row, q_head, k_row, k_head, v_row, v_head, fp8, hot_kv, hot_row, hot_head, hot_map);
     NO_DEVICE_CODE;
 #endif // defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
@@ -1245,8 +1245,8 @@ template <ggml_type type, bool query_first, bool use_log2>
 __launch_bounds__(18*WARP_SIZE, 1)
 static __global__ void fattn_rel_runs_shared(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const int4 * __restrict__ runs,
-        const float * __restrict__ table, const int32_t * __restrict__ q_pos, const float * __restrict__ shift,
-        float * __restrict__ partial, const float scale, const int n_entries, const int table_stride, const int n_dist, const int gqa,
+        const fattn_rel_bias table, const int32_t * __restrict__ q_pos, const float * __restrict__ shift,
+        float * __restrict__ partial, const float scale, const int n_entries, const int n_dist, const int gqa,
         const int n_rows, const int group, const int n_slots,
         const size_t q_row, const size_t q_head, const size_t k_row, const size_t k_head, const size_t v_row, const size_t v_head,
         const bool fp8, const char * __restrict__ hot_kv, const size_t hot_row, const size_t hot_head, const int32_t * __restrict__ hot_map) {
@@ -1373,7 +1373,7 @@ static __global__ void fattn_rel_runs_shared(
             int pos_q[2];
             uint32_t row_bits[2];
             float sink[2], far[2];
-            const float * bias_row[2];
+            fattn_rel_bias_row bias_row[2];
 #pragma unroll
             for (int p = 0; p < 2; ++p) {
                 const int col = 8*warp + j0 + p;
@@ -1383,7 +1383,7 @@ static __global__ void fattn_rel_runs_shared(
                 row_bits[p] = col_row_bits[col];
                 sink[p]     = col_sink[col];
                 far[p]      = col_far[col];
-                bias_row[p] = table + int64_t(valid[p] ? r_idx : 0)*table_stride;
+                bias_row[p] = table.row(valid[p] ? r_idx : 0);
             }
             fattn_rel_runs_tile<use_log2>(Q_B, staged_k[s], staged_v[s], staged_pos[s], min(cells, end - at), pos_q, warp_pos_q_min[warp], valid, row_bits,
                     staged_rows[s], bias_row, sink, far, shift != nullptr, n_dist, maximum, denominator, O);
@@ -1399,7 +1399,7 @@ static __global__ void fattn_rel_runs_shared(
     }
     fattn_rel_runs_store<use_log2>(maximum, denominator, O, valid_out, row_out, partial, n_slots, part, fp8);
 #else
-    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, shift, partial, scale, n_entries, table_stride, n_dist, gqa, n_rows, group, n_slots,
+    GGML_UNUSED_VARS(q, k, v, runs, table, q_pos, shift, partial, scale, n_entries, n_dist, gqa, n_rows, group, n_slots,
         q_row, q_head, k_row, k_head, v_row, v_head, fp8, hot_kv, hot_row, hot_head, hot_map);
     NO_DEVICE_CODE;
 #endif // defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
@@ -1585,11 +1585,13 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
         memcpy(&scale, dst->op_params, sizeof(scale));
         static const bool legacy = ggml_env_switch("GGML_CUDA_FATTN_REL_LOG2_LEGACY");
         const auto kernel = legacy ? fattn_rel_runs_swa_direct<type, false, true> : fattn_rel_runs_swa_direct<type, true, true>;
+        const int extent = fattn_rel_bias_extent(dst);
+        const int swa_window = (!dst->src[9] || (!dst->src[10] && (extent & 1))) ? extent - 1 : extent;
         kernel<<<dim3(q->ne[1], k->ne[2]), dim3(WARP_SIZE, 4), 0, ctx.stream()>>>(
                 (const char *) q->data, (const char *) k->data, (const char *) v->data, (const int4 *) desc->data,
-                (const float *) dst->src[6]->data, (const int32_t *) dst->src[7]->data, (const float *) dst->src[9]->data,
-                ggml_cuda_fattn_shift_query_sinks(), (float *) dst->data, scale, q->ne[1]/desc->ne[1], dst->src[6]->ne[0],
-                dst->src[6]->ne[0], q->ne[2]/k->ne[2], q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
+                fattn_rel_bias_from(dst), (const int32_t *) dst->src[7]->data, (const float *) dst->src[9]->data,
+                ggml_cuda_fattn_shift_query_sinks(), (float *) dst->data, scale, q->ne[1]/desc->ne[1],
+                swa_window, q->ne[2]/k->ne[2], q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
                 nullptr, 0, 0, nullptr);
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -1610,12 +1612,12 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
     static const bool log2_legacy = ggml_env_switch("GGML_CUDA_FATTN_REL_LOG2_LEGACY");
     const bool use_log2 = !log2_legacy;
     const int gqa = (int) (q->ne[2]/k->ne[2]), n_rows = (int) q->ne[1], n_kv_heads = (int) k->ne[2];
-    const int n_entries = (int) runs->ne[1], table_stride = (int) dst->src[6]->ne[0];
+    const int n_entries = (int) runs->ne[1], extent = fattn_rel_bias_extent(dst);
     // Padded --reference-sinks tables carry a sentinel column at table->ne[0] - 1 (odd extent 1025 vs 1024).
-    const int swa_window = (!dst->src[9] || (table_stride & 1)) ? table_stride - 1 : table_stride;
-    const int n_dist = is_swa ? swa_window : (!dst->src[9] ? table_stride - 1 : table_stride);
+    const int swa_window = (!dst->src[9] || (!dst->src[10] && (extent & 1))) ? extent - 1 : extent;
+    const int n_dist = is_swa ? swa_window : (!dst->src[9] ? extent - 1 : extent);
     const int4 * runs_d = (const int4 *) runs->data;
-    const float * table = (const float *) dst->src[6]->data;
+    const auto table = fattn_rel_bias_from(dst);
     const int32_t * q_pos = (const int32_t *) dst->src[7]->data;
     const float * shift_d = shift ? sinks : nullptr;
     const ggml_tensor * hot_kv = ggml_flash_attn_ext_get_hot_kv(dst);
@@ -1634,7 +1636,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
             : (query_first ? fattn_rel_runs_shared<type, true, false> : fattn_rel_runs_shared<type, false, false>);
         kernel<<<query_first ? dim3(groups, n_kv_heads, shared_parts) : dim3(shared_parts, n_kv_heads, groups), block, 0, ctx.stream()>>>(
                 (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, shift_d, partial,
-                scale, n_entries, table_stride, n_dist, gqa, n_rows, group, n_slots, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
+                scale, n_entries, n_dist, gqa, n_rows, group, n_slots, q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
                 hot_kv_d, hot_row, hot_head, hot_map);
     }
     float * row_out = direct ? (float *) dst->data : partial;
@@ -1642,7 +1644,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
         const auto kernel = use_log2 ? fattn_rel_runs_swa_direct<type, true> : fattn_rel_runs_swa_direct<type, false>;
         kernel<<<dim3(n_rows, n_kv_heads), dim3(WARP_SIZE, 4), 0, ctx.stream()>>>(
                 (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
-                scale, n_entries, table_stride, swa_window, gqa,
+                scale, n_entries, swa_window, gqa,
                 q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
                 hot_kv_d, hot_row, hot_head, hot_map);
         CUDA_CHECK(cudaGetLastError());
@@ -1661,7 +1663,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
                                : fattn_rel_runs_rows_grouped<type, false, false, swa_c, dir_c>);
             kernel<<<query_first ? dim3(n_seqs, n_kv_heads, parts) : dim3(parts, n_kv_heads, n_seqs), block, 0, ctx.stream()>>>(
                     (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
-                    scale, n_entries, table_stride, n_dist, gqa, q_group, shared_parts, n_slots, shared_parts > 0,
+                    scale, n_entries, n_dist, gqa, q_group, shared_parts, n_slots, shared_parts > 0,
                     q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
                     hot_kv_d, hot_row, hot_head, hot_map);
         } else {
@@ -1671,7 +1673,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
                 if (query_first && use_log2 && priv_warps == 2) {
                     fattn_rel_runs_rows<type, true, true, false, false, 2><<<grid, dim3(WARP_SIZE, 2), 0, ctx.stream()>>>(
                             (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
-                            scale, n_entries, table_stride, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
+                            scale, n_entries, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
                             q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
                             hot_kv_d, hot_row, hot_head, hot_map);
                     return;
@@ -1679,7 +1681,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
                 if (query_first && use_log2 && priv_warps == 8) {
                     fattn_rel_runs_rows<type, true, true, false, false, 8><<<grid, dim3(WARP_SIZE, 8), 0, ctx.stream()>>>(
                             (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
-                            scale, n_entries, table_stride, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
+                            scale, n_entries, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
                             q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
                             hot_kv_d, hot_row, hot_head, hot_map);
                     return;
@@ -1693,7 +1695,7 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
             const dim3 block(WARP_SIZE, fattn_rel_runs_private_warps);
             kernel<<<grid, block, 0, ctx.stream()>>>(
                     (const char *) q->data, (const char *) k->data, (const char *) v->data, runs_d, table, q_pos, sinks, shift, row_out,
-                    scale, n_entries, table_stride, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
+                    scale, n_entries, n_dist, gqa, shared_parts, n_slots, shared_parts > 0,
                     q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2], fp8,
                     hot_kv_d, hot_row, hot_head, hot_map);
         }
