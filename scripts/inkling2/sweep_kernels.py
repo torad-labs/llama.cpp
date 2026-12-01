@@ -25,6 +25,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -591,14 +592,61 @@ def resolve_server_bin(engine_dir: Path) -> Path:
     return engine_dir / "llama-server"
 
 
+def extract_tuned_from_extra_args(extra_args: list[str]) -> tuple[Path | None, list[str]]:
+    """Extract --tuned path (last wins) from extra serve.py args and return (tuned_path, remaining_args)."""
+    base_tuned: Path | None = None
+    filtered: list[str] = []
+    i = 0
+    while i < len(extra_args):
+        tok = extra_args[i]
+        if tok == "--tuned" and i + 1 < len(extra_args):
+            base_tuned = Path(extra_args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--tuned="):
+            base_tuned = Path(tok.split("=", 1)[1])
+            i += 1
+            continue
+        filtered.append(tok)
+        i += 1
+    return base_tuned, filtered
+
+
+def _effective_profile_name(args: argparse.Namespace, extra_tokens: list[str]) -> str:
+    profile_name = args.profile or "tensor-4"
+    i = 0
+    while i < len(extra_tokens):
+        tok = extra_tokens[i]
+        if tok == "--profile" and i + 1 < len(extra_tokens):
+            profile_name = extra_tokens[i + 1]
+            i += 2
+            continue
+        if tok.startswith("--profile="):
+            profile_name = tok.split("=", 1)[1]
+            i += 1
+            continue
+        i += 1
+    return profile_name
+
+
 def write_trial_tuned_file(
     out_dir: Path,
     trial_name: str,
     profile_name: str,
     env_overrides: dict[str, Any],
+    base_tuned_path: Path | None = None,
 ) -> Path:
-    """Write trial GGML_*/LLAMA_* env overrides to a temporary --tuned JSON for serve.py."""
-    payload = {profile_name: {str(k): str(v) for k, v in env_overrides.items()}}
+    """Write merged base --tuned JSON plus trial GGML_*/LLAMA_* env overrides to a temp JSON for serve.py."""
+    payload: dict[str, Any] = {}
+    if base_tuned_path is not None and base_tuned_path.exists():
+        text = base_tuned_path.read_text(encoding="utf-8")
+        if text.strip():
+            loaded = json.loads(text)
+            if isinstance(loaded, dict):
+                payload = dict(loaded)
+    profile_cfg = dict(payload.get(profile_name, {})) if isinstance(payload.get(profile_name), dict) else {}
+    profile_cfg.update({str(k): str(v) for k, v in env_overrides.items()})
+    payload[profile_name] = profile_cfg
     fd, path_str = tempfile.mkstemp(prefix=f".{trial_name}_tuned_", suffix=".json", dir=str(out_dir))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
@@ -662,7 +710,10 @@ def build_macro_commands(
     if args.model:
         serve_cmd += ["--model", args.model]
     if args.extra_serve_args:
-        serve_cmd += args.extra_serve_args.split()
+        extra_tokens = shlex.split(args.extra_serve_args)
+        if tuned_path is not None:
+            _, extra_tokens = extract_tuned_from_extra_args(extra_tokens)
+        serve_cmd += extra_tokens
     serve_cmd += trial["serve_extra"]
 
     bench_cmds = []
@@ -699,7 +750,9 @@ def run_macro(args: argparse.Namespace) -> int:
     trials = build_macro_trials(
         presets, args.max_presets, ar_blocks, ar_chunks, prompt_steps, prompt_chunks, draft_depths
     )
-    profile_name = args.profile or "tensor-4"
+    extra_tokens = shlex.split(args.extra_serve_args) if args.extra_serve_args else []
+    base_tuned_path, _ = extract_tuned_from_extra_args(extra_tokens)
+    profile_name = _effective_profile_name(args, extra_tokens)
 
     macro_log = out_dir / "macro-results.jsonl"
     summary_rows: list[dict[str, Any]] = []
@@ -724,8 +777,10 @@ def run_macro(args: argparse.Namespace) -> int:
                 print(f"[macro] {t['name']} -> FAIL ({wl_results['error']})", flush=True)
                 continue
 
-            # serve.py strips inherited GGML_*/LLAMA_* env vars; pass overrides via per-trial --tuned JSON.
-            tuned_path = write_trial_tuned_file(out_dir, t["name"], profile_name, t["env"])
+            # serve.py strips inherited GGML_*/LLAMA_* env vars; pass merged overrides via per-trial --tuned JSON.
+            tuned_path = write_trial_tuned_file(
+                out_dir, t["name"], profile_name, t["env"], base_tuned_path=base_tuned_path
+            )
             serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir, tuned_path=tuned_path)
             base_env = os.environ.copy()
             srv_log = (out_dir / f"{t['name']}_server.log").open("w", encoding="utf-8")
@@ -741,13 +796,26 @@ def run_macro(args: argparse.Namespace) -> int:
                         wl_out.unlink(missing_ok=True)
                         rc, out, err, wall = run_cmd(bcmd, base_env, timeout_s=args.bench_timeout)
                         parsed: dict[str, Any] = {}
-                        if wl_out.is_file():
+                        parse_err: str | None = None
+                        if not wl_out.is_file():
+                            parse_err = f"missing workload report: {wl_out.name}"
+                        else:
                             try:
-                                parsed = json.loads(wl_out.read_text(encoding="utf-8"))
-                            except (OSError, json.JSONDecodeError):
-                                parsed = {}
-                        wl_results[wl] = {"rc": rc, "wall_s": round(wall, 1), "data": parsed, "stderr": err[-300:]}
-                        if rc != 0:
+                                loaded = json.loads(wl_out.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError) as exc:
+                                parse_err = f"malformed workload report JSON: {exc}"
+                            else:
+                                if not isinstance(loaded, dict) or not loaded:
+                                    parse_err = "empty or non-object workload report JSON"
+                                else:
+                                    parsed = loaded
+                        wl_entry: dict[str, Any] = {
+                            "rc": rc, "wall_s": round(wall, 1), "data": parsed, "stderr": err[-300:],
+                        }
+                        if parse_err is not None:
+                            wl_entry["error"] = parse_err
+                        wl_results[wl] = wl_entry
+                        if rc != 0 or parse_err is not None:
                             ok = False
                 else:
                     wl_results["error"] = ready_err or "server failed readiness check"

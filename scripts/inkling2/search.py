@@ -317,6 +317,10 @@ def run(args):
     if not 1 <= base_sessions <= profile_slots:
         raise ValueError(f"--sessions {base_sessions} must be in 1..{profile_slots}")
     base_draft_sampling = getattr(serve.arguments(base), "draft_sampling", None)
+    if getattr(args, "draft_sampling", None) is not None and base_draft_sampling != args.draft_sampling:
+        raise ValueError(
+            f"conflicting --draft-sampling {args.draft_sampling!r} vs --option value {base_draft_sampling!r}"
+        )
     args.out.mkdir(parents=True, exist_ok=True)
     done = {t["key"]: t for t in trials_of(args.out)}
     registry = {p["name"]: p for p in tomllib.loads((serve.ROOT / "tunables.toml").read_text())["param"]}
@@ -372,7 +376,7 @@ def run(args):
 
     pinned = {}
     if getattr(args, "draft_sampling", None) is not None:
-        pinned["--draft-sampling"] = args.draft_sampling
+        pinned["--draft-sampling"] = base_draft_sampling
 
     best, top = {}, trial({})
     if top["tokens_per_second"] is None:

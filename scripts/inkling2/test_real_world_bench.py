@@ -537,6 +537,23 @@ class SearchRealWorldTest(unittest.TestCase):
             idx = applied_argv.index("--spec-draft-sampling")
             self.assertEqual(applied_argv[idx + 1], "probabilistic")
 
+            # Fix 9 (pass 8): conflicting --draft-sampling vs --option=--draft-sampling fails before launch.
+            out_conflict = root / "out_conflict"
+            for conflict_opts in (
+                ["--option=--draft-sampling=greedy"],
+                ["--option=--draft-sampling", "--option=greedy"],
+            ):
+                cmd_conflict = [
+                    sys.executable, search.__file__, "run", "--baseline", "--profile", "tensor-4",
+                    "--sessions", "1", "--draft-sampling", "probabilistic", *conflict_opts,
+                    "--server", str(srv), "--port", "18123", "--tokens", "6", "--rounds", "1",
+                    "--warm-rounds", "0", "--tuned", os.devnull, "--out", str(out_conflict),
+                ]
+                res_conflict = subprocess.run(cmd_conflict, env=env, capture_output=True, text=True)
+                self.assertEqual(res_conflict.returncode, 2)
+                self.assertIn("conflicting --draft-sampling", res_conflict.stderr)
+                self.assertFalse((out_conflict / "best.json").exists())
+
     def test_space_includes_draft_sampling_and_cli_parses_sessions(self):
         self.assertEqual(search.SPACE["--draft-sampling"], ["greedy", "probabilistic"])
         for val in search.SPACE["--draft-sampling"]:
@@ -649,6 +666,7 @@ class CcTurnsBenchTest(unittest.TestCase):
             {
                 "role": "assistant",
                 "content": "",
+                "reasoning_content": "inspect files before answering",
                 "tool_calls": [
                     {"id": "call_A", "type": "function", "function": {"name": "read_file", "arguments": {"path": "a.py"}}},
                     {"id": "call_B", "type": "function", "function": {"name": "run_tests", "arguments": {"target": "t"}}},
@@ -661,8 +679,12 @@ class CcTurnsBenchTest(unittest.TestCase):
             {"role": "tool", "tool_call_id": "call_A", "content": "file body"},
             {"role": "tool", "content": "grep match"},
             {"role": "tool", "tool_call_id": "orphan_unmatched", "name": "run_tests", "content": "stat ok"},
+            {"role": "assistant", "content": "done", "reasoning_content": ""},
         ]
         norm = cc_turns_bench.normalize_messages(raw)
+        # Fix 8 (pass 8): non-empty assistant reasoning_content is preserved; empty is omitted.
+        self.assertEqual(norm[1]["reasoning_content"], "inspect files before answering")
+        self.assertNotIn("reasoning_content", norm[6])
         self.assertEqual(norm[2]["tool_call_id"], "call_B")
         self.assertEqual(norm[2]["name"], "run_tests")
         self.assertEqual(norm[3]["tool_call_id"], "call_A")
@@ -781,6 +803,39 @@ class CcTurnsBenchTest(unittest.TestCase):
                 },
             },
             {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
+            {
+                "type": "function",
+                "function": {
+                    "name": "ref_tool",
+                    "parameters": {
+                        "type": "object",
+                        "$defs": {
+                            "Port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                            "Node": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "integer"},
+                                    "child": {"$ref": "#/$defs/Node"},
+                                },
+                                "required": ["id"],
+                            },
+                            "CycleA": {"$ref": "#/$defs/CycleB"},
+                            "CycleB": {"$ref": "#/$defs/CycleA"},
+                        },
+                        "definitions": {
+                            "Tag": {"type": "string", "minLength": 2},
+                        },
+                        "properties": {
+                            "port": {"$ref": "#/$defs/Port"},
+                            "tag": {"$ref": "#/definitions/Tag"},
+                            "tree": {"$ref": "#/$defs/Node"},
+                            "cyclic": {"$ref": "#/$defs/CycleA"},
+                            "broken": {"$ref": "#/$defs/Missing"},
+                            "external": {"$ref": "https://example.com/schema.json"},
+                        },
+                    },
+                },
+            },
         ]
         valid, invalid = cc_turns_bench.validate_tool_calls({
             # Valid cases:
@@ -839,9 +894,17 @@ class CcTurnsBenchTest(unittest.TestCase):
             38: {"name": "read_file", "arguments": '{"path": "a.py", "uniq": [1, 1.0]}'},  # uniqueItems
             39: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {}}'},  # minProperties
             40: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {"name": "m", "a": 1, "b": 2}}'},  # maxProperties
+            # Fix 7 (pass 8): local $ref (#/$defs, #/definitions, recursive tree) + cycle + broken/external fail-closed.
+            41: {"name": "ref_tool", "arguments": json.dumps({"port": 8080, "tag": "v1", "tree": {"id": 1, "child": {"id": 2}}})},
+            42: {"name": "ref_tool", "arguments": '{"port": 70000}'},  # violates #/$defs/Port maximum
+            43: {"name": "ref_tool", "arguments": '{"tag": "x"}'},  # violates #/definitions/Tag minLength
+            44: {"name": "ref_tool", "arguments": '{"tree": {"id": 1, "child": {"id": "bad"}}}'},  # invalid recursive child
+            45: {"name": "ref_tool", "arguments": '{"cyclic": 1}'},  # cycle fails closed without RecursionError
+            46: {"name": "ref_tool", "arguments": '{"broken": 1}'},  # unresolved local $ref fails closed
+            47: {"name": "ref_tool", "arguments": '{"external": 1}'},  # external $ref fails closed
         }, tools)
-        self.assertEqual(valid, 2)
-        self.assertEqual(invalid, 39)
+        self.assertEqual(valid, 3)
+        self.assertEqual(invalid, 45)
 
     def test_sse_error_and_truncated_stream_detection(self):
         mode = {"kind": "error"}
@@ -902,13 +965,20 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertFalse(r["completed"])
                 self.assertIn("malformed SSE payload", r["error"])
 
-        # Fix 7 (pass 7): malformed numeric accounting fields record structured invalid token accounting errors.
+        # Fix 7 (pass 7) + Fix 5 & 6 (pass 8): malformed/non-ASCII numeric accounting and cached_tokens > prompt_tokens.
+        self.assertIsNone(cc_turns_bench._parse_int_field("\u00b2"))
+        self.assertIsNone(cc_turns_bench._parse_int_field("+\u00b2"))
+        self.assertIsNone(cc_turns_bench._parse_float_field("\u00b2"))
         bad_acct_events = (
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"completion_tokens": "unknown"}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"completion_tokens": "\u00b2"}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": True}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 3.5}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": "bad", "cache_n": 0}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": "\u00b2", "cache_n": 0}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": 10, "cache_n": False}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 120}, "completion_tokens": 4}},
         )
         for bad_ev in bad_acct_events:
             def handle_bad_acct(handler, method, path, body, ev=bad_ev):
@@ -922,11 +992,15 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertFalse(r["completed"])
                 self.assertIn("invalid token accounting", r["error"])
 
-        # Fix 6 (pass 5) + Fix 2 (pass 6): OpenAI usage fallback keeps unsplit prompt_tokens in prompt_tokens_total
-        # without crediting it as fresh prompt_n when cached_tokens is absent.
+        # Fix 6 (pass 5) + Fix 2 (pass 6) + Fix 6 (pass 8): OpenAI usage fallback keeps unsplit prompt_tokens in
+        # prompt_tokens_total without crediting it as fresh prompt_n, and rejects cached_tokens > prompt_tokens.
         self.assertEqual(
             cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}}),
             (20, 1000, 1020),
+        )
+        self.assertEqual(
+            cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 120}}),
+            (None, None, None),
         )
         self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (None, None, 500))
         self.assertEqual(cc_turns_bench.extract_prompt_cache_counts({}, {"completion_tokens": 16}), (None, None, None))
@@ -1022,7 +1096,7 @@ class CcTurnsBenchTest(unittest.TestCase):
                     handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                     handler.wfile.flush()
                 done = {"choices": [{"delta": {}, "finish_reason": "length"}],
-                        "timings": {"prompt_n": 2 if was_primed else 20, "cache_n": 18 if was_primed else 0,
+                        "timings": {"prompt_n": 1 if was_primed else 20, "cache_n": 19 if was_primed else 0,
                                     "predicted_n": len(toks), "predicted_ms": 10.0}}
                 handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
                 handler.wfile.write(b"data: [DONE]\n\n")
@@ -1038,7 +1112,7 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertTrue(summ["warmup"])
                 self.assertEqual(summ["warmup_completed"], 2)
                 self.assertEqual(summ["warmup_errors"], [])
-                self.assertEqual(summ["turn0_cached_tokens"], 36)
+                self.assertEqual(summ["turn0_cached_tokens"], 38)
                 self.assertEqual(summ["total_turns"], 4)
                 self.assertEqual(summ["completed_turns"], 4)
                 self.assertIn("projected_later_turn_tok_s", summ)
@@ -1071,8 +1145,8 @@ class CcTurnsBenchTest(unittest.TestCase):
                 req_max = int(body.get("max_tokens", 4))
                 is_sess0 = "synth-000" in sys_txt
                 ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
-                      "timings": {"prompt_n": 2 if (req_max > 1 and is_sess0) else 20,
-                                  "cache_n": 18 if (req_max > 1 and is_sess0) else 0,
+                      "timings": {"prompt_n": 1 if (req_max > 1 and is_sess0) else 20,
+                                  "cache_n": 19 if (req_max > 1 and is_sess0) else 0,
                                   "predicted_n": 1 if req_max == 1 else 4, "predicted_ms": 10.0}}
                 handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                 handler.wfile.write(b"data: [DONE]\n\n")
@@ -1129,6 +1203,29 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertEqual(len(werrs), 1)
                 self.assertIn("warmup_cache_miss", werrs[0]["error"])
                 self.assertIn("10/100", werrs[0]["error"])
+
+            # Fix 1 (pass 8): 9000 shared prefix cached + 1000 private history evicted must STILL fail warm23.
+            def handle_private_evicted(handler, method, path, body):
+                handler.send_response(200)
+                handler.end_headers()
+                req_max = int(body.get("max_tokens", 4))
+                ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                      "timings": {"prompt_n": 10000 if req_max == 1 else 1000,
+                                  "cache_n": 0 if req_max == 1 else 9000,
+                                  "predicted_n": 1 if req_max == 1 else 4, "predicted_ms": 10.0}}
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_private_evicted) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "1",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                werrs = report["levels"][0]["summary"]["warmup_errors"]
+                self.assertEqual(len(werrs), 1)
+                self.assertIn("warmup_cache_miss", werrs[0]["error"])
+                self.assertIn("9000/10000", werrs[0]["error"])
 
             # Fix 5 (pass 6 + pass 7): multi-level --levels 1,2 isolates BOTH system prompt AND tool declarations.
             orig_tool0_desc = cc_turns_bench.SYNTHETIC_TOOLS[0]["function"]["description"]
@@ -1211,6 +1308,42 @@ class CcTurnsBenchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 serve.make_plan(serve.arguments(["--profile", "tensor-4", "--prompt-chunk", "0", "--tuned", os.devnull]))
 
+            # Fix 2 (pass 8): --extra-serve-args with --tuned <path> or --tuned=<path> merges base tuned JSON
+            # with trial overrides taking precedence and strips duplicate --tuned flags.
+            base_tuned = Path(tmp) / "base_tuned.json"
+            base_tuned.write_text(json.dumps({
+                "tensor-4": {
+                    "--keep-graphs": 64,
+                    "GGML_CUDA_AR_GATHER_BLOCKS": "8",
+                    "GGML_CUDA_MMQ_FIXUP_WARPS": "4",
+                }
+            }), encoding="utf-8")
+            for extra_arg in (f"--tuned {base_tuned}", f"--tuned={base_tuned}"):
+                sw_merge = sweep_kernels.parse_args([
+                    "--mode", "macro", "--engine-dir", str(engine_dir),
+                    "--out", str(macro_dir), "--presets", str(Path(tmp) / "p.json"),
+                    "--profile", "tensor-4", f"--extra-serve-args={extra_arg}",
+                ])
+                extracted, _ = sweep_kernels.extract_tuned_from_extra_args(sw_merge.extra_serve_args.split())
+                self.assertEqual(extracted, base_tuned)
+                merged_path = sweep_kernels.write_trial_tuned_file(
+                    macro_dir, "merge_test", "tensor-4", {"GGML_CUDA_AR_GATHER_BLOCKS": "16"},
+                    base_tuned_path=extracted,
+                )
+                try:
+                    merged_cmd, _ = sweep_kernels.build_macro_commands(
+                        sw_merge, {"name": "merge_test", "env": {"GGML_CUDA_AR_GATHER_BLOCKS": "16"}, "serve_extra": []},
+                        ["warm23"], macro_dir, tuned_path=merged_path,
+                    )
+                    self.assertEqual(merged_cmd.count("--tuned"), 1)
+                    self.assertFalse(any(tok.startswith("--tuned=") for tok in merged_cmd))
+                    _, merged_env = serve.make_plan(serve.arguments(merged_cmd[2:]))
+                    self.assertEqual(merged_env["GGML_CUDA_AR_GATHER_BLOCKS"], "16")
+                    self.assertEqual(merged_env["GGML_CUDA_MMQ_FIXUP_WARPS"], "4")
+                    self.assertEqual(merged_env["LLAMA_GRAPH_SLOTS"], "64")
+                finally:
+                    merged_path.unlink(missing_ok=True)
+
             # Fix 2 & 3: port-in-use preflight fails fast with exit 1 without launching candidate server.
             presets_json = Path(tmp) / "presets.json"
             presets_json.write_text(json.dumps([{"name": "p0", "env": {"GGML_CUDA_AR_GATHER_BLOCKS": "4"}}]), encoding="utf-8")
@@ -1288,6 +1421,42 @@ class CcTurnsBenchTest(unittest.TestCase):
             wl_rec = json.loads((wl_fail_out / "macro-results.jsonl").read_text().splitlines()[0])
             self.assertFalse(wl_rec["ok"])
             self.assertEqual(wl_rec["workloads"]["warm23"]["rc"], 1)
+
+            # Fix 3 (pass 8): rc=0 with missing, empty {}, or malformed workload JSON must fail exit 1;
+            # rc=0 with non-empty JSON dict must succeed exit 0.
+            for case_name, script_body, expect_rc, expect_err in (
+                ("missing", "import sys; sys.exit(0)\n", 1, "missing workload report"),
+                ("empty_obj",
+                 "import pathlib, sys\np = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\np.write_text('{}')\n",
+                 1, "empty or non-object"),
+                ("malformed",
+                 "import pathlib, sys\np = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\np.write_text('{bad')\n",
+                 1, "malformed workload report"),
+                ("valid",
+                 "import json, pathlib, sys\np = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\np.write_text(json.dumps({'levels': [{'ok': True}]}))\n",
+                 0, None),
+            ):
+                bscript = Path(tmp) / f"bench_{case_name}.py"
+                bscript.write_text(script_body, encoding="utf-8")
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_port:
+                    s_port.bind(("127.0.0.1", 0))
+                    c_port = s_port.getsockname()[1]
+                c_out = Path(tmp) / f"macro_{case_name}"
+                rc_case = sweep_kernels.run_macro(sweep_kernels.parse_args([
+                    "--mode", "macro", "--engine-dir", str(engine_dir), "--out", str(c_out),
+                    "--presets", str(presets_json), "--serve-script", str(healthy_srv),
+                    "--bench-script", str(bscript), "--workloads", "warm23",
+                    "--port", str(c_port), "--server-timeout", "10",
+                    "--ar-gather-blocks", "", "--ar-chunk-bytes", "",
+                    "--prompt-steps", "", "--prompt-chunks", "", "--draft-depths", "",
+                ]))
+                self.assertEqual(rc_case, expect_rc)
+                c_rec = json.loads((c_out / "macro-results.jsonl").read_text().splitlines()[0])
+                self.assertEqual(c_rec["ok"], expect_rc == 0)
+                if expect_err is not None:
+                    self.assertIn(expect_err, c_rec["workloads"]["warm23"]["error"])
+                else:
+                    self.assertNotIn("error", c_rec["workloads"]["warm23"])
 
             # Warmup failure must fail the benchmark with exit code 1.
             def handle_warm_fail(handler, method, path, body):
@@ -1694,13 +1863,20 @@ class LongCtxBenchTest(unittest.TestCase):
                 self.assertFalse(r["completed"])
                 self.assertIn("malformed SSE payload", r["error"])
 
-        # Fix 7 (pass 7): malformed numeric accounting fields record structured invalid token accounting errors.
+        # Fix 7 (pass 7) + Fix 5 & 6 (pass 8): malformed/non-ASCII numeric accounting and cached_tokens > prompt_tokens.
+        self.assertIsNone(long_ctx_bench._parse_int_field("\u00b2"))
+        self.assertIsNone(long_ctx_bench._parse_int_field("+\u00b2"))
+        self.assertIsNone(long_ctx_bench._parse_float_field("\u00b2"))
         bad_acct_events = (
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"completion_tokens": "unknown"}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"completion_tokens": "\u00b2"}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": True}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 2.5}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": "bad", "cache_n": 0}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": "\u00b2", "cache_n": 0}},
             {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": 10, "cache_n": False}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+             "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 120}, "completion_tokens": 4}},
         )
         for bad_ev in bad_acct_events:
             def handle_bad_acct(handler, method, path, body, ev=bad_ev):
@@ -1714,11 +1890,15 @@ class LongCtxBenchTest(unittest.TestCase):
                 self.assertFalse(r["completed"])
                 self.assertIn("invalid token accounting", r["error"])
 
-        # Fix 6 (pass 5) + Fix 2 (pass 6): OpenAI usage fallback keeps unsplit prompt_tokens in prompt_tokens_total
-        # without crediting it as fresh prompt_n or agg_prefill_tok_s when cached_tokens is absent.
+        # Fix 6 (pass 5) + Fix 2 (pass 6) + Fix 6 (pass 8): OpenAI usage fallback keeps unsplit prompt_tokens in
+        # prompt_tokens_total without crediting it as fresh prompt_n, and rejects cached_tokens > prompt_tokens.
         self.assertEqual(
             long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 1020, "prompt_tokens_details": {"cached_tokens": 1000}}),
             (20, 1000, 1020),
+        )
+        self.assertEqual(
+            long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 120}}),
+            (None, None, None),
         )
         self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"prompt_tokens": 500}), (None, None, 500))
         self.assertEqual(long_ctx_bench.extract_prompt_cache_counts({}, {"completion_tokens": 16}), (None, None, None))
@@ -1753,6 +1933,8 @@ class LongCtxBenchTest(unittest.TestCase):
             self.assertEqual(summary["turn0"]["median_ctx_tokens"], 500)
             self.assertEqual(summary["turn0_sessions"][0]["prompt_tokens_total"], 500)
             self.assertIsNone(summary["turn0"]["agg_prefill_tok_s"])
+            self.assertIsNone(summary["turn0"]["e2e_turn0_input_tok_s"])
+            self.assertIsNone(summary["turn0"]["median_prompt_tok_s"])
             # Turn 1 fell back to OpenAI usage.prompt_tokens + cached_tokens cleanly.
             self.assertEqual(summary["turn1"]["total_prompt_tokens"], 20)
             self.assertEqual(summary["turn1"]["total_cache_tokens"], 1000)
@@ -2001,6 +2183,78 @@ class LongCtxBenchTest(unittest.TestCase):
             self.assertIn(f"shared_repo_{s1['run_id']}", s1_t0[0]["messages"][1]["content"])
             self.assertIn(f"shared_repo_{s1['run_id']}", s1_t0[1]["messages"][1]["content"])
             self.assertNotEqual(s1_t0[0]["messages"][0]["content"], s2_t0[0]["messages"][0]["content"])
+
+    def test_turn0_true_prefill_separated_from_e2e_wall_input_rate(self):
+        # Fix 4 (pass 8): agg_prefill_tok_s uses server timings.prompt_ms (excluding Turn 0 reply decode),
+        # distinct from e2e_turn0_input_tok_s (total fresh prompt tokens / Turn 0 wall).
+        def handle_slow_decode(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            is_turn0 = len(body["messages"]) == 2
+            if is_turn0:
+                time.sleep(0.08)  # Simulate slow 16-token Turn 0 reply decode dominating wall time.
+            ev = {
+                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "timings": {"prompt_n": 1000 if is_turn0 else 20, "cache_n": 0 if is_turn0 else 1000,
+                            "prompt_ms": 50.0 if is_turn0 else 5.0,
+                            "predicted_n": 16, "predicted_ms": 80.0, "predicted_per_second": 187.5},
+            }
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_slow_decode) as srv, tempfile.TemporaryDirectory() as tmp:
+            args = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "1",
+                "--shared-k", "1", "--unique-k", "0", "--turn0-tokens", "16", "--turn1-tokens", "16",
+                "--out", str(Path(tmp) / "p0.json"),
+            ])
+            summary = long_ctx_bench.run_point(args, 1, 1, 0)
+            t0 = summary["turn0"]
+            # True server prefill rate is 1000 / 0.05s = 20000.0 tok/s, unaffected by 80ms reply decode.
+            self.assertAlmostEqual(t0["agg_prefill_tok_s"], 20000.0, places=1)
+            self.assertAlmostEqual(t0["median_prompt_tok_s"], 20000.0, places=1)
+            self.assertLess(t0["e2e_turn0_input_tok_s"], 15000.0)
+            self.assertGreater(t0["e2e_turn0_input_tok_s"], 0.0)
+
+        # Two-stage seeded Turn 0 (shared_k > 0, n = 2): Turn 0a (100ms, 1000 tok) + Turn 0b (50ms, 200 tok)
+        # -> total active prefill span is 150ms -> agg_prefill_tok_s = 1200 / 0.15 = 8000.0 tok/s.
+        turn0_seen = {"n": 0}
+
+        def handle_two_stage(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            is_turn0 = len(body["messages"]) == 2
+            if is_turn0:
+                turn0_seen["n"] += 1
+                is_seed = turn0_seen["n"] == 1
+                p_n = 1000 if is_seed else 200
+                c_n = 0 if is_seed else 800
+                p_ms = 100.0 if is_seed else 50.0
+            else:
+                p_n, c_n, p_ms = 20, 1000, 5.0
+            ev = {
+                "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                "timings": {"prompt_n": p_n, "cache_n": c_n, "prompt_ms": p_ms,
+                            "predicted_n": 4, "predicted_ms": 20.0, "predicted_per_second": 150.0},
+            }
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle_two_stage) as srv, tempfile.TemporaryDirectory() as tmp:
+            args2 = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "2",
+                "--shared-k", "1", "--unique-k", "1", "--turn0-tokens", "4", "--turn1-tokens", "4",
+                "--out", str(Path(tmp) / "p2.json"),
+            ])
+            summary2 = long_ctx_bench.run_point(args2, 2, 1, 1)
+            self.assertAlmostEqual(summary2["turn0"]["agg_prefill_tok_s"], 8000.0, places=1)
+            self.assertAlmostEqual(summary2["turn0"]["median_prompt_tok_s"], 7000.0, places=1)
 
 
 if __name__ == "__main__":

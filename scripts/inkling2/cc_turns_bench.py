@@ -19,6 +19,7 @@ import re
 import statistics
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -195,6 +196,8 @@ def normalize_messages(raw_msgs):
         role = m.get("role")
         if role == "assistant":
             nm = {"role": "assistant", "content": m.get("content") or ""}
+            if m.get("reasoning_content"):
+                nm["reasoning_content"] = m["reasoning_content"]
             tcs = m.get("tool_calls") or []
             pending_calls = []
             if tcs:
@@ -338,9 +341,47 @@ def _matches_enum(value, enum_vals):
     return any(_json_equal(value, cand) for cand in enum_vals)
 
 
-def _validate_json_value(value, schema):
+def _resolve_json_ref(ref, root_schema):
+    """Resolve a local RFC 6901 JSON Pointer ($ref) against root_schema; return None if unresolved or external."""
+    if not isinstance(ref, str) or not isinstance(root_schema, dict):
+        return None
+    if ref == "#":
+        return root_schema
+    if not ref.startswith("#/"):
+        return None
+    cur = root_schema
+    for raw_part in ref[2:].split("/"):
+        part = urllib.parse.unquote(raw_part).replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list):
+            idx = _parse_int_field(part)
+            if idx is None or idx < 0 or idx >= len(cur):
+                return None
+            cur = cur[idx]
+        else:
+            return None
+    return cur if isinstance(cur, (dict, bool)) else None
+
+
+def _validate_json_value(value, schema, root_schema=None, seen_refs=None):
+    if root_schema is None:
+        root_schema = schema if isinstance(schema, dict) else {}
+    if seen_refs is None:
+        seen_refs = frozenset()
+    if isinstance(schema, bool):
+        return schema
     if not isinstance(schema, dict) or not schema:
         return True
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if not isinstance(ref, str) or ref in seen_refs:
+            return False
+        target = _resolve_json_ref(ref, root_schema)
+        if target is None:
+            return False
+        if not _validate_json_value(value, target, root_schema=root_schema, seen_refs=seen_refs | {ref}):
+            return False
     if "type" in schema and not _matches_json_type(value, schema["type"]):
         return False
     if "const" in schema and not _json_equal(value, schema["const"]):
@@ -349,16 +390,16 @@ def _validate_json_value(value, schema):
         if not _matches_enum(value, schema["enum"]):
             return False
     if "anyOf" in schema and isinstance(schema["anyOf"], list):
-        subs = [sub for sub in schema["anyOf"] if isinstance(sub, dict)]
-        if subs and not any(_validate_json_value(value, sub) for sub in subs):
+        subs = [sub for sub in schema["anyOf"] if isinstance(sub, (dict, bool))]
+        if subs and not any(_validate_json_value(value, sub, root_schema=root_schema, seen_refs=seen_refs) for sub in subs):
             return False
     if "oneOf" in schema and isinstance(schema["oneOf"], list):
-        subs = [sub for sub in schema["oneOf"] if isinstance(sub, dict)]
-        if subs and sum(1 for sub in subs if _validate_json_value(value, sub)) != 1:
+        subs = [sub for sub in schema["oneOf"] if isinstance(sub, (dict, bool))]
+        if subs and sum(1 for sub in subs if _validate_json_value(value, sub, root_schema=root_schema, seen_refs=seen_refs)) != 1:
             return False
     if "allOf" in schema and isinstance(schema["allOf"], list):
-        subs = [sub for sub in schema["allOf"] if isinstance(sub, dict)]
-        if subs and not all(_validate_json_value(value, sub) for sub in subs):
+        subs = [sub for sub in schema["allOf"] if isinstance(sub, (dict, bool))]
+        if subs and not all(_validate_json_value(value, sub, root_schema=root_schema, seen_refs=seen_refs) for sub in subs):
             return False
     if _is_json_number(value):
         if _is_json_number(schema.get("minimum")) and value < schema["minimum"]:
@@ -410,12 +451,14 @@ def _validate_json_value(value, schema):
         for field, prop_val in value.items():
             if field in props_dict:
                 prop_schema = props_dict[field]
-                if isinstance(prop_schema, dict) and not _validate_json_value(prop_val, prop_schema):
+                if isinstance(prop_schema, (dict, bool)) and not _validate_json_value(
+                    prop_val, prop_schema, root_schema=root_schema, seen_refs=frozenset()
+                ):
                     return False
             elif addl is False:
                 return False
-            elif isinstance(addl, dict):
-                if not _validate_json_value(prop_val, addl):
+            elif isinstance(addl, (dict, bool)):
+                if not _validate_json_value(prop_val, addl, root_schema=root_schema, seen_refs=frozenset()):
                     return False
     elif isinstance(value, list):
         if _is_nonneg_int(schema.get("minItems")) and len(value) < schema["minItems"]:
@@ -433,27 +476,27 @@ def _validate_json_value(value, schema):
             for idx, item_val in enumerate(value):
                 if idx < len(prefix_items):
                     sub = prefix_items[idx]
-                    if isinstance(sub, dict) and not _validate_json_value(item_val, sub):
+                    if isinstance(sub, (dict, bool)) and not _validate_json_value(
+                        item_val, sub, root_schema=root_schema, seen_refs=frozenset()
+                    ):
                         return False
-                elif isinstance(items, dict):
-                    if not _validate_json_value(item_val, items):
+                elif isinstance(items, (dict, bool)):
+                    if not _validate_json_value(item_val, items, root_schema=root_schema, seen_refs=frozenset()):
                         return False
-                elif items is False:
-                    return False
-        elif isinstance(items, dict):
+        elif isinstance(items, (dict, bool)):
             for item_val in value:
-                if not _validate_json_value(item_val, items):
+                if not _validate_json_value(item_val, items, root_schema=root_schema, seen_refs=frozenset()):
                     return False
         elif isinstance(items, list):
             for idx, item_val in enumerate(value):
-                if idx < len(items) and isinstance(items[idx], dict):
-                    if not _validate_json_value(item_val, items[idx]):
+                if idx < len(items) and isinstance(items[idx], (dict, bool)):
+                    if not _validate_json_value(item_val, items[idx], root_schema=root_schema, seen_refs=frozenset()):
                         return False
     return True
 
 
 def _validate_tool_args(parsed, schema):
-    return _validate_json_value(parsed, schema)
+    return _validate_json_value(parsed, schema, root_schema=schema, seen_refs=frozenset())
 
 
 def validate_tool_calls(tool_calls, tools):
@@ -510,7 +553,7 @@ def read_http_error_body(exc, limit=4096):
 
 
 def _parse_int_field(val):
-    """Parse an integer accounting field strictly (rejects bool, non-int float, and non-numeric strings)."""
+    """Parse an integer accounting field strictly (rejects bool, non-int float, and non-ASCII strings)."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, int):
@@ -519,22 +562,32 @@ def _parse_int_field(val):
         return int(val) if math.isfinite(val) and val.is_integer() else None
     if isinstance(val, str):
         s = val.strip()
-        if s and (s.isdigit() or (s[0] in ("+", "-") and len(s) > 1 and s[1:].isdigit())):
+        if not s or not s.isascii():
+            return None
+        digits = s[1:] if s[0] in ("+", "-") else s
+        if not digits or not digits.isdigit():
+            return None
+        try:
             return int(s)
+        except (ValueError, TypeError):
+            return None
     return None
 
 
 def _parse_float_field(val):
-    """Parse a finite float timing field safely (rejects bool and non-numeric values)."""
+    """Parse a finite float timing field safely (rejects bool and non-ASCII/non-numeric strings)."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         f = float(val)
         return f if math.isfinite(f) else None
     if isinstance(val, str):
+        s = val.strip()
+        if not s or not s.isascii():
+            return None
         try:
-            f = float(val.strip())
-        except ValueError:
+            f = float(s)
+        except (ValueError, TypeError):
             return None
         return f if math.isfinite(f) else None
     return None
@@ -585,7 +638,7 @@ def build_turn_payload(model, messages, tools, max_tokens, seed, temperature=1.0
 
 
 def _check_accounting_fields(timings, usage):
-    """Return an invalid-token-accounting error if any present prompt/cache field is non-integer or negative."""
+    """Return an invalid-token-accounting error if any present prompt/cache/timing field is malformed or impossible."""
     checks = [
         ("timings.prompt_n", timings.get("prompt_n")),
         ("timings.cache_n", timings.get("cache_n")),
@@ -594,12 +647,21 @@ def _check_accounting_fields(timings, usage):
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict):
         checks.append(("usage.prompt_tokens_details.cached_tokens", details.get("cached_tokens")))
+    parsed_ints = {}
     for label, raw in checks:
         if raw is None:
             continue
         parsed = _parse_int_field(raw)
         if parsed is None or parsed < 0:
             return f"invalid token accounting: malformed {label}={raw!r}"
+        parsed_ints[label] = parsed
+    usage_prompt = parsed_ints.get("usage.prompt_tokens")
+    usage_cached = parsed_ints.get("usage.prompt_tokens_details.cached_tokens")
+    timings_cache = parsed_ints.get("timings.cache_n")
+    if usage_prompt is not None and usage_cached is not None and usage_cached > usage_prompt:
+        return f"invalid token accounting: cached_tokens={usage_cached} > prompt_tokens={usage_prompt}"
+    if usage_prompt is not None and timings_cache is not None and timings_cache > usage_prompt:
+        return f"invalid token accounting: cache_n={timings_cache} > prompt_tokens={usage_prompt}"
     for label, raw in (
         ("timings.predicted_ms", timings.get("predicted_ms")),
         ("timings.predicted_per_second", timings.get("predicted_per_second")),
@@ -637,7 +699,12 @@ def extract_prompt_cache_counts(timings, usage):
     elif parsed_usage_prompt is not None:
         prompt_tokens_total = parsed_usage_prompt
         # Never credit unsplit usage.prompt_tokens as fresh prompt_n when cached_tokens is absent.
-        prompt_n = max(0, prompt_tokens_total - cache_n) if cache_n is not None else None
+        if cache_n is not None:
+            if cache_n > prompt_tokens_total:
+                return None, None, None
+            prompt_n = prompt_tokens_total - cache_n
+        else:
+            prompt_n = None
     else:
         prompt_n = None
         prompt_tokens_total = None
@@ -986,14 +1053,15 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
                     ),
                 })
                 continue
-            min_cached = max(1, int(0.8 * warm_total))
-            if r["cache_n"] is None or r["cache_n"] < min_cached:
+            min_cached = max(1, warm_total - 4)
+            if r["cache_n"] is None or r["prompt_n"] is None or r["cache_n"] < min_cached or r["prompt_n"] > 4:
                 warmup_errors.append({
                     "session_idx": r["session_idx"],
                     "task_id": r["task_id"],
                     "error": (
                         f"warmup_cache_miss: session {r['session_idx']} Turn 0 reported "
-                        f"cache_n={r['cache_n']!r}/{warm_total} (expected >= {min_cached} after warmup)"
+                        f"cache_n={r['cache_n']!r}/{warm_total}, prompt_n={r['prompt_n']!r} "
+                        f"(expected cache_n >= {min_cached} and prompt_n <= 4 after warmup)"
                     ),
                 })
     per_stream_vals = [r["predicted_per_s"] for r in ok_results if r["predicted_per_s"] is not None]

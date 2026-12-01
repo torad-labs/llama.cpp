@@ -206,7 +206,7 @@ def read_http_error_body(exc: urllib.error.HTTPError, limit: int = 4096) -> str:
 
 
 def _parse_int_field(val) -> int | None:
-    """Parse an integer accounting field strictly (rejects bool, non-int float, and non-numeric strings)."""
+    """Parse an integer accounting field strictly (rejects bool, non-int float, and non-ASCII strings)."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, int):
@@ -215,25 +215,60 @@ def _parse_int_field(val) -> int | None:
         return int(val) if math.isfinite(val) and val.is_integer() else None
     if isinstance(val, str):
         s = val.strip()
-        if s and (s.isdigit() or (s[0] in ("+", "-") and len(s) > 1 and s[1:].isdigit())):
+        if not s or not s.isascii():
+            return None
+        digits = s[1:] if s[0] in ("+", "-") else s
+        if not digits or not digits.isdigit():
+            return None
+        try:
             return int(s)
+        except (ValueError, TypeError):
+            return None
     return None
 
 
 def _parse_float_field(val) -> float | None:
-    """Parse a finite float timing field safely (rejects bool and non-numeric values)."""
+    """Parse a finite float timing field safely (rejects bool and non-ASCII/non-numeric strings)."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         f = float(val)
         return f if math.isfinite(f) else None
     if isinstance(val, str):
+        s = val.strip()
+        if not s or not s.isascii():
+            return None
         try:
-            f = float(val.strip())
-        except ValueError:
+            f = float(s)
+        except (ValueError, TypeError):
             return None
         return f if math.isfinite(f) else None
     return None
+
+
+def server_prompt_rate(timings: dict, prompt_n: int | None) -> tuple[float | None, float | None]:
+    """Return (prompt_tok_s, prompt_ms) from server timings; None when unavailable."""
+    raw_pps = _parse_float_field(timings.get("prompt_per_second"))
+    raw_ms = _parse_float_field(timings.get("prompt_ms"))
+    if raw_pps is not None and raw_pps < 0:
+        raw_pps = None
+    if raw_ms is not None and raw_ms < 0:
+        raw_ms = None
+    if raw_pps is None and raw_ms is None:
+        return None, None
+    if raw_pps is not None:
+        if raw_ms is not None:
+            return raw_pps, raw_ms
+        if prompt_n is not None and prompt_n > 0 and raw_pps > 0:
+            return raw_pps, (prompt_n / raw_pps) * 1000.0
+        return raw_pps, (0.0 if prompt_n == 0 else None)
+    if prompt_n is None:
+        return None, raw_ms
+    if raw_ms is not None and raw_ms > 0:
+        return prompt_n / (raw_ms / 1000.0), raw_ms
+    if prompt_n == 0 and raw_ms == 0.0:
+        return 0.0, 0.0
+    return None, raw_ms
 
 
 def server_decode_rate(timings: dict, pred_n: int) -> tuple[float | None, float]:
@@ -341,7 +376,7 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
 
 
 def _check_accounting_fields(timings: dict, usage: dict) -> str | None:
-    """Return an invalid-token-accounting error if any present prompt/cache field is non-integer or negative."""
+    """Return an invalid-token-accounting error if any present prompt/cache/timing field is malformed or impossible."""
     checks = [
         ("timings.prompt_n", timings.get("prompt_n")),
         ("timings.cache_n", timings.get("cache_n")),
@@ -350,16 +385,26 @@ def _check_accounting_fields(timings: dict, usage: dict) -> str | None:
     details = usage.get("prompt_tokens_details")
     if isinstance(details, dict):
         checks.append(("usage.prompt_tokens_details.cached_tokens", details.get("cached_tokens")))
+    parsed_ints = {}
     for label, raw in checks:
         if raw is None:
             continue
         parsed = _parse_int_field(raw)
         if parsed is None or parsed < 0:
             return f"invalid token accounting: malformed {label}={raw!r}"
+        parsed_ints[label] = parsed
+    usage_prompt = parsed_ints.get("usage.prompt_tokens")
+    usage_cached = parsed_ints.get("usage.prompt_tokens_details.cached_tokens")
+    timings_cache = parsed_ints.get("timings.cache_n")
+    if usage_prompt is not None and usage_cached is not None and usage_cached > usage_prompt:
+        return f"invalid token accounting: cached_tokens={usage_cached} > prompt_tokens={usage_prompt}"
+    if usage_prompt is not None and timings_cache is not None and timings_cache > usage_prompt:
+        return f"invalid token accounting: cache_n={timings_cache} > prompt_tokens={usage_prompt}"
     for label, raw in (
         ("timings.predicted_ms", timings.get("predicted_ms")),
         ("timings.predicted_per_second", timings.get("predicted_per_second")),
         ("timings.prompt_ms", timings.get("prompt_ms")),
+        ("timings.prompt_per_second", timings.get("prompt_per_second")),
     ):
         if raw is None:
             continue
@@ -391,7 +436,12 @@ def extract_prompt_cache_counts(timings: dict, usage: dict) -> tuple[int | None,
     elif parsed_usage_prompt is not None:
         prompt_tokens_total = parsed_usage_prompt
         # Never credit unsplit usage.prompt_tokens as fresh prompt_n when cached_tokens is absent.
-        prompt_n = max(0, prompt_tokens_total - cache_n) if cache_n is not None else None
+        if cache_n is not None:
+            if cache_n > prompt_tokens_total:
+                return None, None, None
+            prompt_n = prompt_tokens_total - cache_n
+        else:
+            prompt_n = None
     else:
         prompt_n = None
         prompt_tokens_total = None
@@ -526,7 +576,11 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
     prompt_n, cache_n, prompt_tokens_total = extract_prompt_cache_counts(timings, usage)
     pred_ms = _parse_float_field(timings.get("predicted_ms")) or 0.0
-    prompt_ms = _parse_float_field(timings.get("prompt_ms")) or 0.0
+    if completed:
+        prompt_tok_s, srv_prompt_ms = server_prompt_rate(timings, prompt_n)
+    else:
+        prompt_tok_s, srv_prompt_ms = None, None
+    prompt_ms = srv_prompt_ms if srv_prompt_ms is not None else 0.0
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
     decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
     if completed:
@@ -557,6 +611,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "total_ctx_n": prompt_tokens_total,
         "predicted_n": pred_n,
         "prompt_ms": round(prompt_ms, 1),
+        "prompt_tok_s": round(prompt_tok_s, 1) if prompt_tok_s is not None else None,
         "predicted_ms": round(pred_ms, 1),
         "server_tok_s": stream_tok_s,
         "stream_tok_s": stream_tok_s,
@@ -568,6 +623,7 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
         "assistant_reasoning": assistant_reasoning,
         "text_tail": display_text[-80:],
         "_inter_chunk_ms": inter_chunk_ms,
+        "_prompt_ms": srv_prompt_ms,
         "_t_first": t_first,
         "_t_last": t_last,
         "_decode_start": decode_start,
@@ -669,10 +725,35 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
     tot_c0 = sum(c0_vals) if (ok0 and len(c0_vals) == len(ok0)) else (0 if not ok0 else None)
     tot_g0 = sum(x["predicted_n"] for x in ok0)
     med_ctx0 = int(statistics.median(ctx0_vals)) if (ok0 and len(ctx0_vals) == len(ok0)) else (0 if not ok0 else None)
-    agg_prefill_0 = round(tot_p0 / w0, 1) if (tot_p0 is not None and w0 > 0) else (0.0 if not ok0 else None)
+    e2e_turn0_input = round(tot_p0 / w0, 1) if (ok0 and tot_p0 is not None and w0 > 0) else (0.0 if not ok0 else None)
+    p0_rates = [x["prompt_tok_s"] for x in ok0 if x.get("prompt_tok_s") is not None]
+    med_prompt_tok_s = (
+        round(statistics.median(p0_rates), 1)
+        if (ok0 and len(p0_rates) == len(ok0))
+        else (0.0 if not ok0 else None)
+    )
+    if not ok0:
+        agg_prefill_0 = 0.0
+    elif tot_p0 is not None and all(x.get("_prompt_ms") is not None and x["_prompt_ms"] > 0 for x in ok0):
+        if shared_k > 0 and n > 1:
+            # Turn 0a (session 0) runs before Turn 0b (sessions 1..n-1), so sum their prefill spans.
+            span_a_ms = r0[0]["_prompt_ms"] if r0[0]["completed"] else 0.0
+            ok0_b = [x for x in r0[1:] if x["completed"]]
+            span_b_ms = max(x["_prompt_ms"] for x in ok0_b) if ok0_b else 0.0
+            prefill_span_ms = span_a_ms + span_b_ms
+        else:
+            prefill_span_ms = max(x["_prompt_ms"] for x in ok0)
+        agg_prefill_0 = round(tot_p0 / (prefill_span_ms / 1000.0), 1) if prefill_span_ms > 0 else None
+    else:
+        agg_prefill_0 = None
     icls0 = [v for x in ok0 for v in x["_inter_chunk_ms"]]
-    prefill_label = f"{tot_p0 / max(w0, 1e-6):.1f}" if tot_p0 is not None else "n/a"
-    print(f"Turn 0 total: wall={w0:.2f}s ok={len(ok0)}/{n} med_ctx={med_ctx0} prompt_tok={tot_p0} cache_tok={tot_c0} prefill_agg={prefill_label} tok/s", flush=True)
+    prefill_label = f"{agg_prefill_0:.1f}" if agg_prefill_0 is not None else "n/a"
+    e2e_label = f"{e2e_turn0_input:.1f}" if e2e_turn0_input is not None else "n/a"
+    print(
+        f"Turn 0 total: wall={w0:.2f}s ok={len(ok0)}/{n} med_ctx={med_ctx0} prompt_tok={tot_p0} "
+        f"cache_tok={tot_c0} prefill_agg={prefill_label} e2e_input={e2e_label} tok/s",
+        flush=True,
+    )
 
     turn1_indices = []
     turn1_convs = []
@@ -721,6 +802,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "total_ctx_n": None,
                 "predicted_n": 0,
                 "prompt_ms": 0.0,
+                "prompt_tok_s": None,
                 "predicted_ms": 0.0,
                 "server_tok_s": None,
                 "stream_tok_s": None,
@@ -732,6 +814,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
                 "assistant_reasoning": "",
                 "text_tail": "",
                 "_inter_chunk_ms": [],
+                "_prompt_ms": None,
                 "_t_first": None,
                 "_t_last": None,
                 "_decode_start": None,
@@ -778,7 +861,9 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             "total_prompt_tokens": tot_p0,
             "total_cache_tokens": tot_c0,
             "total_predicted_tokens": tot_g0,
+            "e2e_turn0_input_tok_s": e2e_turn0_input,
             "agg_prefill_tok_s": agg_prefill_0,
+            "median_prompt_tok_s": med_prompt_tok_s,
             "icl_p50_ms": round(pct(icls0, 50), 2),
             "icl_p95_ms": round(pct(icls0, 95), 2),
             "icl_p99_ms": round(pct(icls0, 99), 2),
