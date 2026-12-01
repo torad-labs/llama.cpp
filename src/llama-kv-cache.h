@@ -255,6 +255,7 @@ public:
     uint32_t get_n_kv(const slot_info & sinfo, const llama_ubatch * ubatch = nullptr, uint32_t * n_pad_used = nullptr,
             uint32_t * n_kv_pool = nullptr) const;
 
+    void enable_swa_ring(uint32_t stride) { v_cells[0].enable_ring(stride); }
     void keep_inkling_span() { keep_span = true; }
     bool keeps_inkling_span() const { return pad_dense_inkling && keep_span; }
 

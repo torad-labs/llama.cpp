@@ -4050,7 +4050,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
                                            hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         } else {
-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+            cur = ggml_flash_attn_ext(ctx0, q, k, v, rel && rel->swa_ring ? nullptr : kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                       hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : rel ? LLM_FUSED_OP_FLASH_ATTN_REL_POS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
@@ -4058,6 +4058,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (rel) {
             // the table and the query positions in the streams of q
             const int64_t n_tps = q->ne[1];
+            if (rel->swa_ring) { cur->op_params[8] = 2; }
             ggml_flash_attn_ext_add_rel_pos(cur, ggml_reshape_4d(ctx0, rel->table, rel->table->ne[0], rel->table->ne[1], n_tps, n_stream),
                     ggml_reshape_2d(ctx0, rel->q_pos, n_tps, n_stream), rel->kv_pos);
             if (rel->sinks) {

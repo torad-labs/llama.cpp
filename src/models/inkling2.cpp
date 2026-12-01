@@ -302,6 +302,28 @@ public:
     // the runs of cells of the global (0) and window (1) caches (LLAMA_INKLING2_KV_RUNS), at most runs_max a row; 0 when off
     ggml_tensor * runs[2] = {};
     uint32_t runs_max[2] = {};
+    bool ring_ok = false;
+    bool ring = false;
+
+    bool classify_ring(const llm_graph_params & params) const {
+        const auto & u = params.ubatch;
+        if (!ring_ok || !params.cparams.causal_attn || cache[1]->is_full() || !u.n_seqs_unq || u.n_tokens % u.n_seqs_unq) {
+            return false;
+        }
+        const auto & c = cache[1]->get_kv()->get_cells(0);
+        if (!c.ring_capacity()) { return false; }
+        const uint32_t group = u.n_tokens/u.n_seqs_unq;
+        for (uint32_t i = 0; i < u.n_tokens; ++i) {
+            const auto s = u.seq_id[i][0];
+            if (u.n_seq_id[i] != 1) { return false; }
+            if (i%group) {
+                if (s != u.seq_id[i - 1][0] || u.pos[i] < u.pos[i - 1]) { return false; }
+            } else if (!c.ring_dense(s, std::max<llama_pos>(0, u.pos[i] - int32_t(extent[1]) + 1))) {
+                return false;
+            }
+        }
+        return true;
+    }
     // a q8_0 or f8_e4m3 cache too, which the runs decode reads with GGML_CUDA_FATTN_REL_DECODE_ONE_BYTE
     bool runs_one_byte = false;
     bool runs_q4 = false;
@@ -479,6 +501,13 @@ public:
         const int64_t n_stream = params.cparams.kv_unified ? 1 : params.ubatch.n_seqs_unq;
         for (int i = 0; i < 2; ++i) {
             const int64_t want_planes = (i == 0 && cells && cache[0]->has_kv_mixed()) ? 2 : 1;
+            if (i == 1) {
+                if (ring != classify_ring(params)) { return graph_miss_reason::inkling_mask_kind; }
+                if (ring) {
+                    if (pos[i]->ne[1] != params.ubatch.n_seqs_unq) { return graph_miss_reason::position_layout; }
+                    continue;
+                }
+            }
             if (pos[i]->ne[0] != cache[i]->get_n_kv()) {
                 return i == 0 ? graph_miss_reason::kv_extent_base : graph_miss_reason::kv_extent_swa;
             }
@@ -512,7 +541,19 @@ public:
             if (!pos[i]->buffer) {
                 continue;
             }
-            if (resident_pos[i]) {
+            if (i == 1 && ring) {
+                const auto & c = cache[i]->get_kv()->get_cells(0);
+                int32_t data[4*LLAMA_MAX_SEQ];
+                auto * desc = data;
+                for (uint32_t j = 0; j < ubatch->n_seqs_unq; ++j) {
+                    const auto seq = ubatch->seq_id[j*(ubatch->n_tokens/ubatch->n_seqs_unq)][0];
+                    *desc++ = seq*c.ring_capacity();
+                    *desc++ = c.ring_capacity();
+                    *desc++ = c.seq_pos_min(seq);
+                    *desc++ = c.seq_pos_max(seq);
+                }
+                ggml_backend_sched_set_tensor_staged(sched, pos[i], data, 0, ggml_nbytes(pos[i]));
+            } else if (resident_pos[i]) {
                 cache[i]->get_kv()->sync_resident_cell_pos(pos[i], sched, pos[i]->ne[0]);
             } else if (cells) {
                 cache[i]->set_input_cell_pos(pos[i], ubatch);
@@ -753,6 +794,8 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     rel->extent[0] = hparams.n_relative_extent;
     rel->extent[1] = hparams.n_swa;
     rel->cells = fused_rel;
+    rel->ring_ok = direct_sinks && cparams.kv_unified && cparams.offload_kqv && !cparams.training && cparams.n_seq_devices == 1;
+    swa_ring = rel->ring = rel->classify_ring(params);
     rel->n_layer = n_layer;
     rel->shortconv_k = hparams.n_shortconv_l_cache;
     rel->hidden_apart = hparams.n_sconv_hidden > 0;
@@ -775,6 +818,12 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     rel->runs_q4 = ggml_env_switch("GGML_CUDA_FATTN_REL_DECODE_Q4");
     const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
     for (int i = 0; i < 2; ++i) {
+        if (i == 1 && rel->ring) {
+            rel_idx[i] = rel->pos[i] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, ubatch.n_seqs_unq);
+            ggml_set_input(rel_idx[i]);
+            ggml_set_name(rel_idx[i], "swa_ring");
+            continue;
+        }
         const auto mode = rel->mask_mode[i] = fused_rel ? rel->classify_mask(params, i) : inkling2_decode_mask::dense;
         res->inkling_mask[i] = int(mode);
         n_kv_max[i] = mode == inkling2_decode_mask::short_rows ? mask_shapes().short_cells :
@@ -805,7 +854,11 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     rel->log_scale_floor = hparams.n_log_scale_floor;
     const bool use_tau = rel->use_tau = rel->needs_tau(params);
     for (int i = 0; i < 2; ++i) {
-        if (rel->classify_runs(params, i)) {
+        if (i == 1 && rel->ring) {
+            if (!cparams.cb_eval) {
+                inp->needs_mask[1] = false;
+            }
+        } else if (rel->classify_runs(params, i)) {
             if (!ggml_env_switch("LLAMA_KV_RUNS_SKIP_MASK_LEGACY")) {
                 inp->needs_mask[i].reset();
             }
@@ -970,8 +1023,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     }
     ggml_tensor * attn_out;
     if (fused_rel) {
-        const llm_graph_context::rel_pos rel_bias = {table, positions, rel_idx[swa], direct_sinks ? sinks : nullptr, direct_sinks ? n_kv_max[swa] : 0, low_mean[swa],
+        llm_graph_context::rel_pos rel_bias = {table, positions, rel_idx[swa], direct_sinks ? sinks : nullptr, direct_sinks ? n_kv_max[swa] : 0, low_mean[swa],
                 kv_runs[swa], swa};
+        rel_bias.swa_ring = swa && swa_ring;
         attn_out = build_attn(attn, nullptr, nullptr, nullptr, q, k, v, nullptr, direct_sinks ? nullptr : sinks, nullptr, 1.0f/sqrtf(hd), il, nullptr, &rel_bias);
     } else {
         if (!cparams.flash_attn) {

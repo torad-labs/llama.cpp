@@ -338,6 +338,17 @@ const std::map<std::string, feature> & features() {
         {"far", {nullptr, {"attention by runs"}, runs_kind, kv_runs_on, tolerance, 0.0, served_heads}},
         {"far-q8_0", {nullptr, {"attention by runs"}, runs_kind, kv_runs_one_byte(GGML_TYPE_Q8_0), tolerance, 0.0, served_heads}},
         {"far-e4m3", {nullptr, {"attention by runs"}, runs_kind, kv_runs_one_byte(GGML_TYPE_F8_E4M3), tolerance, 0.0, served_heads}},
+        {"fixed-ring", {"LLAMA_INKLING2_SWA_RING_LEGACY", {"ring decode", "ring verify"}, [](const ggml_tensor * t) {
+            if (t->op != GGML_OP_FLASH_ATTN_EXT || t->src[3] || t->src[4] || !t->src[8] || !t->src[9]) { return ""; }
+            return t->src[0]->ne[1] == 184 ? "ring verify" : t->src[0]->ne[1] == 1 ? "ring decode" : "";
+        }, [](llama_context_params & p, bool) {
+            p.swa_full = false;
+            p.n_rs_seq = 7;
+            p.type_k_swa = p.type_v_swa = GGML_TYPE_Q8_0;
+        }, tolerance, 0.0, [](gguf_context * g) {
+            served_heads(g);
+            gguf_set_val_u32(g, llama_arch_kv_name(LLM_ARCH_INKLING2, LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), extent);
+        }, {"SWA_RING on K q8_0"}}},
         {"ring", {nullptr, {"swa ring runs"}, swa_ring_kind, swa_ring_on, tolerance, 0.0, served_heads}},
         {"kv-mixed-near", {nullptr, {"hot F16 mixed KV"}, kv_mixed_kind, kv_mixed_on("2048", false), tolerance, tolerance}},
         {"kv-mixed", {nullptr, {"hot F16 mixed KV"}, kv_mixed_kind, kv_mixed_on("1024", true), q4_0_rounding, q4_0_on_host, served_heads}},
@@ -465,6 +476,36 @@ std::map<std::string, std::pair<shape, path_case>> cases(size_t seed) {
         for (uint32_t i = 0; i < steps.size(); ++i) {
             decode(ctx, {{steps[i], int32_t(1012 + i), 0}}, out);
         }
+    }};
+    ret["ring-churn"] = {{23, true}, [=](llama_context * ctx, std::vector<float> & out) {
+        auto * mem = llama_get_memory(ctx);
+        decode(ctx, span(tokens(1600, 0), 0, 0), out, std::vector<size_t>{1599});
+        decode(ctx, {{11, 1600, 0}}, out);
+        std::vector<std::array<int32_t, 3>> rows;
+        for (int s = 0; s < 23; ++s) {
+            auto r = span(tokens(8, s + 50), s == 0 ? 1601 : 0, s);
+            rows.insert(rows.end(), r.begin(), r.end());
+        }
+        decode(ctx, rows, out);
+        GGML_ASSERT(llama_memory_seq_rm(mem, 0, 1603, -1));
+        decode(ctx, {{13, 1603, 0}}, out);
+        GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+        decode(ctx, {{17, 1604, 1}, {19, 1604, 0}}, out);
+        std::vector<uint8_t> state(llama_state_seq_get_size(ctx, 1));
+        GGML_ASSERT(llama_state_seq_get_data(ctx, state.data(), state.size(), 1) == state.size());
+        GGML_ASSERT(llama_memory_seq_rm(mem, 1, -1, -1));
+        GGML_ASSERT(llama_state_seq_set_data(ctx, state.data(), state.size(), 1) == state.size());
+        decode(ctx, {{7, 1605, 0}, {23, 1605, 1}}, out);
+        constexpr auto flags = LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY;
+        state.resize(llama_state_seq_get_size_ext(ctx, 0, flags));
+        GGML_ASSERT(llama_state_seq_get_data_ext(ctx, state.data(), state.size(), 0, flags) == state.size());
+        GGML_ASSERT(llama_state_seq_set_data_ext(ctx, state.data(), state.size(), 0, flags) == state.size());
+        state.resize(llama_state_get_size(ctx));
+        GGML_ASSERT(llama_state_get_data(ctx, state.data(), state.size()) == state.size());
+        llama_memory_clear(mem, true);
+        GGML_ASSERT(llama_state_set_data(ctx, state.data(), state.size()) == state.size());
+        decode(ctx, {{29, 1606, 0}, {31, 1606, 1}}, out);
     }};
     ret["outputs"] = {{2, true}, [=](llama_context * ctx, std::vector<float> & out) {
         decode(ctx, span(tokens(300, 3), 0, 0), out, std::vector<size_t>{});

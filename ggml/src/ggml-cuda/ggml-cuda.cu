@@ -14196,6 +14196,13 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_backend_cuda_swa_ring(ggml_backend_dev_t dev, ggml_type type) {
+    const auto * ctx = static_cast<const ggml_backend_cuda_device_context *>(dev->context);
+    return ggml_cuda_fattn_swa_ring_supported(ctx->device, type);
+}
+#endif
+
 static bool ggml_backend_cuda_supports_expert_partition() { return true; }
 
 static ggml_backend_dev_t ggml_backend_cuda_get_physical_device(ggml_backend_dev_t dev) {
@@ -14312,6 +14319,9 @@ static bool ggml_backend_cuda_ignores_src(ggml_backend_dev_t dev, const ggml_ten
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if defined(FLASH_ATTN_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_swa_ring") == 0) { return (void *) ggml_backend_cuda_swa_ring; }
+#endif
     if (strcmp(name, "ggml_backend_copy_split_rows") == 0) {
         return (void *) ggml_backend_cuda_copy_split_rows;
     }

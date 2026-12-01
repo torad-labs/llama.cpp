@@ -1463,6 +1463,34 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         const auto & cells = v_cells[seq_to_stream[seq_id]];
 
+        const uint32_t cap = cells.ring_capacity();
+        if (cap && !cont) {
+            auto & idxs = res.idxs[s];
+            std::bitset<LLAMA_MAX_SEQ> groups;
+            llama_seq_id seq = -1;
+            llama_pos first = -1, prev = -1;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const auto id = ubatch.seq_id[i][0];
+                const auto p = ubatch.pos[i];
+                if (ubatch.n_seq_id[i] != 1 || uint32_t(id) >= n_seq_max || p < 0) { break; }
+                // Sequence groups in any ID order, each with strictly increasing positions in one revolution.
+                if (seq != id) {
+                    if (groups.test(id)) { break; }
+                    groups.set(id);
+                    seq = id;
+                    first = p;
+                } else if (p <= prev || uint32_t(p - first) >= cap) { break; }
+                prev = p;
+                const uint32_t idx = uint32_t(id)*cap + uint32_t(p)%cap;
+                if (!cells.is_empty(idx) && (cells.seq_count(idx) != 1 || !cells.seq_has(idx, id) ||
+                        !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(idx), std::min<int64_t>(first, int64_t(cells.seq_pos_max(id)) + 1)) ||
+                        !can_reclaim(id) || (snapshot_pins && snapshot_pins->is_cell_pinned(0, idx)))) { break; }
+                idxs.push_back(idx);
+            }
+            if (idxs.size() == n_tokens) { continue; }
+            idxs.clear();
+        }
+
         uint32_t head_cur = v_heads[seq_to_stream[seq_id]];
 
         // if we have enough unused cells before the current head ->

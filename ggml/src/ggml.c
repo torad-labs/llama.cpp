@@ -4,6 +4,7 @@
 #include "ggml-version.h"
 #include "ggml-backend.h"
 #include "ggml-impl.h"
+#include "ggml-attn-mask.h"
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -5899,7 +5900,11 @@ void ggml_flash_attn_ext_add_rel_pos(
     GGML_ASSERT(kv_pos->type == GGML_TYPE_I32 && ggml_is_contiguous_rows(kv_pos) &&
         (kv_pos->ne[1] == 1 || kv_pos->nb[1] >= (size_t) kv_pos->ne[0]*sizeof(int32_t)) &&
         (kv_pos->ne[2] == 1 || kv_pos->nb[2] >= (size_t) kv_pos->ne[1]*kv_pos->nb[1]));
-    GGML_ASSERT(kv_pos->ne[0] == k->ne[1] && q->ne[3] % kv_pos->ne[1] == 0 && (kv_pos->ne[2] == 1 || kv_pos->ne[2] == 2) && kv_pos->ne[3] == 1);
+    if (ggml_flash_attn_ext_is_swa_ring(a)) {
+        GGML_ASSERT(!a->src[3] && q->ne[3] == 1 && kv_pos->ne[0] == 4 && q->ne[1] % kv_pos->ne[1] == 0 && ggml_is_matrix(kv_pos));
+    } else {
+        GGML_ASSERT(kv_pos->ne[0] == k->ne[1] && q->ne[3] % kv_pos->ne[1] == 0 && (kv_pos->ne[2] == 1 || kv_pos->ne[2] == 2) && kv_pos->ne[3] == 1);
+    }
 
     a->src[6] = table;
     a->src[7] = q_pos;

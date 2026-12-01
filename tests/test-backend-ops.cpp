@@ -21366,7 +21366,70 @@ static void usage(char ** argv) {
     printf("  %s perf -o 'MUL_MAT.*'\n", argv[0]);
 }
 
+// A wrapped ring and a nearly empty ring, both verifying eight rows. The dense oracle names every visible cell.
+static int test_swa_ring(const char * device) {
+    ggml_backend_load_all();
+    ggml_backend_ptr backend(ggml_backend_init_by_name(device, nullptr));
+    if (!backend) { return 77; }
+    constexpr int cap = 1280, group = 8, rows = 2*group, window = 1024;
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0 }) {
+        ggml_context_ptr ctx(ggml_init({32*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true}));
+        auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 128, rows, 6);
+        auto * k = ggml_new_tensor_3d(ctx.get(), type, 128, 2*cap, 1);
+        auto * v = ggml_dup_tensor(ctx.get(), k);
+        auto * table = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, window, 6, rows);
+        auto * sinks = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 6, rows);
+        auto * pos = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, rows);
+        auto * desc = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 4, 2);
+        auto * cells = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2*cap);
+        auto * mask = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 2*cap, rows);
+        ggml_tensor * outputs[2];
+        ggml_cgraph * graphs[2];
+        for (int i = 0; i < 2; ++i) {
+            auto * out = ggml_flash_attn_ext(ctx.get(), q, k, v, i ? nullptr : mask, 1.0f/sqrtf(128), 0, 0);
+            if (i) { out->op_params[8] = 2; }
+            ggml_flash_attn_ext_add_rel_pos(out, table, pos, i ? desc : cells);
+            ggml_flash_attn_ext_add_rel_pos_sinks(out, sinks);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            if (!ggml_backend_supports_op(backend.get(), out)) { return 77; }
+            outputs[i] = out;
+            graphs[i] = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(graphs[i], out);
+        }
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        if (!buf) { return 1; }
+        for (auto * t : {q, k, v, table, sinks}) { init_tensor_uniform(t); }
+        int32_t descriptors[] = {0, cap, 1287, 2566, cap, cap, 97, 109};
+        int32_t queries[rows];
+        std::vector<int32_t> p(2*cap, -1);
+        for (int s = 0; s < 2; ++s) {
+            for (int j = descriptors[4*s + 2]; j <= descriptors[4*s + 3]; ++j) { p[s*cap + j%cap] = j; }
+            for (int i = 0; i < group; ++i) {
+                const int row = s*group + i;
+                queries[row] = descriptors[4*s + 3] - group + i + 1;
+                std::vector<float> m(2*cap, -INFINITY);
+                for (int j = s*cap; j < (s + 1)*cap; ++j) {
+                    if (p[j] >= 0 && p[j] <= queries[row] && queries[row] - p[j] < window) { m[j] = 0; }
+                }
+                set_tensor_kq_mask(mask, m, row*mask->nb[1]);
+            }
+        }
+        ggml_backend_tensor_set(cells, p.data(), 0, ggml_nbytes(cells));
+        ggml_backend_tensor_set(pos, queries, 0, sizeof(queries));
+        ggml_backend_tensor_set(desc, descriptors, 0, sizeof(descriptors));
+        for (auto * graph : graphs) {
+            if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) { return 1; }
+        }
+        const auto ref = tensor_to_float(outputs[0]), actual = tensor_to_float(outputs[1]);
+        const double error = nmse(actual.data(), ref.data(), ref.size());
+        printf("SWA ring %s: NMSE %.9g\n", ggml_type_name(type), error);
+        if (!(error <= 1e-4)) { return 1; }
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
+    if (argc == 3 && !strcmp(argv[1], "--swa-ring")) { return test_swa_ring(argv[2]); }
     test_mode mode = MODE_TEST;
     output_formats output_format = CONSOLE;
     const char * op_names_filter = nullptr;

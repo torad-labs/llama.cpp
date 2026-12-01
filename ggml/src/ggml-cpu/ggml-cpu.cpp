@@ -1,4 +1,5 @@
 #include "ggml-backend.h"
+#include "ggml-attn-mask.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "repack.h"
@@ -430,6 +431,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     if (op->op == GGML_OP_NONE || op->op == GGML_OP_RESHAPE || op->op == GGML_OP_VIEW || op->op == GGML_OP_PERMUTE || op->op == GGML_OP_TRANSPOSE) {
         return true;
     }
+
+    if (ggml_flash_attn_ext_is_swa_ring(op)) { return false; }
 
     // check extra buffer types
     // note: only the first sources are checked for extra buffer types to reduce overhead, increase if necessary

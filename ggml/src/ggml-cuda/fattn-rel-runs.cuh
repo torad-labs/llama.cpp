@@ -384,7 +384,7 @@ static __device__ __forceinline__ void fattn_rel_runs_dequant_coop(
 
 #ifdef AMPERE_MMA_AVAILABLE
 // Lane holds two Q heads of cells lane/4 and 8 + lane/4. Only a tile with a near cell reads the bias table.
-template <bool use_log2, bool swa_mask>
+template <bool use_log2, bool swa_mask, bool ring = false>
 static __device__ __forceinline__ ggml_cuda_mma::tile<8, 8, half2> fattn_rel_runs_weights(
         ggml_cuda_mma::tile<16, 8, float> S, const int * staged_pos, const int n, const int * pos_q, const int pos_q_min,
         const bool * use_head, const uint32_t * row_bits, const uint32_t * staged_rows, const float * const * bias_row,
@@ -397,9 +397,18 @@ static __device__ __forceinline__ ggml_cuda_mma::tile<8, 8, half2> fattn_rel_run
     bool use[4];
     float bias[4];
 
-    const int p_slot = lane < n ? staged_pos[lane] : INT_MIN;
+    const int p_slot = !ring && lane < n ? staged_pos[lane] : INT_MIN;
     const int tile_max_pos = __reduce_max_sync(0xffffffff, p_slot);
-    if (!swa_mask && (pos_q_min == INT_MAX || int64_t(pos_q_min) - int64_t(tile_max_pos) >= n_dist)) {
+    if constexpr (ring) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int p = l%2, slot = slots[l/2];
+            use[l] = slot < n && use_head[p];
+            const float b = use[l] ? bias_row[p][pos_q_min - slot] : 0.0f;
+            const float effective = shift ? __half2float(__float2half(b - sink[p])) : b;
+            bias[l] = use_log2 ? effective*LOG2E : effective;
+        }
+    } else if (!swa_mask && (pos_q_min == INT_MAX || int64_t(pos_q_min) - int64_t(tile_max_pos) >= n_dist)) {
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int p = l%2, slot = slots[l/2];
@@ -470,7 +479,7 @@ static __device__ __forceinline__ ggml_cuda_mma::tile<8, 8, half2> fattn_rel_run
 }
 #endif // AMPERE_MMA_AVAILABLE
 
-template <bool use_log2, bool swa_mask = false>
+template <bool use_log2, bool swa_mask = false, bool ring = false>
 static __device__ __forceinline__ void fattn_rel_runs_tile(
         const ggml_cuda_mma::tile<8, 8, half2> * Q_B, const int4 * staged_k, const int4 * staged_v, const int * staged_pos,
         const int n, const int * pos_q, const int pos_q_min, const bool * use_head, const uint32_t * row_bits,
@@ -486,7 +495,7 @@ static __device__ __forceinline__ void fattn_rel_runs_tile(
         load_ldmatrix(K_A, (const half2 *) staged_k + 8*c, 4*row_i4);
         mma(S, K_A, Q_B[c]);
     }
-    const tile<8, 8, half2> W_B = fattn_rel_runs_weights<use_log2, swa_mask>(S, staged_pos, n, pos_q, pos_q_min,
+    const tile<8, 8, half2> W_B = fattn_rel_runs_weights<use_log2, swa_mask, ring>(S, staged_pos, n, pos_q, pos_q_min,
             use_head, row_bits, staged_rows, bias_row, sink, far, shift, n_dist, maximum, denominator, O);
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
@@ -885,7 +894,7 @@ static __global__ void fattn_rel_runs_rows(
 
 // 4-warp intra-CTA split-K direct SWA kernel: 1 CTA per (row, kv_head), each warp takes 1/4 of the SWA tiles,
 // reduces (maximum, denominator, O) across the 4 warps in SMEM, folds sink, and writes normalized output directly to dst.
-template <ggml_type type, bool use_log2>
+template <ggml_type type, bool use_log2, bool ring = false>
 __launch_bounds__(4*WARP_SIZE, 2)
 static __global__ void fattn_rel_runs_swa_direct(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const int4 * __restrict__ runs,
@@ -947,32 +956,47 @@ static __global__ void fattn_rel_runs_swa_direct(
     tile<16, 8, float> O[8];
 
     fattn_rel_runs_cursor cur;
-    cur.list = runs + int64_t(query)*n_entries;
-    const int4 head = cur.list[0];
+    int4 head;
+    int first = 0, first_slot = 0, cap = 0;
+    if constexpr (ring) {
+        head = runs[query/n_entries];
+        cap = head.y;
+        first = max(head.z, q_pos_row - n_dist + 1);
+        first_slot = first%cap;
+        head.y = min(head.w, q_pos_row) - first + 1;
+    } else {
+        cur.list = runs + int64_t(query)*n_entries;
+        head = cur.list[0];
+    }
     const int n_tiles = (head.y + cells - 1)/cells;
     const int per_warp = (n_tiles + 3)/4;
     const int begin = warp*per_warp*cells;
     const int end = min(head.y, begin + per_warp*cells);
 
     if (begin < end) {
-        cur.seek(begin, head.x);
+        if constexpr (!ring) { cur.seek(begin, head.x); }
         const int slot = lane%cells, half_row = lane/cells;
         auto load_tile_regs = [&](const int tile_at,
                                   typename fattn_rel_elem<type>::raw & kr, typename fattn_rel_elem<type>::raw & vr,
                                   fattn_rel_elem<GGML_TYPE_F16>::raw & kh, fattn_rel_elem<GGML_TYPE_F16>::raw & vh,
                                   bool & is_hot, int & pos_out) {
             const int at_slot = tile_at + slot;
-            if (at_slot < end) {
-                cur.move(at_slot);
-            }
-            int64_t cell = cur.run.x;
+            int64_t cell;
             pos_out = INT_MIN;
-            if (at_slot < end) {
-                const int offset = at_slot - cur.run.z;
-                cell += int64_t(offset)*(cur.run.w & 0x7fffffff);
-                pos_out = cur.run.y + offset;
+            if constexpr (ring) {
+                const int at = at_slot < end ? at_slot : 0;
+                const int idx = first_slot + at;
+                cell = head.x + (idx < cap ? idx : idx - cap);
+            } else {
+                if (at_slot < end) { cur.move(at_slot); }
+                cell = cur.run.x;
+                if (at_slot < end) {
+                    const int offset = at_slot - cur.run.z;
+                    cell += int64_t(offset)*(cur.run.w & 0x7fffffff);
+                    pos_out = cur.run.y + offset;
+                }
             }
-            const int32_t hslot = hot_map ? hot_map[cell] : -1;
+            const int32_t hslot = !ring && hot_map ? hot_map[cell] : -1;
             is_hot = hslot >= 0;
             if constexpr (type == GGML_TYPE_F16) {
                 GGML_UNUSED_VARS(kr, vr);
@@ -1004,7 +1028,7 @@ static __global__ void fattn_rel_runs_swa_direct(
                 fattn_rel_elem<type>::store(kr, half_row, kd);
                 fattn_rel_elem<type>::store(vr, half_row, vd);
             }
-            if (half_row == 0) {
+            if (!ring && half_row == 0) {
                 staged_pos[warp][slot] = pos_in;
             }
         };
@@ -1022,8 +1046,8 @@ static __global__ void fattn_rel_runs_swa_direct(
             if (at + cells < end) {
                 load_tile_regs(at + cells, kr, vr, kh, vh, is_hot, pos_cur);
             }
-            fattn_rel_runs_tile<use_log2, true>(Q_B, staged_k[warp], staged_v[warp], staged_pos[warp], min(cells, end - at),
-                    pos_q, q_pos_row, valid, nullptr, nullptr, bias_row, sink, far, shift, n_dist, maximum, denominator, O);
+            fattn_rel_runs_tile<use_log2, true, ring>(Q_B, staged_k[warp], staged_v[warp], staged_pos[warp], min(cells, end - at),
+                    pos_q, ring ? q_pos_row - first - at : q_pos_row, valid, nullptr, nullptr, bias_row, sink, far, shift, n_dist, maximum, denominator, O);
         }
     }
 
@@ -1555,6 +1579,21 @@ static void ggml_cuda_fattn_rel_runs_type(ggml_backend_cuda_context & ctx, ggml_
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
     const auto * v = dst->src[2];
+    if (ggml_flash_attn_ext_is_swa_ring(dst)) {
+        const auto * desc = dst->src[8];
+        float scale;
+        memcpy(&scale, dst->op_params, sizeof(scale));
+        static const bool legacy = ggml_env_switch("GGML_CUDA_FATTN_REL_LOG2_LEGACY");
+        const auto kernel = legacy ? fattn_rel_runs_swa_direct<type, false, true> : fattn_rel_runs_swa_direct<type, true, true>;
+        kernel<<<dim3(q->ne[1], k->ne[2]), dim3(WARP_SIZE, 4), 0, ctx.stream()>>>(
+                (const char *) q->data, (const char *) k->data, (const char *) v->data, (const int4 *) desc->data,
+                (const float *) dst->src[6]->data, (const int32_t *) dst->src[7]->data, (const float *) dst->src[9]->data,
+                ggml_cuda_fattn_shift_query_sinks(), (float *) dst->data, scale, q->ne[1]/desc->ne[1], dst->src[6]->ne[0],
+                dst->src[6]->ne[0], q->ne[2]/k->ne[2], q->nb[1], q->nb[2], k->nb[1], k->nb[2], v->nb[1], v->nb[2],
+                nullptr, 0, 0, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto * runs = ggml_flash_attn_ext_get_kv_runs(dst);
     const int parts = fattn_rel_runs_parts(ctx.device, dst), shared_parts = fattn_rel_runs_shared_parts(ctx.device, dst);
     const int q_group = fattn_rel_decode_group(dst);
