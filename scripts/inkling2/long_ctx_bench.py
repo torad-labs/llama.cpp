@@ -24,6 +24,7 @@ import statistics
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 
@@ -45,6 +46,7 @@ SPEC_PER_POS_RE = re.compile(
     r'^llamacpp:spec_decode_num_accepted_tokens_per_pos_total\{[^}]*position="(\d+)"[^}]*\}\s+(\S+)$',
     re.MULTILINE,
 )
+TIMING_ESTIMATE_NOTE = "intervals reconstructed from client completion anchor minus server predicted_ms"
 
 
 def pct(vals: list[float], p: float) -> float:
@@ -165,7 +167,8 @@ def diff_spec_metrics(before: dict | None, after: dict | None) -> dict | None:
 
 def build_chat_payload(model: str, messages: list[dict], max_tokens: int,
                        temperature: float = 1.0, top_p: float = 1.0,
-                       top_k: int = 0, min_p: float = 0.0, seed: int = 42) -> dict:
+                       top_k: int = 0, min_p: float = 0.0, seed: int = 42,
+                       cache_prompt: bool = True) -> dict:
     return {
         "model": model,
         "messages": messages,
@@ -175,6 +178,7 @@ def build_chat_payload(model: str, messages: list[dict], max_tokens: int,
         "top_k": top_k,
         "min_p": min_p,
         "seed": seed,
+        "cache_prompt": cache_prompt,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -205,6 +209,8 @@ def server_decode_rate(timings: dict, pred_n: int) -> tuple[float | None, float]
     """Return (server_tok_s, server_decode_s) matching llama-server post-first (pred_n - 1) timing."""
     raw_pps = timings.get("predicted_per_second")
     raw_ms = timings.get("predicted_ms")
+    if raw_pps is None and raw_ms is None:
+        return None, 0.0
     pred_ms = float(raw_ms) if raw_ms is not None else 0.0
     if raw_pps is not None:
         pps = float(raw_pps)
@@ -234,22 +240,42 @@ def build_assistant_turn(result: dict) -> dict:
 
 
 def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
-    """Compute wave decode rates over server-timed [decode_start, decode_end] spans and post-first tokens."""
+    """Compute exact token/e2e/per-stream metrics and estimated aggregate decode rates over reconstructed spans."""
     completed = [s for s in sessions if s.get("completed") and not s.get("error")]
+    completed_streams = len(completed)
     total_pred = sum(s["predicted_n"] for s in completed)
+    total_decode_tokens = sum(max(0, s["predicted_n"] - 1) for s in completed)
+    stream_rates = [s["stream_tok_s"] for s in completed if s.get("stream_tok_s") is not None]
+    timed_streams = len(stream_rates)
+    all_streams_timed = completed_streams > 0 and timed_streams == completed_streams
+
     spans = []
-    for s in completed:
-        d_start = s.get("_decode_start")
-        d_end = s.get("_decode_end")
-        d_tok = s.get("decode_tokens")
-        if d_tok is None:
-            d_tok = max(0, s["predicted_n"] - 1) if s["predicted_n"] >= 2 else 0
-        if d_start is not None and d_end is not None and d_end > d_start and d_tok > 0:
+    all_spans_timed = all_streams_timed
+    if all_spans_timed:
+        for s in completed:
+            d_tok = max(0, s["predicted_n"] - 1)
+            if d_tok == 0:
+                continue
+            d_start = s.get("_decode_start")
+            d_end = s.get("_decode_end")
+            if d_start is None or d_end is None or d_end <= d_start:
+                all_spans_timed = False
+                break
             spans.append((d_start, d_end, d_tok))
-    total_decode_tokens = sum(n for _, _, n in spans)
-    active_span_s = (max(e for _, e, _ in spans) - min(st for st, _, _ in spans)) if spans else 0.0
-    union_s = area = 0.0
-    if spans:
+
+    if not all_spans_timed:
+        est_active_span_s = None
+        est_agg_tok_s = None
+        est_measured_tok_s = None
+        est_mean_concurrent = None
+    elif not spans:
+        est_active_span_s = 0.0
+        est_agg_tok_s = 0.0
+        est_measured_tok_s = 0.0
+        est_mean_concurrent = 0.0
+    else:
+        active_span_s = max(e for _, e, _ in spans) - min(st for st, _, _ in spans)
+        union_s = area = 0.0
         live = 0
         last = 0.0
         for t, step in sorted([(a, 1) for a, _, _ in spans] + [(b, -1) for _, b, _ in spans]):
@@ -258,16 +284,24 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
                 area += live * (t - last)
             live += step
             last = t
-    stream_rates = [s["stream_tok_s"] for s in completed if s.get("stream_tok_s") is not None]
+        est_active_span_s = round(active_span_s, 3)
+        est_agg_tok_s = round(total_decode_tokens / active_span_s, 2) if active_span_s > 0 else None
+        est_measured_tok_s = round(total_decode_tokens / union_s, 2) if union_s > 0 else None
+        est_mean_concurrent = round(area / union_s, 2) if union_s > 0 else None
+
     return {
-        "active_decode_span_s": round(active_span_s, 3),
-        "decode_tokens": total_decode_tokens,
+        "completed_streams": completed_streams,
+        "timed_streams": timed_streams,
+        "total_predicted_n": total_pred,
+        "total_decode_tokens": total_decode_tokens,
         "e2e_decode_tok_s": round(total_pred / wave_wall_s, 2) if wave_wall_s > 0 else 0.0,
-        "agg_decode_tok_s": round(total_decode_tokens / active_span_s, 2) if active_span_s > 0 else 0.0,
-        "measured_decode_tok_s": round(total_decode_tokens / union_s, 2) if union_s > 0 else 0.0,
-        "mean_concurrent_decoding": round(area / union_s, 2) if union_s > 0 else 0.0,
-        "median_per_stream_tok_s": round(statistics.median(stream_rates), 2) if stream_rates else 0.0,
-        "mean_per_stream_tok_s": round(statistics.mean(stream_rates), 2) if stream_rates else 0.0,
+        "estimated_active_decode_span_s": est_active_span_s,
+        "estimated_agg_decode_tok_s": est_agg_tok_s,
+        "estimated_measured_decode_tok_s": est_measured_tok_s,
+        "estimated_mean_concurrent_decoding": est_mean_concurrent,
+        "median_per_stream_tok_s": round(statistics.median(stream_rates), 2) if all_streams_timed else None,
+        "mean_per_stream_tok_s": round(statistics.mean(stream_rates), 2) if all_streams_timed else None,
+        "timing_note": TIMING_ESTIMATE_NOTE,
     }
 
 
@@ -445,16 +479,23 @@ def strip_private(rows: list[dict]) -> list[dict]:
 
 
 def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") -> dict:
-    shared_tag = f"shared_repo{tag_suffix}"
+    # Fresh per-run nonce guarantees Turn 0 is cold across repeat invocations while Turn 1 still reuses Turn 0 KV.
+    run_id = getattr(args, "run_id", None) or uuid.uuid4().hex[:8]
+    shared_tag = f"shared_repo_{run_id}{tag_suffix}"
     shared_blob = make_code_blob(shared_tag, shared_k * 1024)
-    print(f"Preparing {n} sessions: shared~{shared_k}K + unique~{unique_k}K...", flush=True)
+    print(f"Preparing {n} sessions (run_id={run_id}): shared~{shared_k}K + unique~{unique_k}K...", flush=True)
 
     convs = []
     sess_tags = []
     for i in range(n):
-        sess_tag = f"sess{tag_suffix}_{i:02d}"
+        sess_tag = f"sess_{run_id}{tag_suffix}_{i:02d}"
         sess_tags.append(sess_tag)
         uniq_blob = make_code_blob(sess_tag, unique_k * 1024)
+        sys_msg = (
+            f"You are a concise code reviewer analyzing a Python codebase (run {run_id})."
+            if shared_k > 0
+            else f"You are a concise code reviewer analyzing a Python codebase (run {run_id}, session {sess_tag})."
+        )
         user_msg = (
             shared_blob
             + "\n"
@@ -462,7 +503,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
             + f"\nSummarize the main function pattern in {sess_tag} in one short sentence."
         )
         convs.append([
-            {"role": "system", "content": "You are a concise code reviewer analyzing a Python codebase."},
+            {"role": "system", "content": sys_msg},
             {"role": "user", "content": user_msg},
         ])
 
@@ -577,6 +618,7 @@ def run_point(args, n: int, shared_k: int, unique_k: int, tag_suffix: str = "") 
     icls1 = [v for x in ok1 for v in x["_inter_chunk_ms"]]
     decode1 = compute_decode_metrics(r1, w1)
     return {
+        "run_id": run_id,
         "concurrency": n,
         "context_k": shared_k + unique_k,
         "shared_k": shared_k,
@@ -641,6 +683,7 @@ def parse_args(argv: list[str] | None = None):
     ap.add_argument("--top-k", type=int, default=0)
     ap.add_argument("--min-p", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--run-id", default=None, help="Optional run nonce for prompt tags (default: fresh random id per run)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
     if (args.concurrency < 1 or args.shared_k < 0 or args.unique_k < 0 or

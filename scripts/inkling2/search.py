@@ -232,10 +232,10 @@ def run_trial(base, settings, folder, args):
                     pass
                 time.sleep(1)
             ready = time.monotonic() - start
-            profile_slots = int(argv[argv.index("-np") + 1])
-            sessions = args.sessions if getattr(args, "sessions", None) is not None else profile_slots
-            if not 1 <= sessions <= profile_slots:
-                raise ValueError(f"--sessions {sessions} must be in 1..{profile_slots}")
+            candidate_slots = int(argv[argv.index("-np") + 1])
+            sessions = trial_sessions_of(argv, args)
+            if not 1 <= sessions <= candidate_slots:
+                raise ValueError(f"--sessions {sessions} must be in 1..{candidate_slots}")
             # the measurement's own error (a failed depth) must survive: overwriting it with None turned a
             # failed baseline into a TypeError and marked MLflow runs FINISHED that had measured nothing
             record = {**measure(url, sessions, args), "startup_seconds": round(ready, 1)}
@@ -245,6 +245,13 @@ def run_trial(base, settings, folder, args):
             return {"tokens_per_second": None, "error": str(error)}
         finally:
             glm_measure.terminate(server, timeout=60)
+
+
+def trial_sessions_of(argv, args):
+    """Measured client count for a candidate plan's argv (-np slot count when --sessions is omitted)."""
+    candidate_slots = int(argv[argv.index("-np") + 1])
+    requested = getattr(args, "sessions", None)
+    return requested if requested is not None else candidate_slots
 
 
 def measurement_of(args, sessions, draft_sampling):
@@ -288,21 +295,21 @@ def run(args):
     base += args.option
     base_argv, _ = plan(base, {})
     profile_slots = int(base_argv[base_argv.index("-np") + 1])
-    effective_sessions = args.sessions if getattr(args, "sessions", None) is not None else profile_slots
-    if not 1 <= effective_sessions <= profile_slots:
-        raise ValueError(f"--sessions {effective_sessions} must be in 1..{profile_slots}")
+    base_sessions = trial_sessions_of(base_argv, args)
+    if not 1 <= base_sessions <= profile_slots:
+        raise ValueError(f"--sessions {base_sessions} must be in 1..{profile_slots}")
     base_draft_sampling = getattr(serve.arguments(base), "draft_sampling", None)
     args.out.mkdir(parents=True, exist_ok=True)
     done = {t["key"]: t for t in trials_of(args.out)}
     registry = {p["name"]: p for p in tomllib.loads((serve.ROOT / "tunables.toml").read_text())["param"]}
 
-    def launched_of(settings):
+    def launched_of(settings, trial_env=None):
         """Every knob's effective value as this trial really launched it: `settings` holds only the knobs the walk
         moved, and a model fitted on those alone would place the baseline at the all-lowest corner and re-propose
         combinations the profile already ran. The launcher's OWN options are re-derived the way serve.py reads them
         (plan() renames them -- --draft-depth becomes --spec-draft-n-max, --expert-row-limit an env word -- so they
         cannot be looked up in plan()'s output); env knobs keep their names and are read from the plan's env."""
-        _, env = plan(base, settings)
+        env = trial_env if trial_env is not None else plan(base, settings)[1]
         launcher = serve.arguments(base + [word for name, value in settings.items()
                                            if name.startswith("--") for word in serve.option_words(name, value)])
         launched = dict(settings)
@@ -319,14 +326,16 @@ def run(args):
         return launched
 
     def trial(settings):
-        launched = launched_of(settings)
+        trial_argv, trial_env = plan(base, settings)
+        launched = launched_of(settings, trial_env)
+        trial_sessions = trial_sessions_of(trial_argv, args)
         trial_draft_sampling = settings.get("--draft-sampling", launched.get("--draft-sampling", base_draft_sampling))
-        trial_measurement = measurement_of(args, effective_sessions, trial_draft_sampling)
+        trial_measurement = measurement_of(args, trial_sessions, trial_draft_sampling)
         key = key_of(args.build, settings, trial_measurement)
         if key not in done:
             print(f"trial {len(done)}: {settings or 'the profile as it launches'}", flush=True)
             record = {"key": key, "build": args.build, "profile": args.profile, "settings": settings,
-                      "launched": launched, "sessions": effective_sessions,
+                      "launched": launched, "sessions": trial_sessions,
                       "temperature": getattr(args, "temperature", None),
                       "draft_sampling": trial_draft_sampling,
                       "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

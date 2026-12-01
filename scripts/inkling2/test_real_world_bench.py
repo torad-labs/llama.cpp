@@ -461,6 +461,33 @@ class SearchRealWorldTest(unittest.TestCase):
             self.assertEqual([t["sessions"] for t in trials], [1, 2, 1, 1])
             self.assertEqual([t["draft_sampling"] for t in trials], ["greedy", "greedy", "greedy", "probabilistic"])
 
+            # Fix 3 (pass 4): --knob=--slots=2 without --sessions must key by candidate -np (2),
+            # not baseline -np, and never collide with an explicit --sessions 23 run.
+            out_slots = root / "out_slots"
+            cmd_slots = [
+                sys.executable, search.__file__, "run", "--profile", "tensor-4",
+                "--knob=--slots=2", "--option=--slots=3",
+                "--server", str(srv), "--port", "18123", "--tokens", "6", "--rounds", "1",
+                "--warm-rounds", "0", "--tuned", os.devnull, "--out", str(out_slots),
+            ]
+            res_slots = subprocess.run(cmd_slots, env=env, capture_output=True, text=True)
+            self.assertEqual(res_slots.returncode, 0, res_slots.stderr)
+            slot_trials = [json.loads(line) for line in (out_slots / "trials.jsonl").read_text().splitlines()]
+            by_settings = {json.dumps(t["settings"], sort_keys=True): t for t in slot_trials}
+            self.assertEqual(by_settings["{}"]["sessions"], 3)
+            self.assertEqual(by_settings['{"--slots": "2"}']["sessions"], 2)
+            # Explicit --sessions 3 with --knob=--slots=2 must compute a different key for {"--slots": "2"}
+            # (cannot reuse the sessions=2 cached result; candidate fails validation 3 > 2 cleanly).
+            cmd_slots_3 = [*cmd_slots, "--sessions", "3"]
+            res_slots_3 = subprocess.run(cmd_slots_3, env=env, capture_output=True, text=True)
+            self.assertEqual(res_slots_3.returncode, 0, res_slots_3.stderr)
+            slot_trials_after = [json.loads(line) for line in (out_slots / "trials.jsonl").read_text().splitlines()]
+            slots2_rows = [t for t in slot_trials_after if t["settings"] == {"--slots": "2"}]
+            self.assertEqual(len(slots2_rows), 2)
+            self.assertEqual([t["sessions"] for t in slots2_rows], [2, 3])
+            self.assertNotEqual(slots2_rows[0]["key"], slots2_rows[1]["key"])
+            self.assertIn("must be in 1..2", slots2_rows[1]["error"])
+
     def test_space_includes_draft_sampling_and_cli_parses_sessions(self):
         self.assertEqual(search.SPACE["--draft-sampling"], ["greedy", "probabilistic"])
         for val in search.SPACE["--draft-sampling"]:
@@ -627,20 +654,55 @@ class CcTurnsBenchTest(unittest.TestCase):
 
     def test_strict_tool_call_validation(self):
         tools = [
-            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
-            {"type": "function", "function": {"name": "run_tests", "parameters": {"type": "object"}}},
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "limit": {"type": "integer"},
+                            "ratio": {"type": "number"},
+                            "flag": {"type": "boolean"},
+                            "tags": {"type": "array"},
+                            "meta": {"type": "object"},
+                            "mode": {"type": "string", "enum": ["fast", "full"]},
+                            "level": {"type": "integer", "enum": [0, 1]},
+                            "note": {"type": ["string", "null"]},
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
         ]
         valid, invalid = cc_turns_bench.validate_tool_calls({
-            0: {"name": "read_file", "arguments": '{"path": "x.py"}'},
-            1: {"name": "run_tests", "arguments": ""},
+            # Valid cases:
+            0: {"name": "read_file", "arguments": json.dumps({
+                "path": "x.py", "limit": 10, "ratio": 0.5, "flag": True,
+                "tags": ["a"], "meta": {"k": 1}, "mode": "fast", "level": 1, "note": None,
+            })},
+            1: {"name": "ping", "arguments": ""},  # No required fields: empty args valid.
+            # Invalid cases:
             2: {"name": "", "arguments": '{"path": "x.py"}'},
             3: {"name": "undeclared_tool", "arguments": '{"x": 1}'},
             4: {"name": "read_file", "arguments": "[1, 2, 3]"},
             5: {"name": "read_file", "arguments": '"just a string"'},
             6: {"name": "read_file", "arguments": "{malformed"},
+            7: {"name": "read_file", "arguments": "{}"},  # Missing required field path.
+            8: {"name": "read_file", "arguments": '{"path": 42}'},  # Wrong type for string.
+            9: {"name": "read_file", "arguments": '{"path": "a.py", "limit": true}'},  # bool is not integer.
+            10: {"name": "read_file", "arguments": '{"path": "a.py", "ratio": false}'},  # bool is not number.
+            11: {"name": "read_file", "arguments": '{"path": "a.py", "flag": "true"}'},  # Wrong boolean type.
+            12: {"name": "read_file", "arguments": '{"path": "a.py", "tags": "not_array"}'},  # Wrong array type.
+            13: {"name": "read_file", "arguments": '{"path": "a.py", "meta": [1, 2]}'},  # Wrong object type.
+            14: {"name": "read_file", "arguments": '{"path": "a.py", "mode": "unknown"}'},  # Invalid enum.
+            15: {"name": "read_file", "arguments": '{"path": "a.py", "level": true}'},  # bool must not match int enum.
+            16: {"name": "read_file", "arguments": '{"path": "a.py", "note": 123}'},  # Wrong union type.
         }, tools)
         self.assertEqual(valid, 2)
-        self.assertEqual(invalid, 5)
+        self.assertEqual(invalid, 15)
 
     def test_sse_error_and_truncated_stream_detection(self):
         mode = {"kind": "error"}
@@ -684,20 +746,27 @@ class CcTurnsBenchTest(unittest.TestCase):
             warm = cc_turns_bench.parse_args(["--url", "http://127.0.0.1:8080", "--workload", "warm23", "--out", out_path])
             self.assertEqual(warm.level_list, [23])
             self.assertFalse(warm.ignore_eos)
+            self.assertTrue(warm.warmup)
+            cold23 = cc_turns_bench.parse_args(["--url", "http://127.0.0.1:8080", "--workload", "c23", "--out", out_path])
+            self.assertEqual(cold23.level_list, [23])
+            self.assertFalse(cold23.warmup)
             fixed = cc_turns_bench.parse_args(["--url", "http://127.0.0.1:8080", "--workload", "c8-fixed", "--out", out_path])
             self.assertEqual(fixed.level_list, [8])
             self.assertTrue(fixed.ignore_eos)
+            self.assertFalse(fixed.warmup)
 
             def handle(handler, method, path, body):
                 handler.send_response(200)
                 handler.end_headers()
-                for tok in ("a", "b", "c", "d"):
+                req_max = int(body.get("max_tokens", 4))
+                toks = ("a", "b", "c", "d")[:req_max]
+                for tok in toks:
                     time.sleep(0.001)
                     ev = {"choices": [{"delta": {"content": tok}}]}
                     handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
                     handler.wfile.flush()
                 done = {"choices": [{"delta": {}, "finish_reason": "length"}],
-                        "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": 4, "predicted_ms": 10.0}}
+                        "timings": {"prompt_n": 20, "cache_n": 0, "predicted_n": len(toks), "predicted_ms": 10.0}}
                 handler.wfile.write(b"data: " + json.dumps(done).encode() + b"\n\n")
                 handler.wfile.write(b"data: [DONE]\n\n")
 
@@ -710,8 +779,48 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertEqual(report["workload"], "c1-fixed")
                 self.assertEqual(report["session_source"], "synthetic")
                 self.assertEqual(report["workload_effective"], "c1-fixed:synthetic")
+                self.assertFalse(report["warmup"])
                 self.assertEqual(report["levels"][0]["summary"]["completed_turns"], 2)
+                self.assertEqual(report["levels"][0]["summary"]["warmup_completed"], 0)
+                self.assertEqual(len(srv.requests), 2)
                 self.assertTrue(srv.requests[0][2]["ignore_eos"])
+
+            # Fix 4 (pass 4): warm23 primes sessions outside the timed window before measuring.
+            with MockServer(handle) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "2",
+                                              "--turns", "2", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 0)
+                report = json.loads(Path(out_path).read_text())
+                summ = report["levels"][0]["summary"]
+                self.assertTrue(report["warmup"])
+                self.assertTrue(summ["warmup"])
+                self.assertEqual(summ["warmup_completed"], 2)
+                self.assertEqual(summ["warmup_errors"], [])
+                self.assertEqual(summ["total_turns"], 4)
+                self.assertEqual(summ["completed_turns"], 4)
+                # 2 warmup calls (max_tokens=1, cache_prompt=True) precede the 4 timed calls (max_tokens=4).
+                self.assertEqual(len(srv.requests), 6)
+                self.assertEqual([r[2]["max_tokens"] for r in srv.requests[:2]], [1, 1])
+                self.assertTrue(all(r[2]["cache_prompt"] for r in srv.requests[:2]))
+                self.assertEqual([r[2]["max_tokens"] for r in srv.requests[2:]], [4, 4, 4, 4])
+
+            # Warmup failure must fail the benchmark with exit code 1.
+            def handle_warm_fail(handler, method, path, body):
+                if int(body.get("max_tokens", 0)) == 1:
+                    handler.send_response(500)
+                    handler.end_headers()
+                    handler.wfile.write(b"warmup oom")
+                    return
+                handle(handler, method, path, body)
+
+            with MockServer(handle_warm_fail) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "1",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                self.assertEqual(len(report["levels"][0]["summary"]["warmup_errors"]), 1)
 
             # Fix 7: explicit CC_SESSIONS_FILE or --sessions-file pointing to missing path must fail loudly.
             missing_path = str(Path(tmp) / "missing.jsonl")
@@ -823,11 +932,13 @@ class CcTurnsBenchTest(unittest.TestCase):
             self.assertFalse(r["completed"])
             self.assertIn("short length-terminated generation", r["error"])
 
-        # Fix 1 & 4 (pass 3): 0.0 server rate preserved, (pred_n - 1) / pred_ms used, and first-chunk spec burst not distorted.
+        # Fix 1 & 4 (pass 3) + Fix 1 & 2 (pass 4): 0.0 server rate preserved, (pred_n - 1) / pred_ms used,
+        # estimated interval labels honest, and untimed streams yield None rather than fabricating 0.0.
         self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_per_second": 0.0, "predicted_ms": 10.0}, 1), (0.0, 0.0))
         self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_per_second": 0.0, "predicted_ms": 10.0}, 16), (0.0, 0.01))
         self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_ms": 200.0}, 16), (75.0, 0.2))
         self.assertEqual(cc_turns_bench.server_decode_rate({"predicted_ms": 5.0}, 1), (0.0, 0.0))
+        self.assertEqual(cc_turns_bench.server_decode_rate({}, 1), (None, 0.0))
         self.assertEqual(cc_turns_bench.server_decode_rate({}, 16), (None, 0.0))
 
         def handle_spec_burst(handler, method, path, body):
@@ -846,8 +957,48 @@ class CcTurnsBenchTest(unittest.TestCase):
         with MockServer(handle_spec_burst) as srv:
             summ, rows = cc_turns_bench.run_level(srv.url, "m", sessions, 1, 1, 32, 0.0, 42)
             self.assertEqual(summ["completed_turns"], 1)
+            self.assertEqual(summ["completed_streams"], 1)
+            self.assertEqual(summ["timed_streams"], 1)
+            self.assertEqual(summ["total_predicted_n"], 16)
+            self.assertEqual(summ["total_decode_tokens"], 15)
             self.assertAlmostEqual(rows[0]["predicted_per_s"], 75.0, places=2)
-            self.assertAlmostEqual(summ["all_turn_measured_tok_s"], 75.0, places=2)
+            self.assertAlmostEqual(summ["estimated_all_turn_decode_tok_s"], 75.0, places=2)
+            self.assertEqual(summ["timing_note"], cc_turns_bench.TIMING_ESTIMATE_NOTE)
+            self.assertNotIn("all_turn_measured_tok_s", summ)
+
+        # Fix 2 (pass 4): mixed timed + usage-only wave keeps full token counts and reports None for timing rates.
+        call_n = {"n": 0}
+
+        def handle_mixed_timings(handler, method, path, body):
+            call_n["n"] += 1
+            handler.send_response(200)
+            handler.end_headers()
+            if call_n["n"] == 1:
+                ev = {"choices": [{"delta": {"content": "timed reply"}, "finish_reason": "stop"}],
+                      "timings": {"prompt_n": 10, "cache_n": 0, "predicted_n": 16, "predicted_ms": 200.0,
+                                  "predicted_per_second": 75.0}}
+            else:
+                ev = {"choices": [{"delta": {"content": "usage only reply"}, "finish_reason": "stop"}],
+                      "usage": {"completion_tokens": 16}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        two_sessions = [
+            {"task_id": "t0", "tools": [], "cuts": [[{"role": "user", "content": "hi 0"}]]},
+            {"task_id": "t1", "tools": [], "cuts": [[{"role": "user", "content": "hi 1"}]]},
+        ]
+        with MockServer(handle_mixed_timings) as srv:
+            summ, _ = cc_turns_bench.run_level(srv.url, "m", two_sessions, 2, 1, 32, 0.0, 42)
+            self.assertEqual(summ["completed_streams"], 2)
+            self.assertEqual(summ["timed_streams"], 1)
+            self.assertEqual(summ["total_predicted_n"], 32)
+            self.assertEqual(summ["total_decode_tokens"], 30)
+            self.assertGreater(summ["end_to_end_decode_tok_s"], 0.0)
+            self.assertIsNone(summ["median_per_stream_tok_s"])
+            self.assertIsNone(summ["p10_per_stream_tok_s"])
+            self.assertIsNone(summ["estimated_all_turn_decode_tok_s"])
+            self.assertIsNone(summ["estimated_all_turn_mean_decoding"])
+            self.assertIsNone(summ["estimated_last_wave_overlap_s"])
 
         # 1-token terminal answer must report 0.0 decode rate (never divide 1 token by an EOF tail).
         def handle_one_tok(handler, method, path, body):
@@ -866,7 +1017,8 @@ class CcTurnsBenchTest(unittest.TestCase):
             self.assertEqual(summ["completed_turns"], 1)
             self.assertEqual(rows[0]["decode_tokens"], 0)
             self.assertEqual(rows[0]["predicted_per_s"], 0.0)
-            self.assertEqual(summ["all_turn_measured_tok_s"], 0.0)
+            self.assertEqual(summ["median_per_stream_tok_s"], 0.0)
+            self.assertEqual(summ["estimated_all_turn_decode_tok_s"], 0.0)
             self.assertGreater(summ["end_to_end_decode_tok_s"], 0.0)
 
     def test_load_and_pad_only_max_levels_sessions(self):
@@ -941,16 +1093,41 @@ class LongCtxBenchTest(unittest.TestCase):
              "_decode_start": 12.8, "_decode_end": 13.8},
         ]
         m = long_ctx_bench.compute_decode_metrics(sessions, wave_wall_s=3.85)
-        self.assertAlmostEqual(m["active_decode_span_s"], 3.7, places=3)
-        self.assertEqual(m["decode_tokens"], 300)
-        self.assertAlmostEqual(m["agg_decode_tok_s"], 300.0 / 3.7, places=2)
+        self.assertEqual(m["completed_streams"], 3)
+        self.assertEqual(m["timed_streams"], 3)
+        self.assertEqual(m["total_predicted_n"], 303)
+        self.assertEqual(m["total_decode_tokens"], 300)
+        self.assertAlmostEqual(m["estimated_active_decode_span_s"], 3.7, places=3)
+        self.assertAlmostEqual(m["estimated_agg_decode_tok_s"], 300.0 / 3.7, places=2)
         # Union of [10.1, 11.1] and [12.8, 13.8] is 2.0s -> 150.0 tok/s, mean concurrency 1.5.
-        self.assertAlmostEqual(m["measured_decode_tok_s"], 150.0, places=2)
-        self.assertAlmostEqual(m["mean_concurrent_decoding"], 1.5, places=2)
+        self.assertAlmostEqual(m["estimated_measured_decode_tok_s"], 150.0, places=2)
+        self.assertAlmostEqual(m["estimated_mean_concurrent_decoding"], 1.5, places=2)
         self.assertAlmostEqual(m["e2e_decode_tok_s"], 303.0 / 3.85, places=2)
         self.assertEqual(m["median_per_stream_tok_s"], 100.0)
         self.assertEqual(m["mean_per_stream_tok_s"], 100.0)
+        self.assertEqual(m["timing_note"], long_ctx_bench.TIMING_ESTIMATE_NOTE)
+        self.assertNotIn("agg_decode_tok_s", m)
         self.assertNotIn("agg_decode_excl_ttft_tok_s", m)
+
+        # Fix 2 (pass 4): when any completed stream lacks server timing, keep full token counts and return None rates.
+        mixed = [
+            {"completed": True, "error": None, "predicted_n": 16, "decode_tokens": 15, "stream_tok_s": 75.0,
+             "_decode_start": 10.0, "_decode_end": 10.2},
+            {"completed": True, "error": None, "predicted_n": 16, "decode_tokens": 15, "stream_tok_s": None,
+             "_decode_start": None, "_decode_end": None},
+        ]
+        mm = long_ctx_bench.compute_decode_metrics(mixed, wave_wall_s=0.5)
+        self.assertEqual(mm["completed_streams"], 2)
+        self.assertEqual(mm["timed_streams"], 1)
+        self.assertEqual(mm["total_predicted_n"], 32)
+        self.assertEqual(mm["total_decode_tokens"], 30)
+        self.assertAlmostEqual(mm["e2e_decode_tok_s"], 64.0, places=2)
+        self.assertIsNone(mm["estimated_active_decode_span_s"])
+        self.assertIsNone(mm["estimated_agg_decode_tok_s"])
+        self.assertIsNone(mm["estimated_measured_decode_tok_s"])
+        self.assertIsNone(mm["estimated_mean_concurrent_decoding"])
+        self.assertIsNone(mm["median_per_stream_tok_s"])
+        self.assertIsNone(mm["mean_per_stream_tok_s"])
 
         # 1-token sessions must report 0.0 decode rate (preserving 0.0 server rate) without fake EOF tail rate.
         one_tok = [
@@ -958,9 +1135,9 @@ class LongCtxBenchTest(unittest.TestCase):
              "_decode_start": None, "_decode_end": None},
         ]
         m1 = long_ctx_bench.compute_decode_metrics(one_tok, wave_wall_s=0.1001)
-        self.assertEqual(m1["decode_tokens"], 0)
-        self.assertEqual(m1["agg_decode_tok_s"], 0.0)
-        self.assertEqual(m1["measured_decode_tok_s"], 0.0)
+        self.assertEqual(m1["total_decode_tokens"], 0)
+        self.assertEqual(m1["estimated_agg_decode_tok_s"], 0.0)
+        self.assertEqual(m1["estimated_measured_decode_tok_s"], 0.0)
         self.assertEqual(m1["median_per_stream_tok_s"], 0.0)
         self.assertGreater(m1["e2e_decode_tok_s"], 0.0)
 
@@ -968,6 +1145,7 @@ class LongCtxBenchTest(unittest.TestCase):
         self.assertEqual(long_ctx_bench.server_decode_rate({"predicted_per_second": 0.0, "predicted_ms": 10.0}, 1), (0.0, 0.0))
         self.assertEqual(long_ctx_bench.server_decode_rate({"predicted_ms": 200.0}, 16), (75.0, 0.2))
         self.assertEqual(long_ctx_bench.server_decode_rate({"predicted_ms": 5.0}, 1), (0.0, 0.0))
+        self.assertEqual(long_ctx_bench.server_decode_rate({}, 1), (None, 0.0))
         self.assertEqual(long_ctx_bench.server_decode_rate({}, 16), (None, 0.0))
 
     def test_incomplete_read_missing_accounting_and_empty_turn0_reply(self):
@@ -1050,8 +1228,8 @@ class LongCtxBenchTest(unittest.TestCase):
                 "--out", str(Path(tmp) / "burst.json"),
             ])
             summary = long_ctx_bench.run_point(args, 1, 1, 0)
-            self.assertAlmostEqual(summary["turn1"]["agg_decode_tok_s"], 75.0, places=2)
-            self.assertAlmostEqual(summary["turn1"]["measured_decode_tok_s"], 75.0, places=2)
+            self.assertAlmostEqual(summary["turn1"]["estimated_agg_decode_tok_s"], 75.0, places=2)
+            self.assertAlmostEqual(summary["turn1"]["estimated_measured_decode_tok_s"], 75.0, places=2)
             self.assertAlmostEqual(summary["turn1"]["median_per_stream_tok_s"], 75.0, places=2)
 
         # Fix 8 (pass 2): empty Turn 0 reply must fail explicitly and skip Turn 1 (never fabricate "Understood.").
@@ -1144,8 +1322,9 @@ class LongCtxBenchTest(unittest.TestCase):
             self.assertGreater(summary["turn1"]["icl_p50_ms"], 0.0)
             self.assertGreaterEqual(summary["turn1"]["icl_p99_ms"], summary["turn1"]["icl_p95_ms"])
             self.assertNotIn("itl_p50_ms", summary["turn1"])
-            self.assertGreater(summary["turn1"]["agg_decode_tok_s"], 0.0)
+            self.assertGreater(summary["turn1"]["estimated_agg_decode_tok_s"], 0.0)
             self.assertGreater(summary["turn1"]["mean_per_stream_tok_s"], 0.0)
+            self.assertEqual(summary["turn1"]["timing_note"], long_ctx_bench.TIMING_ESTIMATE_NOTE)
             spec1 = summary["turn1"]["spec_decode"]
             self.assertEqual(spec1["draft_tokens"], 14.0)
             self.assertEqual(spec1["accepted_tokens"], 10.0)
@@ -1190,6 +1369,70 @@ class LongCtxBenchTest(unittest.TestCase):
         msg = long_ctx_bench.build_assistant_turn({"completed": True, "error": None,
                                                    "assistant_text": "answer", "assistant_reasoning": "think"})
         self.assertEqual(msg, {"role": "assistant", "content": "answer", "reasoning_content": "think"})
+
+    def test_repeat_cold_prefill_uses_distinct_run_nonce_while_turn1_reuses_turn0_prefix(self):
+        def handle(handler, method, path, body):
+            if path == "/metrics":
+                send_text(handler, "")
+                return
+            handler.send_response(200)
+            handler.end_headers()
+            ev = {"choices": [{"delta": {"content": "ok reply"}, "finish_reason": "stop"}],
+                  "timings": {"prompt_n": 100, "cache_n": 0, "predicted_n": 4, "predicted_ms": 20.0}}
+            handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+            handler.wfile.write(b"data: [DONE]\n\n")
+
+        with MockServer(handle) as srv, tempfile.TemporaryDirectory() as tmp:
+            args = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "2",
+                "--shared-k", "0", "--unique-k", "1", "--turn0-tokens", "4", "--turn1-tokens", "4",
+                "--out", str(Path(tmp) / "cold.json"),
+            ])
+            run1 = long_ctx_bench.run_point(args, 2, 0, 1)
+            run1_reqs = [b for _, p, b in srv.requests if p == "/v1/chat/completions"]
+            srv.requests.clear()
+            run2 = long_ctx_bench.run_point(args, 2, 0, 1)
+            run2_reqs = [b for _, p, b in srv.requests if p == "/v1/chat/completions"]
+
+            # Distinct run_id across repeat runs guarantees cold Turn 0 even against the same server.
+            self.assertNotEqual(run1["run_id"], run2["run_id"])
+            r1_t0 = [r for r in run1_reqs if len(r["messages"]) == 2]
+            r1_t1 = [r for r in run1_reqs if len(r["messages"]) == 4]
+            r2_t0 = [r for r in run2_reqs if len(r["messages"]) == 2]
+            self.assertEqual(len(r1_t0), 2)
+            self.assertEqual(len(r1_t1), 2)
+            self.assertEqual(len(r2_t0), 2)
+            # Zero overlap between sessions in shared_k=0 and zero overlap between Run 1 and Run 2 Turn 0 prompts.
+            self.assertNotEqual(r1_t0[0]["messages"][0]["content"], r1_t0[1]["messages"][0]["content"])
+            self.assertNotEqual(r1_t0[0]["messages"][1]["content"], r1_t0[1]["messages"][1]["content"])
+            for m1 in r1_t0:
+                for m2 in r2_t0:
+                    self.assertNotEqual(m1["messages"][0]["content"], m2["messages"][0]["content"])
+                    self.assertNotEqual(m1["messages"][1]["content"], m2["messages"][1]["content"])
+            # Within Run 1, each Turn 1 preserves its Turn 0 system + user prefix verbatim with cache_prompt=True.
+            r1_t0_prefixes = {(m["messages"][0]["content"], m["messages"][1]["content"]) for m in r1_t0}
+            for m1 in r1_t1:
+                self.assertTrue(m1["cache_prompt"])
+                self.assertIn((m1["messages"][0]["content"], m1["messages"][1]["content"]), r1_t0_prefixes)
+
+        # Shared prefix mode (shared_k > 0): repeat runs still get distinct run_id, while sessions share prefix within a run.
+        with MockServer(handle) as srv, tempfile.TemporaryDirectory() as tmp:
+            args_shared = long_ctx_bench.parse_args([
+                "--url", srv.url, "--model", "inkling", "--concurrency", "2",
+                "--shared-k", "1", "--unique-k", "1", "--turn0-tokens", "4", "--turn1-tokens", "4",
+                "--out", str(Path(tmp) / "shared.json"),
+            ])
+            s1 = long_ctx_bench.run_point(args_shared, 2, 1, 1)
+            s1_t0 = [b for _, p, b in srv.requests if p == "/v1/chat/completions" and len(b["messages"]) == 2]
+            srv.requests.clear()
+            s2 = long_ctx_bench.run_point(args_shared, 2, 1, 1)
+            s2_t0 = [b for _, p, b in srv.requests if p == "/v1/chat/completions" and len(b["messages"]) == 2]
+            self.assertNotEqual(s1["run_id"], s2["run_id"])
+            # Within s1, both sessions share identical system prompt and shared_repo_<run_id> header.
+            self.assertEqual(s1_t0[0]["messages"][0]["content"], s1_t0[1]["messages"][0]["content"])
+            self.assertIn(f"shared_repo_{s1['run_id']}", s1_t0[0]["messages"][1]["content"])
+            self.assertIn(f"shared_repo_{s1['run_id']}", s1_t0[1]["messages"][1]["content"])
+            self.assertNotEqual(s1_t0[0]["messages"][0]["content"], s2_t0[0]["messages"][0]["content"])
 
 
 if __name__ == "__main__":

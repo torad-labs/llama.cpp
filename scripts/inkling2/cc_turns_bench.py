@@ -33,14 +33,16 @@ SHARED_CODE_BLOCK = (
     "    return totals\n\n"
 )
 
+TIMING_ESTIMATE_NOTE = "intervals reconstructed from client completion anchor minus server predicted_ms"
+
 WORKLOAD_PRESETS = {
-    "warm23": {"levels": "23", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True},
-    "c8-fixed": {"levels": "8", "turns": 4, "max_tokens": 256, "ignore_eos": True, "cache_prompt": True},
-    "c1": {"levels": "1", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True},
-    "c1-fixed": {"levels": "1", "turns": 4, "max_tokens": 256, "ignore_eos": True, "cache_prompt": True},
-    "c8": {"levels": "8", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True},
-    "c23": {"levels": "23", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True},
-    "c23-fixed": {"levels": "23", "turns": 4, "max_tokens": 256, "ignore_eos": True, "cache_prompt": True},
+    "warm23": {"levels": "23", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True, "warmup": True},
+    "c8-fixed": {"levels": "8", "turns": 4, "max_tokens": 256, "ignore_eos": True, "cache_prompt": True, "warmup": False},
+    "c1": {"levels": "1", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True, "warmup": False},
+    "c1-fixed": {"levels": "1", "turns": 4, "max_tokens": 256, "ignore_eos": True, "cache_prompt": True, "warmup": False},
+    "c8": {"levels": "8", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True, "warmup": False},
+    "c23": {"levels": "23", "turns": 4, "max_tokens": 256, "ignore_eos": False, "cache_prompt": True, "warmup": False},
+    "c23-fixed": {"levels": "23", "turns": 4, "max_tokens": 256, "ignore_eos": True, "cache_prompt": True, "warmup": False},
 }
 
 SYNTHETIC_TOOLS = [
@@ -266,21 +268,80 @@ def extract_turn_cuts(session, max_turns=4, max_chars=48000):
     return cuts, tools
 
 
-def declared_tool_names(tools):
-    names = set()
+def declared_tool_schemas(tools):
+    schemas = {}
     for tool in tools or []:
         if not isinstance(tool, dict):
             continue
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
         name = fn.get("name")
         if isinstance(name, str) and name.strip():
-            names.add(name.strip())
-    return names
+            params = fn.get("parameters")
+            schemas[name.strip()] = params if isinstance(params, dict) else {}
+    return schemas
+
+
+def declared_tool_names(tools):
+    return set(declared_tool_schemas(tools))
+
+
+def _matches_single_json_type(value, expected):
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _matches_json_type(value, expected):
+    if expected is None:
+        return True
+    if isinstance(expected, list):
+        return any(_matches_single_json_type(value, item) for item in expected)
+    if isinstance(expected, str):
+        return _matches_single_json_type(value, expected)
+    return True
+
+
+def _matches_enum(value, enum_vals):
+    return any((isinstance(value, bool) == isinstance(cand, bool)) and value == cand for cand in enum_vals)
+
+
+def _validate_tool_args(parsed, schema):
+    if not isinstance(schema, dict) or not schema:
+        return True
+    required = schema.get("required")
+    if isinstance(required, list):
+        for field in required:
+            if isinstance(field, str) and field not in parsed:
+                return False
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        for field, value in parsed.items():
+            prop_schema = props.get(field)
+            if not isinstance(prop_schema, dict):
+                continue
+            if "type" in prop_schema and not _matches_json_type(value, prop_schema["type"]):
+                return False
+            if "enum" in prop_schema and isinstance(prop_schema["enum"], list):
+                if not _matches_enum(value, prop_schema["enum"]):
+                    return False
+    return True
 
 
 def validate_tool_calls(tool_calls, tools):
-    """Validate streamed tool calls against declared schemas and JSON-object arguments."""
-    declared = declared_tool_names(tools)
+    """Validate streamed tool calls against declared JSON schemas, required fields, types, and enums."""
+    schemas = declared_tool_schemas(tools)
     valid = 0
     invalid = 0
     for tc in tool_calls.values():
@@ -288,7 +349,7 @@ def validate_tool_calls(tool_calls, tools):
         if not name:
             invalid += 1
             continue
-        if tools is not None and name not in declared:
+        if tools is not None and name not in schemas:
             invalid += 1
             continue
         raw_args = tc.get("arguments")
@@ -301,6 +362,9 @@ def validate_tool_calls(tool_calls, tools):
                 invalid += 1
                 continue
         if not isinstance(parsed, dict):
+            invalid += 1
+            continue
+        if tools is not None and not _validate_tool_args(parsed, schemas[name]):
             invalid += 1
             continue
         valid += 1
@@ -332,6 +396,8 @@ def server_decode_rate(timings, pred_n):
     """Return (server_tok_s, server_decode_s) matching llama-server post-first (pred_n - 1) timing."""
     raw_pps = timings.get("predicted_per_second")
     raw_ms = timings.get("predicted_ms")
+    if raw_pps is None and raw_ms is None:
+        return None, 0.0
     pred_ms = float(raw_ms) if raw_ms is not None else 0.0
     if raw_pps is not None:
         pps = float(raw_pps)
@@ -544,9 +610,47 @@ def pct(vals, p):
     return s[idx]
 
 
+def warmup_sessions(url, model, chosen, seed, temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, cache_prompt=True):
+    """Prime each session's Turn 0 KV prefix outside the timed measurement window."""
+    if not chosen:
+        return 0.0, 0, []
+
+    def warm_one(slot_idx, sess):
+        r = send_turn(
+            url, model, sess["cuts"][0], sess["tools"], 1, seed + slot_idx * 100 - 1,
+            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            ignore_eos=False, cache_prompt=cache_prompt,
+        )
+        return slot_idx, sess["task_id"], r
+
+    t_warm = time.monotonic()
+    warm_rows = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(chosen)) as pool:
+        futs = [pool.submit(warm_one, i, s) for i, s in enumerate(chosen)]
+        for f in futs:
+            warm_rows.append(f.result())
+    warm_wall_s = time.monotonic() - t_warm
+    warm_ok = sum(1 for _, _, r in warm_rows if r["completed"])
+    warm_errs = [
+        {"session_idx": idx, "task_id": tid, "error": r["error"]}
+        for idx, tid, r in warm_rows if not r["completed"]
+    ]
+    return warm_wall_s, warm_ok, warm_errs
+
+
 def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, seed,
-              temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, ignore_eos=False, cache_prompt=True):
+              temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, ignore_eos=False,
+              cache_prompt=True, warmup=False):
     chosen = sessions[:concurrency]
+    if warmup:
+        warmup_wall_s, warmup_completed, warmup_errors = warmup_sessions(
+            url, model, chosen, seed,
+            temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
+            cache_prompt=cache_prompt,
+        )
+    else:
+        warmup_wall_s, warmup_completed, warmup_errors = 0.0, 0, []
+
     results = []
 
     def worker(slot_idx, sess):
@@ -583,15 +687,18 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
     all_icls = [x for r in ok_results for x in r["inter_chunk_ms"]]
 
     total_pred = sum(r["predicted_n"] for r in ok_results)
+    total_decode_tokens = sum(max(0, r["predicted_n"] - 1) for r in ok_results)
     total_prompt = sum(r["prompt_n"] for r in ok_results)
     total_cache = sum(r["cache_n"] for r in ok_results)
     per_stream_vals = [r["predicted_per_s"] for r in ok_results if r["predicted_per_s"] is not None]
     later_per_stream_vals = [r["predicted_per_s"] for r in later if r["predicted_per_s"] is not None]
-    med_per_stream_tps = statistics.median(per_stream_vals) if per_stream_vals else 0.0
-    p10_per_stream_tps = pct(per_stream_vals, 10) if per_stream_vals else 0.0
-    later_per_stream_tps = statistics.median(later_per_stream_vals) if later_per_stream_vals else med_per_stream_tps
-    later_p10_per_stream_tps = pct(later_per_stream_vals, 10) if later_per_stream_vals else p10_per_stream_tps
-    later_agg_est = later_per_stream_tps * concurrency
+    all_streams_timed = bool(ok_results) and len(per_stream_vals) == len(ok_results)
+    later_streams_timed = bool(later) and len(later_per_stream_vals) == len(later)
+    med_per_stream_tps = statistics.median(per_stream_vals) if all_streams_timed else None
+    p10_per_stream_tps = pct(per_stream_vals, 10) if all_streams_timed else None
+    later_per_stream_tps = statistics.median(later_per_stream_vals) if later_streams_timed else None
+    later_p10_per_stream_tps = pct(later_per_stream_vals, 10) if later_streams_timed else None
+    later_agg_est = (later_per_stream_tps * concurrency) if later_per_stream_tps is not None else None
     for r in results:
         r["max_gap_ms"] = round(max(r["inter_chunk_ms"]), 2) if r["inter_chunk_ms"] else 0.0
         r["fixed_overhead_ms"] = round(max(0.0, r["ttft_ms"] - r["prompt_ms"]), 2)
@@ -602,26 +709,24 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
     later_queue_ms = [r["queue_ms"] for r in later]
     later_start_wait_ms = [r["start_wait_ms"] for r in later]
     later_http_tok_ms = [r["http_tok_overhead_ms"] for r in later]
+    overlap_s = None
     if ok_results:
         max_turn = max(r["turn_idx"] for r in ok_results)
-        last_wave = [
-            r for r in ok_results
-            if r["turn_idx"] == max_turn
-            and r["decode_start"] is not None
-            and r["decode_end"] is not None
-            and r["decode_end"] > r["decode_start"]
-        ]
-        if last_wave:
-            w0 = max(r["decode_start"] for r in last_wave)
-            w1 = min(r["decode_end"] for r in last_wave)
-            overlap_s = max(0.0, w1 - w0)
-        else:
-            overlap_s = 0.0
-    else:
-        overlap_s = 0.0
+        last_wave_all = [r for r in ok_results if r["turn_idx"] == max_turn]
+        if all(r["predicted_per_s"] is not None for r in last_wave_all):
+            multi = [r for r in last_wave_all if max(0, r["predicted_n"] - 1) > 0]
+            if not multi:
+                overlap_s = 0.0
+            elif all(
+                r["decode_start"] is not None and r["decode_end"] is not None and r["decode_end"] > r["decode_start"]
+                for r in multi
+            ):
+                w0 = max(r["decode_start"] for r in multi)
+                w1 = min(r["decode_end"] for r in multi)
+                overlap_s = max(0.0, w1 - w0)
 
-    later_measured, later_decoding = measured_decode(later)
-    all_measured, all_decoding = measured_decode(ok_results)
+    later_est, later_decoding = estimated_decode(later)
+    all_est, all_decoding = estimated_decode(ok_results)
 
     cache_hit_later = (
         100.0 * sum(r["cache_n"] for r in later) / max(1, sum(r["cache_n"] + r["prompt_n"] for r in later))
@@ -630,8 +735,14 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
     summary = {
         "concurrency": concurrency,
         "turns_per_session": turns,
+        "warmup": warmup,
+        "warmup_wall_s": round(warmup_wall_s, 2),
+        "warmup_completed": warmup_completed,
+        "warmup_errors": warmup_errors,
         "total_turns": len(results),
         "completed_turns": len(ok_results),
+        "completed_streams": len(ok_results),
+        "timed_streams": len(per_stream_vals),
         "error_turns": len(err_results),
         "errors": err_results,
         "wall_s": round(wall_s, 2),
@@ -639,16 +750,18 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
         "total_cached_tokens": total_cache,
         "later_cache_hit_pct": round(cache_hit_later, 1),
         "total_predicted_tokens": total_pred,
+        "total_predicted_n": total_pred,
+        "total_decode_tokens": total_decode_tokens,
         "end_to_end_decode_tok_s": round(total_pred / max(wall_s, 1e-6), 2),
-        "median_per_stream_tok_s": round(med_per_stream_tps, 2),
-        "p10_per_stream_tok_s": round(p10_per_stream_tps, 2),
-        "later_turn_per_stream_tok_s": round(later_per_stream_tps, 2),
-        "later_p10_per_stream_tok_s": round(later_p10_per_stream_tps, 2),
-        "later_turn_aggregate_tok_s": round(later_agg_est, 2),
-        "later_turn_measured_tok_s": round(later_measured, 2),
-        "later_turn_mean_decoding": round(later_decoding, 2),
-        "all_turn_measured_tok_s": round(all_measured, 2),
-        "all_turn_mean_decoding": round(all_decoding, 2),
+        "median_per_stream_tok_s": round(med_per_stream_tps, 2) if med_per_stream_tps is not None else None,
+        "p10_per_stream_tok_s": round(p10_per_stream_tps, 2) if p10_per_stream_tps is not None else None,
+        "later_turn_per_stream_tok_s": round(later_per_stream_tps, 2) if later_per_stream_tps is not None else None,
+        "later_p10_per_stream_tok_s": round(later_p10_per_stream_tps, 2) if later_p10_per_stream_tps is not None else None,
+        "later_turn_aggregate_tok_s": round(later_agg_est, 2) if later_agg_est is not None else None,
+        "estimated_later_turn_decode_tok_s": round(later_est, 2) if later_est is not None else None,
+        "estimated_later_turn_mean_decoding": round(later_decoding, 2) if later_decoding is not None else None,
+        "estimated_all_turn_decode_tok_s": round(all_est, 2) if all_est is not None else None,
+        "estimated_all_turn_mean_decoding": round(all_decoding, 2) if all_decoding is not None else None,
         "turn0_ttft_med_ms": round(statistics.median([r["ttft_ms"] for r in turn0]), 1) if turn0 else 0.0,
         "later_ttft_med_ms": round(statistics.median([r["ttft_ms"] for r in later]), 1) if later else 0.0,
         "later_prompt_ms_med": round(statistics.median(later_prompt_ms), 1) if later_prompt_ms else 0.0,
@@ -666,27 +779,33 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
         "valid_tool_calls": sum(r["valid_tools"] for r in ok_results),
         "invalid_tool_calls": sum(r["invalid_tools"] for r in results),
         "non_empty_turns": sum(1 for r in ok_results if r["non_empty"]),
-        "last_wave_overlap_s": round(overlap_s, 2),
+        "estimated_last_wave_overlap_s": round(overlap_s, 2) if overlap_s is not None else None,
+        "timing_note": TIMING_ESTIMATE_NOTE,
     }
     return summary, results
 
 
-def measured_decode(turns):
-    """Post-first tokens (predicted_n - 1) over the union of server-timed [decode_start, decode_end] intervals.
+def estimated_decode(turns):
+    """Estimate aggregate post-first decode tok/s and mean concurrency from reconstructed intervals.
 
-    later_turn_aggregate_tok_s is the median per-stream rate times the user count: it assumes every user decodes at
-    once, and reads high when turns do not overlap. This is what the streams produced together without first-chunk
-    speculative burst distortion.
+    Intervals are reconstructed as [completion_anchor - server_predicted_ms, completion_anchor].
+    Returns (None, None) when no turns completed or any completed turn lacks server decode timing.
     """
-    spans = [
-        (r["decode_start"], r["decode_end"], r["decode_tokens"])
-        for r in turns
-        if r.get("completed", True)
-        and r.get("decode_start") is not None
-        and r.get("decode_end") is not None
-        and r["decode_end"] > r["decode_start"]
-        and r.get("decode_tokens", 0) > 0
-    ]
+    completed = [r for r in turns if r.get("completed", True)]
+    if not completed:
+        return None, None
+    if any(r.get("predicted_per_s") is None for r in completed):
+        return None, None
+    spans = []
+    for r in completed:
+        d_tok = max(0, r["predicted_n"] - 1)
+        if d_tok == 0:
+            continue
+        d_start = r.get("decode_start")
+        d_end = r.get("decode_end")
+        if d_start is None or d_end is None or d_end <= d_start:
+            return None, None
+        spans.append((d_start, d_end, d_tok))
     if not spans:
         return 0.0, 0.0
     union = area = 0.0
@@ -699,7 +818,7 @@ def measured_decode(turns):
         live += step
         last = t
     if union <= 0:
-        return 0.0, 0.0
+        return None, None
     return sum(n for _, _, n in spans) / union, area / union
 
 
@@ -724,6 +843,8 @@ def parse_args(argv=None):
     ap.add_argument("--min-p", type=float, default=0.0)
     ap.add_argument("--ignore-eos", action="store_true", default=None)
     ap.add_argument("--no-cache-prompt", action="store_true", default=None)
+    ap.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None,
+                    help="Prime session KV prefixes outside the timed window before measuring (default on for warm23)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args(argv)
 
@@ -738,6 +859,8 @@ def parse_args(argv=None):
         args.ignore_eos = preset.get("ignore_eos", False)
     if args.no_cache_prompt is None:
         args.no_cache_prompt = not preset.get("cache_prompt", True)
+    if args.warmup is None:
+        args.warmup = preset.get("warmup", False)
 
     if args.sessions_file is None and args.workload is None and not os.environ.get("CC_SESSIONS_FILE"):
         default_file = Path(__file__).with_name("cc_real_sessions.jsonl")
@@ -843,6 +966,7 @@ def main(argv=None):
     report = {
         "workload": args.workload,
         "workload_effective": workload_effective,
+        "warmup": args.warmup,
         "session_source": session_source,
         "sessions_file": sessions_file,
         "sampling": {
@@ -857,17 +981,20 @@ def main(argv=None):
         "levels": [],
     }
     for lvl in levels:
-        print(f"=== Running concurrency={lvl}, turns={args.turns}, max_tokens={args.max_tokens} ===", flush=True)
+        print(f"=== Running concurrency={lvl}, turns={args.turns}, max_tokens={args.max_tokens}, warmup={args.warmup} ===", flush=True)
         summ, rows = run_level(args.url, args.model, selected, lvl, args.turns, args.max_tokens, args.stagger, args.seed,
                                temperature=args.temperature, top_p=args.top_p, top_k=args.top_k, min_p=args.min_p,
-                               ignore_eos=args.ignore_eos, cache_prompt=not args.no_cache_prompt)
+                               ignore_eos=args.ignore_eos, cache_prompt=not args.no_cache_prompt, warmup=args.warmup)
         print(json.dumps(summ), flush=True)
         report["levels"].append({"summary": summ, "turns": [{k: v for k, v in r.items() if k != "inter_chunk_ms"} for r in rows]})
 
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
     print(f"Wrote {args.out}", flush=True)
-    has_errors = any(entry["summary"]["error_turns"] > 0 for entry in report["levels"])
+    has_errors = any(
+        entry["summary"]["error_turns"] > 0 or bool(entry["summary"].get("warmup_errors"))
+        for entry in report["levels"]
+    )
     return 1 if has_errors else 0
 
 
