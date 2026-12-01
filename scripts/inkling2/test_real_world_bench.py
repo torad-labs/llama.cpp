@@ -4,6 +4,7 @@ import http.server
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -747,6 +748,32 @@ class CcTurnsBenchTest(unittest.TestCase):
                                 "type": "object",
                                 "properties": {"name": {"type": "string"}},
                                 "additionalProperties": {"type": "integer"},
+                                "minProperties": 1,
+                                "maxProperties": 2,
+                            },
+                            "version": {"const": 2},
+                            "bounded": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 10,
+                            },
+                            "exclusive": {
+                                "type": "number",
+                                "exclusiveMinimum": 0.0,
+                                "exclusiveMaximum": 1.0,
+                                "multipleOf": 0.1,
+                            },
+                            "slug": {
+                                "type": "string",
+                                "minLength": 2,
+                                "maxLength": 6,
+                                "pattern": "^[a-z]+$",
+                            },
+                            "uniq": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 3,
+                                "uniqueItems": True,
                             },
                         },
                         "required": ["path"],
@@ -765,6 +792,8 @@ class CcTurnsBenchTest(unittest.TestCase):
                 "pair": ["k", 2], "target": "ok", "one": 7,
                 "strict_obj": {"a": "ok"},
                 "typed_map": {"name": "m", "extra_count": 3},
+                "version": 2, "bounded": 5, "exclusive": 0.3,
+                "slug": "abc", "uniq": [1, True, "a"],
             })},
             1: {"name": "ping", "arguments": ""},  # No required fields: empty args valid.
             # Invalid cases:
@@ -795,9 +824,24 @@ class CcTurnsBenchTest(unittest.TestCase):
             24: {"name": "read_file", "arguments": '{"path": "a.py", "strict_obj": {"a": "ok", "extra": 1}}'},
             25: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {"name": "m", "bad": "str"}}'},
             26: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {"name": "m", "bad": true}}'},
+            # Fix 8 (pass 7): JSON Schema value constraints.
+            27: {"name": "read_file", "arguments": '{"path": "a.py", "version": 3}'},  # const
+            28: {"name": "read_file", "arguments": '{"path": "a.py", "bounded": 0}'},  # minimum
+            29: {"name": "read_file", "arguments": '{"path": "a.py", "bounded": 11}'},  # maximum
+            30: {"name": "read_file", "arguments": '{"path": "a.py", "exclusive": 0.0}'},  # exclusiveMinimum
+            31: {"name": "read_file", "arguments": '{"path": "a.py", "exclusive": 1.0}'},  # exclusiveMaximum
+            32: {"name": "read_file", "arguments": '{"path": "a.py", "exclusive": 0.25}'},  # multipleOf
+            33: {"name": "read_file", "arguments": '{"path": "a.py", "slug": "a"}'},  # minLength
+            34: {"name": "read_file", "arguments": '{"path": "a.py", "slug": "toolong"}'},  # maxLength
+            35: {"name": "read_file", "arguments": '{"path": "a.py", "slug": "ab12"}'},  # pattern
+            36: {"name": "read_file", "arguments": '{"path": "a.py", "uniq": []}'},  # minItems
+            37: {"name": "read_file", "arguments": '{"path": "a.py", "uniq": [1, 2, 3, 4]}'},  # maxItems
+            38: {"name": "read_file", "arguments": '{"path": "a.py", "uniq": [1, 1.0]}'},  # uniqueItems
+            39: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {}}'},  # minProperties
+            40: {"name": "read_file", "arguments": '{"path": "a.py", "typed_map": {"name": "m", "a": 1, "b": 2}}'},  # maxProperties
         }, tools)
         self.assertEqual(valid, 2)
-        self.assertEqual(invalid, 25)
+        self.assertEqual(invalid, 39)
 
     def test_sse_error_and_truncated_stream_detection(self):
         mode = {"kind": "error"}
@@ -857,6 +901,26 @@ class CcTurnsBenchTest(unittest.TestCase):
                 r = cc_turns_bench.send_turn(srv.url, "m", [{"role": "user", "content": "hi"}], [], 8, 42)
                 self.assertFalse(r["completed"])
                 self.assertIn("malformed SSE payload", r["error"])
+
+        # Fix 7 (pass 7): malformed numeric accounting fields record structured invalid token accounting errors.
+        bad_acct_events = (
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"completion_tokens": "unknown"}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": True}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 3.5}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": "bad", "cache_n": 0}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": 10, "cache_n": False}},
+        )
+        for bad_ev in bad_acct_events:
+            def handle_bad_acct(handler, method, path, body, ev=bad_ev):
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_bad_acct) as srv:
+                r = cc_turns_bench.send_turn(srv.url, "m", [{"role": "user", "content": "hi"}], [], 8, 42)
+                self.assertFalse(r["completed"])
+                self.assertIn("invalid token accounting", r["error"])
 
         # Fix 6 (pass 5) + Fix 2 (pass 6): OpenAI usage fallback keeps unsplit prompt_tokens in prompt_tokens_total
         # without crediting it as fresh prompt_n when cached_tokens is absent.
@@ -1043,7 +1107,31 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertEqual(len(werrs), 1)
                 self.assertIn("cache_n=None", werrs[0]["error"])
 
-            # Fix 5 (pass 6): multi-level --levels 1,2 isolates each level with a distinct shared level_tag prefix.
+            # Fix 6 (pass 7): tiny 10% tool-only cache hit (10/100 tokens) must NOT pass warm23.
+            def handle_tiny_tool_cache(handler, method, path, body):
+                handler.send_response(200)
+                handler.end_headers()
+                req_max = int(body.get("max_tokens", 4))
+                ev = {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}],
+                      "timings": {"prompt_n": 100 if req_max == 1 else 90,
+                                  "cache_n": 0 if req_max == 1 else 10,
+                                  "predicted_n": 1 if req_max == 1 else 4, "predicted_ms": 10.0}}
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_tiny_tool_cache) as srv:
+                with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
+                    rc = cc_turns_bench.main(["--url", srv.url, "--workload", "warm23", "--levels", "1",
+                                              "--turns", "1", "--max-tokens", "4", "--out", out_path])
+                self.assertEqual(rc, 1)
+                report = json.loads(Path(out_path).read_text())
+                werrs = report["levels"][0]["summary"]["warmup_errors"]
+                self.assertEqual(len(werrs), 1)
+                self.assertIn("warmup_cache_miss", werrs[0]["error"])
+                self.assertIn("10/100", werrs[0]["error"])
+
+            # Fix 5 (pass 6 + pass 7): multi-level --levels 1,2 isolates BOTH system prompt AND tool declarations.
+            orig_tool0_desc = cc_turns_bench.SYNTHETIC_TOOLS[0]["function"]["description"]
             with MockServer(handle) as srv:
                 with mock.patch.dict(os.environ, {"CC_SESSIONS_FILE": ""}, clear=False):
                     rc = cc_turns_bench.main(["--url", srv.url, "--workload", "c1-fixed", "--levels", "1,2",
@@ -1061,40 +1149,145 @@ class CcTurnsBenchTest(unittest.TestCase):
                 self.assertTrue(lvl1_sys.startswith(f"[bench {tag0}]"))
                 self.assertTrue(lvl2_sys_a.startswith(f"[bench {tag1}]"))
                 self.assertTrue(lvl2_sys_b.startswith(f"[bench {tag1}]"))
-                # Level 1 and Level 2 prompts diverge at token 1, while Level 2 sessions share the same prefix.
-                self.assertNotEqual(lvl1_sys[: len(f"[bench {tag0}]")], lvl2_sys_a[: len(f"[bench {tag1}]")])
+                # First tool's description (rendered before system by Inkling's Jinja template) is also tagged.
+                lvl1_tool_desc = srv.requests[0][2]["tools"][0]["function"]["description"]
+                lvl2_tool_desc_a = srv.requests[1][2]["tools"][0]["function"]["description"]
+                lvl2_tool_desc_b = srv.requests[2][2]["tools"][0]["function"]["description"]
+                self.assertTrue(lvl1_tool_desc.startswith(f"[bench {tag0}]"))
+                self.assertTrue(lvl2_tool_desc_a.startswith(f"[bench {tag1}]"))
+                self.assertEqual(lvl2_tool_desc_a, lvl2_tool_desc_b)
+                self.assertNotEqual(lvl1_tool_desc, lvl2_tool_desc_a)
+                # Original SYNTHETIC_TOOLS must not be mutated.
+                self.assertEqual(cc_turns_bench.SYNTHETIC_TOOLS[0]["function"]["description"], orig_tool0_desc)
 
-            # Fix 7 (pass 6): sweep_kernels macro command builder emits valid serve.py and cc_turns_bench.py CLI args.
+            # Fix 7 (pass 6) + Fix 1, 2, 3, 4 (pass 7): sweep_kernels macro command builder, --tuned env passing,
+            # --prompt-chunk forwarding, port-in-use preflight, early process exit, and non-zero failure exit code.
             engine_dir = Path(tmp) / "engine"
             engine_dir.mkdir()
             fake_srv = engine_dir / "llama-server"
             fake_srv.write_text("#!/bin/sh\n", encoding="utf-8")
+            macro_dir = Path(tmp) / "macro"
+            macro_dir.mkdir()
             sw_args = sweep_kernels.parse_args([
                 "--mode", "macro", "--engine-dir", str(engine_dir),
-                "--out", str(Path(tmp) / "macro"), "--presets", str(Path(tmp) / "p.json"),
+                "--out", str(macro_dir), "--presets", str(Path(tmp) / "p.json"),
                 "--profile", "tensor-4",
             ])
             self.assertEqual(sw_args.bench_script, "scripts/inkling2/cc_turns_bench.py")
             macro_trials = sweep_kernels.build_macro_trials(
                 [{"name": "base", "env": {}}, {"name": "top1", "env": {"FOO": "1"}}],
-                max_presets=2, ar_blocks=["8"], ar_chunks=["65536"],
-                prompt_steps=["512"], prompt_chunks=["64", "128", "256"], draft_depths=["3"],
+                max_presets=2, ar_blocks=["4", "16"], ar_chunks=["65536"],
+                prompt_steps=["512"], prompt_chunks=["64", "256"], draft_depths=["3"],
             )
+            env_by_trial = {}
+            chunk_by_trial = {}
             for trial in macro_trials:
-                serve_cmd, bench_cmds = sweep_kernels.build_macro_commands(
-                    sw_args, trial, ["warm23", "c8-fixed"], Path(tmp) / "macro"
-                )
-                self.assertNotIn("--engine-dir", serve_cmd)
-                self.assertIn("--server", serve_cmd)
-                self.assertEqual(serve_cmd[serve_cmd.index("--server") + 1], str(fake_srv))
-                # Every generated serve_cmd must parse cleanly with real serve.arguments().
-                parsed_serve = serve.arguments([*serve_cmd[2:], "--tuned", os.devnull])
-                self.assertEqual(parsed_serve.server, fake_srv)
-                # Every generated bench_cmd must parse cleanly with real cc_turns_bench.parse_args().
-                for wl, bcmd, _ in bench_cmds:
-                    self.assertEqual(bcmd[1], "scripts/inkling2/cc_turns_bench.py")
-                    parsed_bench = cc_turns_bench.parse_args(bcmd[2:])
-                    self.assertEqual(parsed_bench.workload, wl)
+                tuned_tmp = sweep_kernels.write_trial_tuned_file(macro_dir, trial["name"], "tensor-4", trial["env"])
+                try:
+                    serve_cmd, bench_cmds = sweep_kernels.build_macro_commands(
+                        sw_args, trial, ["warm23", "c8-fixed"], macro_dir, tuned_path=tuned_tmp
+                    )
+                    self.assertNotIn("--engine-dir", serve_cmd)
+                    self.assertIn("--server", serve_cmd)
+                    self.assertEqual(serve_cmd[serve_cmd.index("--server") + 1], str(fake_srv))
+                    parsed_serve = serve.arguments(serve_cmd[2:])
+                    self.assertEqual(parsed_serve.server, fake_srv)
+                    plan_argv, plan_env = serve.make_plan(parsed_serve)
+                    env_by_trial[trial["name"]] = plan_env
+                    chunk_by_trial[trial["name"]] = plan_argv[plan_argv.index("--prompt-chunk") + 1]
+                    for wl, bcmd, _ in bench_cmds:
+                        self.assertEqual(bcmd[1], "scripts/inkling2/cc_turns_bench.py")
+                        parsed_bench = cc_turns_bench.parse_args(bcmd[2:])
+                        self.assertEqual(parsed_bench.workload, wl)
+                finally:
+                    tuned_tmp.unlink(missing_ok=True)
+            # Fix 1: per-trial --tuned JSON delivers GGML_CUDA_AR_GATHER_BLOCKS=4 vs 16 through serve.make_plan().
+            self.assertEqual(env_by_trial["ar_gather_4"]["GGML_CUDA_AR_GATHER_BLOCKS"], "4")
+            self.assertEqual(env_by_trial["ar_gather_16"]["GGML_CUDA_AR_GATHER_BLOCKS"], "16")
+            # Fix 4: --prompt-chunks actually sweeps --prompt-chunk 64 vs 256 (default remains 128).
+            self.assertEqual(chunk_by_trial["preset_base"], "128")
+            self.assertEqual(chunk_by_trial["prompt_chunk_64"], "64")
+            self.assertEqual(chunk_by_trial["prompt_chunk_256"], "256")
+            with self.assertRaises(ValueError):
+                serve.make_plan(serve.arguments(["--profile", "tensor-4", "--prompt-chunk", "0", "--tuned", os.devnull]))
+
+            # Fix 2 & 3: port-in-use preflight fails fast with exit 1 without launching candidate server.
+            presets_json = Path(tmp) / "presets.json"
+            presets_json.write_text(json.dumps([{"name": "p0", "env": {"GGML_CUDA_AR_GATHER_BLOCKS": "4"}}]), encoding="utf-8")
+            marker = Path(tmp) / "launched.txt"
+            exit_srv = Path(tmp) / "exit_srv.py"
+            exit_srv.write_text(
+                f"import pathlib, sys\npathlib.Path({str(marker)!r}).write_text('ran')\nsys.exit(42)\n",
+                encoding="utf-8",
+            )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen(1)
+                busy_port = occupied.getsockname()[1]
+                busy_out = Path(tmp) / "macro_busy"
+                rc_busy = sweep_kernels.run_macro(sweep_kernels.parse_args([
+                    "--mode", "macro", "--engine-dir", str(engine_dir), "--out", str(busy_out),
+                    "--presets", str(presets_json), "--serve-script", str(exit_srv),
+                    "--port", str(busy_port), "--ar-gather-blocks", "", "--ar-chunk-bytes", "",
+                    "--prompt-steps", "", "--prompt-chunks", "", "--draft-depths", "",
+                ]))
+            self.assertEqual(rc_busy, 1)
+            self.assertFalse(marker.exists())
+            busy_rec = json.loads((busy_out / "macro-results.jsonl").read_text().splitlines()[0])
+            self.assertFalse(busy_rec["ok"])
+            self.assertIn("already in use", busy_rec["workloads"]["error"])
+
+            # Fix 2 & 3: candidate server exiting immediately fails readiness immediately with exit code 1.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+                free_sock.bind(("127.0.0.1", 0))
+                free_port = free_sock.getsockname()[1]
+            t_early = time.monotonic()
+            early_out = Path(tmp) / "macro_early"
+            rc_early = sweep_kernels.run_macro(sweep_kernels.parse_args([
+                "--mode", "macro", "--engine-dir", str(engine_dir), "--out", str(early_out),
+                "--presets", str(presets_json), "--serve-script", str(exit_srv),
+                "--port", str(free_port), "--server-timeout", "30",
+                "--ar-gather-blocks", "", "--ar-chunk-bytes", "",
+                "--prompt-steps", "", "--prompt-chunks", "", "--draft-depths", "",
+            ]))
+            self.assertLess(time.monotonic() - t_early, 5.0)
+            self.assertEqual(rc_early, 1)
+            self.assertTrue(marker.exists())
+            early_rec = json.loads((early_out / "macro-results.jsonl").read_text().splitlines()[0])
+            self.assertFalse(early_rec["ok"])
+            self.assertIn("exited early with code 42", early_rec["workloads"]["error"])
+            # Temp --tuned JSON cleaned up after trial.
+            self.assertEqual(list(early_out.glob(".*_tuned_*.json")), [])
+
+            # Fix 3: healthy server + failing workload must return exit code 1.
+            healthy_srv = Path(tmp) / "healthy_srv.py"
+            healthy_srv.write_text(
+                "import http.server, sys\n"
+                "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def log_message(self, *_): pass\n"
+                "    def do_GET(self): self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+                "http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()\n",
+                encoding="utf-8",
+            )
+            fail_bench = Path(tmp) / "fail_bench.py"
+            fail_bench.write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock2:
+                free_sock2.bind(("127.0.0.1", 0))
+                free_port2 = free_sock2.getsockname()[1]
+            wl_fail_out = Path(tmp) / "macro_wl_fail"
+            rc_wl_fail = sweep_kernels.run_macro(sweep_kernels.parse_args([
+                "--mode", "macro", "--engine-dir", str(engine_dir), "--out", str(wl_fail_out),
+                "--presets", str(presets_json), "--serve-script", str(healthy_srv),
+                "--bench-script", str(fail_bench), "--workloads", "warm23",
+                "--port", str(free_port2), "--server-timeout", "10",
+                "--ar-gather-blocks", "", "--ar-chunk-bytes", "",
+                "--prompt-steps", "", "--prompt-chunks", "", "--draft-depths", "",
+            ]))
+            self.assertEqual(rc_wl_fail, 1)
+            wl_rec = json.loads((wl_fail_out / "macro-results.jsonl").read_text().splitlines()[0])
+            self.assertFalse(wl_rec["ok"])
+            self.assertEqual(wl_rec["workloads"]["warm23"]["rc"], 1)
 
             # Warmup failure must fail the benchmark with exit code 1.
             def handle_warm_fail(handler, method, path, body):
@@ -1500,6 +1693,26 @@ class LongCtxBenchTest(unittest.TestCase):
                 r = long_ctx_bench.stream_chat(srv.url, "m", [{"role": "user", "content": "hi"}], 8)
                 self.assertFalse(r["completed"])
                 self.assertIn("malformed SSE payload", r["error"])
+
+        # Fix 7 (pass 7): malformed numeric accounting fields record structured invalid token accounting errors.
+        bad_acct_events = (
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "usage": {"completion_tokens": "unknown"}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": True}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 2.5}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": "bad", "cache_n": 0}},
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}], "timings": {"predicted_n": 4, "prompt_n": 10, "cache_n": False}},
+        )
+        for bad_ev in bad_acct_events:
+            def handle_bad_acct(handler, method, path, body, ev=bad_ev):
+                handler.send_response(200)
+                handler.end_headers()
+                handler.wfile.write(b"data: " + json.dumps(ev).encode() + b"\n\n")
+                handler.wfile.write(b"data: [DONE]\n\n")
+
+            with MockServer(handle_bad_acct) as srv:
+                r = long_ctx_bench.stream_chat(srv.url, "m", [{"role": "user", "content": "hi"}], 8)
+                self.assertFalse(r["completed"])
+                self.assertIn("invalid token accounting", r["error"])
 
         # Fix 6 (pass 5) + Fix 2 (pass 6): OpenAI usage fallback keeps unsplit prompt_tokens in prompt_tokens_total
         # without crediting it as fresh prompt_n or agg_prefill_tok_s when cached_tokens is absent.

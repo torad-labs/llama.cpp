@@ -20,13 +20,16 @@ Stage 2 (--mode macro):
 from __future__ import annotations
 
 import argparse
+import http.client
 import itertools
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -540,18 +543,40 @@ def run_micro(args: argparse.Namespace) -> int:
     return 0
 
 
-def wait_server_ready(url: str, timeout_s: int = 300) -> bool:
+def port_is_open(host: str, port: int, timeout_s: float = 0.5) -> bool:
+    """Return True if a TCP listener is already accepting connections on host:port."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def wait_server_ready(
+    url: str,
+    timeout_s: int = 300,
+    proc: subprocess.Popen | None = None,
+    poll_interval: float = 1.0,
+) -> tuple[bool, str | None]:
     deadline = time.monotonic() + timeout_s
     health = url.rstrip("/") + "/health"
-    while time.monotonic() < deadline:
+    while True:
+        if proc is not None and proc.poll() is not None:
+            return False, f"candidate server exited early with code {proc.returncode}"
         try:
             with urllib.request.urlopen(health, timeout=2.0) as resp:
                 if resp.status == 200:
-                    return True
-        except (urllib.error.URLError, TimeoutError, OSError):
+                    if proc is not None and proc.poll() is not None:
+                        return False, f"candidate server exited early with code {proc.returncode}"
+                    return True, None
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
             pass
-        time.sleep(1.0)
-    return False
+        if proc is not None and proc.poll() is not None:
+            return False, f"candidate server exited early with code {proc.returncode}"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, f"server failed readiness check within {timeout_s}s"
+        time.sleep(min(poll_interval, remaining))
 
 
 def resolve_server_bin(engine_dir: Path) -> Path:
@@ -564,6 +589,25 @@ def resolve_server_bin(engine_dir: Path) -> Path:
         if cand.is_file():
             return cand
     return engine_dir / "llama-server"
+
+
+def write_trial_tuned_file(
+    out_dir: Path,
+    trial_name: str,
+    profile_name: str,
+    env_overrides: dict[str, Any],
+) -> Path:
+    """Write trial GGML_*/LLAMA_* env overrides to a temporary --tuned JSON for serve.py."""
+    payload = {profile_name: {str(k): str(v) for k, v in env_overrides.items()}}
+    fd, path_str = tempfile.mkstemp(prefix=f".{trial_name}_tuned_", suffix=".json", dir=str(out_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=1, sort_keys=True)
+            fp.write("\n")
+    except Exception:
+        Path(path_str).unlink(missing_ok=True)
+        raise
+    return Path(path_str)
 
 
 def build_macro_trials(
@@ -592,7 +636,7 @@ def build_macro_trials(
     for v in prompt_steps:
         trials.append({"name": f"prompt_step_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-step", v]})
     for v in prompt_chunks:
-        trials.append({"name": f"prompt_chunk_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-shape-rows", v]})
+        trials.append({"name": f"prompt_chunk_{v}", "env": dict(anchor_env), "serve_extra": ["--prompt-chunk", v]})
     for v in draft_depths:
         trials.append({"name": f"draft_depth_{v}", "env": dict(anchor_env), "serve_extra": ["--draft-depth", v]})
     return trials
@@ -603,6 +647,7 @@ def build_macro_commands(
     trial: dict[str, Any],
     workloads: list[str],
     out_dir: Path,
+    tuned_path: Path | None = None,
 ) -> tuple[list[str], list[tuple[str, list[str], Path]]]:
     serve_cmd = [
         sys.executable,
@@ -612,6 +657,8 @@ def build_macro_commands(
     ]
     if args.profile:
         serve_cmd += ["--profile", args.profile]
+    if tuned_path is not None:
+        serve_cmd += ["--tuned", str(tuned_path)]
     if args.model:
         serve_cmd += ["--model", args.model]
     if args.extra_serve_args:
@@ -652,45 +699,68 @@ def run_macro(args: argparse.Namespace) -> int:
     trials = build_macro_trials(
         presets, args.max_presets, ar_blocks, ar_chunks, prompt_steps, prompt_chunks, draft_depths
     )
+    profile_name = args.profile or "tensor-4"
 
     macro_log = out_dir / "macro-results.jsonl"
     summary_rows: list[dict[str, Any]] = []
     with macro_log.open("w", encoding="utf-8") as log_fp:
         for t in trials:
-            serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir)
-
             if args.dry_run:
+                serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir)
                 env_s = " ".join(f"{k}={v}" for k, v in sorted(t["env"].items()))
                 print(f"[DRY-RUN] {t['name']}: env=({env_s}) serve={' '.join(serve_cmd)}")
                 for wl, bcmd, _ in bench_cmds:
                     print(f"          bench[{wl}]: {' '.join(bcmd)}")
                 continue
 
-            env = os.environ.copy()
-            env.update({k: str(v) for k, v in t["env"].items()})
-            srv_log = (out_dir / f"{t['name']}_server.log").open("w", encoding="utf-8")
-            proc = subprocess.Popen(serve_cmd, env=env, stdout=srv_log, stderr=subprocess.STDOUT)
             wl_results: dict[str, Any] = {}
             ok = False
+            if port_is_open("127.0.0.1", args.port):
+                wl_results["error"] = f"port 127.0.0.1:{args.port} is already in use before server launch"
+                rec = {"name": t["name"], "ok": False, "env": t["env"], "serve_extra": t["serve_extra"], "workloads": wl_results}
+                summary_rows.append(rec)
+                log_fp.write(json.dumps(rec) + "\n")
+                log_fp.flush()
+                print(f"[macro] {t['name']} -> FAIL ({wl_results['error']})", flush=True)
+                continue
+
+            # serve.py strips inherited GGML_*/LLAMA_* env vars; pass overrides via per-trial --tuned JSON.
+            tuned_path = write_trial_tuned_file(out_dir, t["name"], profile_name, t["env"])
+            serve_cmd, bench_cmds = build_macro_commands(args, t, workloads, out_dir, tuned_path=tuned_path)
+            base_env = os.environ.copy()
+            srv_log = (out_dir / f"{t['name']}_server.log").open("w", encoding="utf-8")
+            proc = None
             try:
-                if wait_server_ready(f"http://127.0.0.1:{args.port}", timeout_s=args.server_timeout):
+                proc = subprocess.Popen(serve_cmd, env=base_env, stdout=srv_log, stderr=subprocess.STDOUT)
+                ready, ready_err = wait_server_ready(
+                    f"http://127.0.0.1:{args.port}", timeout_s=args.server_timeout, proc=proc
+                )
+                if ready:
                     ok = True
                     for wl, bcmd, wl_out in bench_cmds:
-                        rc, out, err, wall = run_cmd(bcmd, env, timeout_s=args.bench_timeout)
-                        parsed = json.loads(wl_out.read_text(encoding="utf-8")) if wl_out.is_file() else {}
+                        wl_out.unlink(missing_ok=True)
+                        rc, out, err, wall = run_cmd(bcmd, base_env, timeout_s=args.bench_timeout)
+                        parsed: dict[str, Any] = {}
+                        if wl_out.is_file():
+                            try:
+                                parsed = json.loads(wl_out.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError):
+                                parsed = {}
                         wl_results[wl] = {"rc": rc, "wall_s": round(wall, 1), "data": parsed, "stderr": err[-300:]}
                         if rc != 0:
                             ok = False
                 else:
-                    wl_results["error"] = "server failed readiness check"
+                    wl_results["error"] = ready_err or "server failed readiness check"
             finally:
-                proc.send_signal(signal.SIGTERM)
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                if proc is not None and proc.poll() is None:
+                    proc.send_signal(signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
                 srv_log.close()
+                tuned_path.unlink(missing_ok=True)
 
             rec = {"name": t["name"], "ok": ok, "env": t["env"], "serve_extra": t["serve_extra"], "workloads": wl_results}
             summary_rows.append(rec)
@@ -705,6 +775,8 @@ def run_macro(args: argparse.Namespace) -> int:
             ex_s = " ".join(r["serve_extra"]) or "(default)"
             md.append(f"| {r['name']} | {'ok' if r['ok'] else 'FAIL'} | `{env_s}` | `{ex_s}` |")
         (out_dir / "macro-summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")
+        if any(not r["ok"] for r in summary_rows):
+            return 1
     return 0
 
 
@@ -731,7 +803,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--ar-gather-blocks", default="4,8,12,16", help="GGML_CUDA_AR_GATHER_BLOCKS values")
     p.add_argument("--ar-chunk-bytes", default="0,65536,131072,262144", help="GGML_CUDA_AR_COPY_CHUNK_BYTES values")
     p.add_argument("--prompt-steps", default="512,1024,2048", help="--prompt-step values")
-    p.add_argument("--prompt-chunks", default="64,128,256", help="--prompt-shape-rows values")
+    p.add_argument("--prompt-chunks", default="64,128,256", help="--prompt-chunk values")
     p.add_argument("--draft-depths", default="2,3,4", help="--draft-depth values")
     p.add_argument("--extra-serve-args", default="", help="Extra flags passed to serve.py")
     p.add_argument("--server-timeout", type=int, default=300, help="Seconds to wait for llama-server /health")

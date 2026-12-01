@@ -9,11 +9,13 @@ tool-call validity across concurrency levels (e.g. 1, 4, 8, 23 sessions).
 """
 import argparse
 import concurrent.futures
+from decimal import Decimal, InvalidOperation
 import http.client
 import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import time
 import urllib.error
@@ -314,14 +316,34 @@ def _matches_json_type(value, expected):
     return True
 
 
+def _json_equal(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    return a == b
+
+
+def _is_json_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _is_nonneg_int(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
 def _matches_enum(value, enum_vals):
-    return any((isinstance(value, bool) == isinstance(cand, bool)) and value == cand for cand in enum_vals)
+    return any(_json_equal(value, cand) for cand in enum_vals)
 
 
 def _validate_json_value(value, schema):
     if not isinstance(schema, dict) or not schema:
         return True
     if "type" in schema and not _matches_json_type(value, schema["type"]):
+        return False
+    if "const" in schema and not _json_equal(value, schema["const"]):
         return False
     if "enum" in schema and isinstance(schema["enum"], list):
         if not _matches_enum(value, schema["enum"]):
@@ -338,7 +360,45 @@ def _validate_json_value(value, schema):
         subs = [sub for sub in schema["allOf"] if isinstance(sub, dict)]
         if subs and not all(_validate_json_value(value, sub) for sub in subs):
             return False
-    if isinstance(value, dict):
+    if _is_json_number(value):
+        if _is_json_number(schema.get("minimum")) and value < schema["minimum"]:
+            return False
+        if _is_json_number(schema.get("maximum")) and value > schema["maximum"]:
+            return False
+        ex_min = schema.get("exclusiveMinimum")
+        if _is_json_number(ex_min) and value <= ex_min:
+            return False
+        if ex_min is True and _is_json_number(schema.get("minimum")) and value <= schema["minimum"]:
+            return False
+        ex_max = schema.get("exclusiveMaximum")
+        if _is_json_number(ex_max) and value >= ex_max:
+            return False
+        if ex_max is True and _is_json_number(schema.get("maximum")) and value >= schema["maximum"]:
+            return False
+        mult = schema.get("multipleOf")
+        if _is_json_number(mult) and mult > 0:
+            try:
+                if Decimal(str(value)) % Decimal(str(mult)) != 0:
+                    return False
+            except InvalidOperation:
+                return False
+    elif isinstance(value, str):
+        if _is_nonneg_int(schema.get("minLength")) and len(value) < schema["minLength"]:
+            return False
+        if _is_nonneg_int(schema.get("maxLength")) and len(value) > schema["maxLength"]:
+            return False
+        pat = schema.get("pattern")
+        if isinstance(pat, str):
+            try:
+                if re.search(pat, value) is None:
+                    return False
+            except re.error:
+                pass
+    elif isinstance(value, dict):
+        if _is_nonneg_int(schema.get("minProperties")) and len(value) < schema["minProperties"]:
+            return False
+        if _is_nonneg_int(schema.get("maxProperties")) and len(value) > schema["maxProperties"]:
+            return False
         required = schema.get("required")
         if isinstance(required, list):
             for field in required:
@@ -358,6 +418,15 @@ def _validate_json_value(value, schema):
                 if not _validate_json_value(prop_val, addl):
                     return False
     elif isinstance(value, list):
+        if _is_nonneg_int(schema.get("minItems")) and len(value) < schema["minItems"]:
+            return False
+        if _is_nonneg_int(schema.get("maxItems")) and len(value) > schema["maxItems"]:
+            return False
+        if schema.get("uniqueItems") is True:
+            for i in range(len(value)):
+                for j in range(i + 1, len(value)):
+                    if _json_equal(value[i], value[j]):
+                        return False
         prefix_items = schema.get("prefixItems")
         items = schema.get("items")
         if isinstance(prefix_items, list):
@@ -440,15 +509,50 @@ def read_http_error_body(exc, limit=4096):
             pass
 
 
+def _parse_int_field(val):
+    """Parse an integer accounting field strictly (rejects bool, non-int float, and non-numeric strings)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] in ("+", "-") and len(s) > 1 and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
+def _parse_float_field(val):
+    """Parse a finite float timing field safely (rejects bool and non-numeric values)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+        except ValueError:
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
 def server_decode_rate(timings, pred_n):
     """Return (server_tok_s, server_decode_s) matching llama-server post-first (pred_n - 1) timing."""
-    raw_pps = timings.get("predicted_per_second")
-    raw_ms = timings.get("predicted_ms")
+    raw_pps = _parse_float_field(timings.get("predicted_per_second"))
+    raw_ms = _parse_float_field(timings.get("predicted_ms"))
+    if raw_pps is not None and raw_pps < 0:
+        raw_pps = None
+    if raw_ms is not None and raw_ms < 0:
+        raw_ms = None
     if raw_pps is None and raw_ms is None:
         return None, 0.0
-    pred_ms = float(raw_ms) if raw_ms is not None else 0.0
+    pred_ms = raw_ms if raw_ms is not None else 0.0
     if raw_pps is not None:
-        pps = float(raw_pps)
+        pps = raw_pps
         if pred_n <= 1:
             return pps, 0.0
         decode_s = (pred_ms / 1000.0) if pred_ms > 0 else ((pred_n - 1) / pps if pps > 0 else 0.0)
@@ -480,6 +584,35 @@ def build_turn_payload(model, messages, tools, max_tokens, seed, temperature=1.0
     }
 
 
+def _check_accounting_fields(timings, usage):
+    """Return an invalid-token-accounting error if any present prompt/cache field is non-integer or negative."""
+    checks = [
+        ("timings.prompt_n", timings.get("prompt_n")),
+        ("timings.cache_n", timings.get("cache_n")),
+        ("usage.prompt_tokens", usage.get("prompt_tokens")),
+    ]
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        checks.append(("usage.prompt_tokens_details.cached_tokens", details.get("cached_tokens")))
+    for label, raw in checks:
+        if raw is None:
+            continue
+        parsed = _parse_int_field(raw)
+        if parsed is None or parsed < 0:
+            return f"invalid token accounting: malformed {label}={raw!r}"
+    for label, raw in (
+        ("timings.predicted_ms", timings.get("predicted_ms")),
+        ("timings.predicted_per_second", timings.get("predicted_per_second")),
+        ("timings.prompt_ms", timings.get("prompt_ms")),
+    ):
+        if raw is None:
+            continue
+        parsed_f = _parse_float_field(raw)
+        if parsed_f is None or parsed_f < 0:
+            return f"invalid token accounting: malformed {label}={raw!r}"
+    return None
+
+
 def extract_prompt_cache_counts(timings, usage):
     """Return (prompt_n, cache_n, prompt_tokens_total) from timings or OpenAI usage; None when unavailable."""
     raw_cache = timings.get("cache_n")
@@ -487,20 +620,22 @@ def extract_prompt_cache_counts(timings, usage):
         details = usage.get("prompt_tokens_details")
         if isinstance(details, dict) and details.get("cached_tokens") is not None:
             raw_cache = details.get("cached_tokens")
-    cache_n = int(raw_cache) if raw_cache is not None else None
+    cache_n = _parse_int_field(raw_cache)
 
     raw_prompt = timings.get("prompt_n")
     raw_usage_prompt = usage.get("prompt_tokens")
-    if raw_prompt is not None:
-        prompt_n = int(raw_prompt)
+    parsed_prompt = _parse_int_field(raw_prompt)
+    parsed_usage_prompt = _parse_int_field(raw_usage_prompt)
+    if parsed_prompt is not None:
+        prompt_n = parsed_prompt
         if cache_n is not None:
             prompt_tokens_total = prompt_n + cache_n
-        elif raw_usage_prompt is not None:
-            prompt_tokens_total = int(raw_usage_prompt)
+        elif parsed_usage_prompt is not None:
+            prompt_tokens_total = parsed_usage_prompt
         else:
             prompt_tokens_total = None
-    elif raw_usage_prompt is not None:
-        prompt_tokens_total = int(raw_usage_prompt)
+    elif parsed_usage_prompt is not None:
+        prompt_tokens_total = parsed_usage_prompt
         # Never credit unsplit usage.prompt_tokens as fresh prompt_n when cached_tokens is absent.
         prompt_n = max(0, prompt_tokens_total - cache_n) if cache_n is not None else None
     else:
@@ -648,29 +783,36 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
     raw_pred_n = timings.get("predicted_n")
     if raw_pred_n is None:
         raw_pred_n = usage.get("completion_tokens")
+    parsed_pred_n = _parse_int_field(raw_pred_n)
     has_output = bool(text_parts or reasoning_parts or tool_calls)
 
     if stream_error is None and not (saw_done or finish_reason is not None):
         stream_error = "truncated stream: EOF before terminal completion"
     if stream_error is None and raw_pred_n is None:
         stream_error = "missing token accounting: no timings.predicted_n or usage.completion_tokens"
+    if stream_error is None and parsed_pred_n is None:
+        stream_error = f"invalid token accounting: malformed completion token count {raw_pred_n!r}"
+    if stream_error is None:
+        acct_err = _check_accounting_fields(timings, usage)
+        if acct_err is not None:
+            stream_error = acct_err
     if stream_error is None and not allow_empty_reply and not has_output:
         stream_error = "empty reply: no visible content, reasoning_content, or tool_calls delivered"
-    if stream_error is None and (int(raw_pred_n) < 0 if allow_empty_reply else int(raw_pred_n) <= 0):
+    if stream_error is None and (parsed_pred_n < 0 if allow_empty_reply else parsed_pred_n <= 0):
         stream_error = "invalid token accounting: non-positive completion token count"
-    if stream_error is None and finish_reason == "length" and int(raw_pred_n) < max_tokens:
+    if stream_error is None and finish_reason == "length" and parsed_pred_n < max_tokens:
         stream_error = (
-            f"short length-terminated generation: finish_reason=length with predicted {int(raw_pred_n)} "
+            f"short length-terminated generation: finish_reason=length with predicted {parsed_pred_n} "
             f"< max_tokens {max_tokens}"
         )
-    if stream_error is None and ignore_eos and int(raw_pred_n) < max_tokens:
+    if stream_error is None and ignore_eos and parsed_pred_n < max_tokens:
         stream_error = (
-            f"short fixed-length generation: predicted {int(raw_pred_n)} < max_tokens {max_tokens} "
+            f"short fixed-length generation: predicted {parsed_pred_n} < max_tokens {max_tokens} "
             f"with ignore_eos=True"
         )
 
     completed = stream_error is None
-    pred_n = int(raw_pred_n) if raw_pred_n is not None else 0
+    pred_n = parsed_pred_n if parsed_pred_n is not None else 0
     ttft_ms = ((first_tok_t - t0) * 1000.0) if first_tok_t is not None else (t1 - t0) * 1000.0
     decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
     if completed:
@@ -687,10 +829,10 @@ def send_turn(url, model, messages, tools, max_tokens, seed, temperature=1.0, to
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
 
     prompt_n, cache_n, prompt_tokens_total = extract_prompt_cache_counts(timings, usage)
-    pred_ms = float(timings.get("predicted_ms") or 0.0)
-    prompt_ms = float(timings.get("prompt_ms") or 0.0)
-    queue_ms = float(timings.get("queue_ms") or 0.0)
-    start_wait_ms = float(timings.get("start_wait_ms") or 0.0)
+    pred_ms = _parse_float_field(timings.get("predicted_ms")) or 0.0
+    prompt_ms = _parse_float_field(timings.get("prompt_ms")) or 0.0
+    queue_ms = _parse_float_field(timings.get("queue_ms")) or 0.0
+    start_wait_ms = _parse_float_field(timings.get("start_wait_ms")) or 0.0
 
     if completed:
         valid_tools, invalid_tools = validate_tool_calls(tool_calls, tools)
@@ -743,7 +885,7 @@ def pct(vals, p):
 def warmup_sessions(url, model, chosen, seed, temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, cache_prompt=True):
     """Prime each session's Turn 0 KV prefix outside the timed measurement window."""
     if not chosen:
-        return 0.0, 0, []
+        return 0.0, 0, [], {}
 
     def warm_one(slot_idx, sess):
         r = send_turn(
@@ -765,7 +907,8 @@ def warmup_sessions(url, model, chosen, seed, temperature=1.0, top_p=1.0, top_k=
         {"session_idx": idx, "task_id": tid, "error": r["error"]}
         for idx, tid, r in warm_rows if not r["completed"]
     ]
-    return warm_wall_s, warm_ok, warm_errs
+    warm_totals = {idx: r["prompt_tokens_total"] for idx, _, r in warm_rows if r["completed"]}
+    return warm_wall_s, warm_ok, warm_errs, warm_totals
 
 
 def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, seed,
@@ -773,13 +916,13 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
               cache_prompt=True, warmup=False, level_tag=None):
     chosen = sessions[:concurrency]
     if warmup:
-        warmup_wall_s, warmup_completed, warmup_errors = warmup_sessions(
+        warmup_wall_s, warmup_completed, warmup_errors, warm_totals = warmup_sessions(
             url, model, chosen, seed,
             temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p,
             cache_prompt=cache_prompt,
         )
     else:
-        warmup_wall_s, warmup_completed, warmup_errors = 0.0, 0, []
+        warmup_wall_s, warmup_completed, warmup_errors, warm_totals = 0.0, 0, [], {}
 
     results = []
 
@@ -830,13 +973,27 @@ def run_level(url, model, sessions, concurrency, turns, max_tokens, stagger_s, s
     )
     if warmup and not warmup_errors:
         for r in turn0:
-            if r["cache_n"] is None or r["cache_n"] <= 0:
+            warm_total = warm_totals.get(r["session_idx"])
+            if warm_total is None:
+                warm_total = r["prompt_tokens_total"]
+            if warm_total is None or warm_total <= 0:
+                warmup_errors.append({
+                    "session_idx": r["session_idx"],
+                    "task_id": r["task_id"],
+                    "error": (
+                        f"warmup_cache_miss: session {r['session_idx']} Turn 0 missing prompt total "
+                        f"(cache_n={r['cache_n']!r}, warm_total={warm_total!r})"
+                    ),
+                })
+                continue
+            min_cached = max(1, int(0.8 * warm_total))
+            if r["cache_n"] is None or r["cache_n"] < min_cached:
                 warmup_errors.append({
                     "session_idx": r["session_idx"],
                     "task_id": r["task_id"],
                     "error": (
                         f"warmup_cache_miss: session {r['session_idx']} Turn 0 reported "
-                        f"cache_n={r['cache_n']!r} (expected > 0 after warmup)"
+                        f"cache_n={r['cache_n']!r}/{warm_total} (expected >= {min_cached} after warmup)"
                     ),
                 })
     per_stream_vals = [r["predicted_per_s"] for r in ok_results if r["predicted_per_s"] is not None]
@@ -1102,14 +1259,36 @@ def apply_target_ctx_padding(sessions, target_ctx_tokens, max_sessions=None):
     return pad_tokens
 
 
+def _tag_tools_for_level(tools, prefix):
+    """Clone tools with prefix in the first tool's description (rendered before system by Inkling's template)."""
+    if not tools or not isinstance(tools, list) or not isinstance(tools[0], dict):
+        return tools
+    copied = list(tools)
+    first = dict(copied[0])
+    if isinstance(first.get("function"), dict):
+        fn = dict(first["function"])
+        desc = fn.get("description") or ""
+        fn["description"] = f"{prefix} {desc}".strip()
+        first["function"] = fn
+    else:
+        desc = first.get("description") or ""
+        first["description"] = f"{prefix} {desc}".strip()
+    copied[0] = first
+    return copied
+
+
 def tag_sessions_for_level(sessions, level_tag):
-    """Clone session cuts with a shared per-level nonce prefix to prevent cross-level and cross-run KV carryover."""
+    """Clone session cuts and tools with a shared per-level nonce prefix to prevent KV carryover."""
     if not level_tag:
         return sessions
     prefix = f"[bench {level_tag}]"
     cache = {}
     return [
-        {**sess, "cuts": pad_session_cuts(sess["cuts"], prefix, cache=cache)}
+        {
+            **sess,
+            "cuts": pad_session_cuts(sess["cuts"], prefix, cache=cache),
+            "tools": _tag_tools_for_level(sess.get("tools"), prefix),
+        }
         for sess in sessions
     ]
 

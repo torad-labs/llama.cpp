@@ -205,15 +205,50 @@ def read_http_error_body(exc: urllib.error.HTTPError, limit: int = 4096) -> str:
             pass
 
 
+def _parse_int_field(val) -> int | None:
+    """Parse an integer accounting field strictly (rejects bool, non-int float, and non-numeric strings)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and val.is_integer() else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] in ("+", "-") and len(s) > 1 and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
+def _parse_float_field(val) -> float | None:
+    """Parse a finite float timing field safely (rejects bool and non-numeric values)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) else None
+    if isinstance(val, str):
+        try:
+            f = float(val.strip())
+        except ValueError:
+            return None
+        return f if math.isfinite(f) else None
+    return None
+
+
 def server_decode_rate(timings: dict, pred_n: int) -> tuple[float | None, float]:
     """Return (server_tok_s, server_decode_s) matching llama-server post-first (pred_n - 1) timing."""
-    raw_pps = timings.get("predicted_per_second")
-    raw_ms = timings.get("predicted_ms")
+    raw_pps = _parse_float_field(timings.get("predicted_per_second"))
+    raw_ms = _parse_float_field(timings.get("predicted_ms"))
+    if raw_pps is not None and raw_pps < 0:
+        raw_pps = None
+    if raw_ms is not None and raw_ms < 0:
+        raw_ms = None
     if raw_pps is None and raw_ms is None:
         return None, 0.0
-    pred_ms = float(raw_ms) if raw_ms is not None else 0.0
+    pred_ms = raw_ms if raw_ms is not None else 0.0
     if raw_pps is not None:
-        pps = float(raw_pps)
+        pps = raw_pps
         if pred_n <= 1:
             return pps, 0.0
         decode_s = (pred_ms / 1000.0) if pred_ms > 0 else ((pred_n - 1) / pps if pps > 0 else 0.0)
@@ -305,6 +340,35 @@ def compute_decode_metrics(sessions: list[dict], wave_wall_s: float) -> dict:
     }
 
 
+def _check_accounting_fields(timings: dict, usage: dict) -> str | None:
+    """Return an invalid-token-accounting error if any present prompt/cache field is non-integer or negative."""
+    checks = [
+        ("timings.prompt_n", timings.get("prompt_n")),
+        ("timings.cache_n", timings.get("cache_n")),
+        ("usage.prompt_tokens", usage.get("prompt_tokens")),
+    ]
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict):
+        checks.append(("usage.prompt_tokens_details.cached_tokens", details.get("cached_tokens")))
+    for label, raw in checks:
+        if raw is None:
+            continue
+        parsed = _parse_int_field(raw)
+        if parsed is None or parsed < 0:
+            return f"invalid token accounting: malformed {label}={raw!r}"
+    for label, raw in (
+        ("timings.predicted_ms", timings.get("predicted_ms")),
+        ("timings.predicted_per_second", timings.get("predicted_per_second")),
+        ("timings.prompt_ms", timings.get("prompt_ms")),
+    ):
+        if raw is None:
+            continue
+        parsed_f = _parse_float_field(raw)
+        if parsed_f is None or parsed_f < 0:
+            return f"invalid token accounting: malformed {label}={raw!r}"
+    return None
+
+
 def extract_prompt_cache_counts(timings: dict, usage: dict) -> tuple[int | None, int | None, int | None]:
     """Return (prompt_n, cache_n, prompt_tokens_total) from timings or OpenAI usage; None when unavailable."""
     raw_cache = timings.get("cache_n")
@@ -312,20 +376,20 @@ def extract_prompt_cache_counts(timings: dict, usage: dict) -> tuple[int | None,
         details = usage.get("prompt_tokens_details")
         if isinstance(details, dict) and details.get("cached_tokens") is not None:
             raw_cache = details.get("cached_tokens")
-    cache_n = int(raw_cache) if raw_cache is not None else None
+    cache_n = _parse_int_field(raw_cache)
 
-    raw_prompt = timings.get("prompt_n")
-    raw_usage_prompt = usage.get("prompt_tokens")
-    if raw_prompt is not None:
-        prompt_n = int(raw_prompt)
+    parsed_prompt = _parse_int_field(timings.get("prompt_n"))
+    parsed_usage_prompt = _parse_int_field(usage.get("prompt_tokens"))
+    if parsed_prompt is not None:
+        prompt_n = parsed_prompt
         if cache_n is not None:
             prompt_tokens_total = prompt_n + cache_n
-        elif raw_usage_prompt is not None:
-            prompt_tokens_total = int(raw_usage_prompt)
+        elif parsed_usage_prompt is not None:
+            prompt_tokens_total = parsed_usage_prompt
         else:
             prompt_tokens_total = None
-    elif raw_usage_prompt is not None:
-        prompt_tokens_total = int(raw_usage_prompt)
+    elif parsed_usage_prompt is not None:
+        prompt_tokens_total = parsed_usage_prompt
         # Never credit unsplit usage.prompt_tokens as fresh prompt_n when cached_tokens is absent.
         prompt_n = max(0, prompt_tokens_total - cache_n) if cache_n is not None else None
     else:
@@ -433,29 +497,36 @@ def stream_chat(url: str, model: str, messages: list[dict], max_tokens: int,
     raw_pred_n = timings.get("predicted_n")
     if raw_pred_n is None:
         raw_pred_n = usage.get("completion_tokens")
+    parsed_pred_n = _parse_int_field(raw_pred_n)
     has_output = bool(content_chunks or reasoning_chunks)
     if stream_error is None and not (saw_done or finish_reason is not None):
         stream_error = "truncated stream: EOF before terminal completion"
     if stream_error is None and raw_pred_n is None:
         stream_error = "missing token accounting: no timings.predicted_n or usage.completion_tokens"
+    if stream_error is None and parsed_pred_n is None:
+        stream_error = f"invalid token accounting: malformed completion token count {raw_pred_n!r}"
+    if stream_error is None:
+        acct_err = _check_accounting_fields(timings, usage)
+        if acct_err is not None:
+            stream_error = acct_err
     if stream_error is None and not has_output:
         stream_error = "empty reply: no assistant content or reasoning_content delivered"
-    if stream_error is None and int(raw_pred_n) <= 0:
+    if stream_error is None and parsed_pred_n <= 0:
         stream_error = "invalid token accounting: non-positive completion token count"
-    if stream_error is None and finish_reason == "length" and int(raw_pred_n) < max_tokens:
+    if stream_error is None and finish_reason == "length" and parsed_pred_n < max_tokens:
         stream_error = (
-            f"short length-terminated generation: finish_reason=length with predicted {int(raw_pred_n)} "
+            f"short length-terminated generation: finish_reason=length with predicted {parsed_pred_n} "
             f"< max_tokens {max_tokens}"
         )
 
     completed = stream_error is None
-    pred_n = int(raw_pred_n) if raw_pred_n is not None else 0
+    pred_n = parsed_pred_n if parsed_pred_n is not None else 0
     assistant_text = "".join(content_chunks) if completed else ""
     assistant_reasoning = "".join(reasoning_chunks) if completed else ""
     inter_chunk_ms = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
     prompt_n, cache_n, prompt_tokens_total = extract_prompt_cache_counts(timings, usage)
-    pred_ms = float(timings.get("predicted_ms") or 0.0)
-    prompt_ms = float(timings.get("prompt_ms") or 0.0)
+    pred_ms = _parse_float_field(timings.get("predicted_ms")) or 0.0
+    prompt_ms = _parse_float_field(timings.get("prompt_ms")) or 0.0
     ttft_ms = (t_first - t0) * 1000.0 if t_first is not None else (t1 - t0) * 1000.0
     decode_tokens = max(0, pred_n - 1) if (completed and pred_n >= 2) else 0
     if completed:
