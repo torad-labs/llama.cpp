@@ -57,6 +57,10 @@ uint64_t ggml_graph_next_uid(void);
     #endif
 #endif
 
+// TOP_K_CANDIDATES op_params[4]. Internal gather tensors use I32 words so transport is lossless.
+enum ggml_topk_stage { TOPK_LOCAL, TOPK_STATS, TOPK_RECORDS, TOPK_MERGE };
+enum ggml_topk_stat { TK_BEGIN, TK_END, TK_PEAK, TK_BEST, TK_SUM, TK_OUT = TK_SUM + 2, TK_Q = TK_OUT + 2 };
+
 static inline int ggml_up32(int n) {
     return (n + 31) & ~31;
 }

@@ -990,15 +990,14 @@ struct server_slot {
                 return llama_vocab_is_eog(vocab, token);
             });
             if (eog != spec_draft.end()) {
-                // Leave EOG as the final sample, never an evaluated/cached draft.
-                spec_draft_cut(eog - spec_draft.begin());
+                // A sampled EOG carries proposal mass. Verify it, but never draw a bonus after accepting it.
+                spec_draft_cut(eog - spec_draft.begin() + (spec_draft_q.empty() ? 0 : 1));
             }
         }
 
         spec_n_real = spec_draft.size();
         if (n_draft_rows > spec_draft.size() && can_speculate() && !spec_replay && inp_embd.empty()) {
-            // an end-of-generation token is never evaluated as a draft (above): where the pad would be one (a request
-            // that ignores it and goes on), the first token that is not one stands in, rejected like any wrong draft
+            // Pad with a non-terminal token, including when the draft ended in EOG.
             llama_token pad = spec_draft.empty() ? sampled : spec_draft.back();
             if (llama_vocab_is_eog(vocab, pad)) {
                 pad = 0;
@@ -3805,7 +3804,9 @@ private:
             int32_t n_cand = !compact_verify && !greedy ? top_k_cand : 0;
             slot.cand_rows = n_cand > 0 && n_cand <= cand_k_max;
             const float pure_temp = candidates_enabled && !slot.backend_sampler && !slot.cand_rows && !greedy &&
-                    (!slot.can_speculate() || !params_base.speculative.draft.probabilistic) &&
+                    (!slot.can_speculate() || !params_base.speculative.draft.probabilistic ||
+                     (!synthetic && task.params.sampling.grammar.empty() && task.params.sampling.reasoning_budget_tokens < 0 &&
+                      llama_supports_seq_temp_reject(ctx_tgt))) &&
                     task.params.sampling.n_probs == 0 && pull_k.empty() && !lens_on &&
                     common_sampler_backend_passive(slot.smpl.get()) ? common_sampler_pure_temp(slot.smpl.get()) : 0.0f;
             const bool temp_sample = pure_temp > 0.0f &&
@@ -8154,10 +8155,32 @@ private:
                 }
             }
 
+            // A refused step has not drawn anything. Commit its request RNGs only after successful submission.
+            std::vector<std::pair<common_sampler *, std::mt19937>> pending_rng;
             for (auto & slot : slots) {
                 if (!slot.spec_replay && slot.cand_temp_sample && slot.cand_rows && slot.smpl &&
                         std::any_of(first, last, [&](const auto & row) { return row.id_slot == slot.id && row.output; })) {
-                    llama_set_seq_sample_seed(ctx_tgt, slot.id, common_sampler_next_seed(slot.smpl.get()));
+                    if (!slot.can_speculate() || !params_base.speculative.draft.probabilistic) {
+                        llama_set_seq_sample_seed(ctx_tgt, slot.id, common_sampler_next_seed(slot.smpl.get()));
+                        continue;
+                    }
+                    auto & rng = pending_rng.emplace_back(slot.smpl.get(), common_sampler_rng(slot.smpl.get())).second;
+                    llama_set_seq_sample_seed(ctx_tgt, slot.id, rng());
+                    if (!slot.spec_draft_q.empty() && !slot.spec_i_batch.empty() && slot.use_spec_rejection()) {
+                        const size_t n = common_speculative_n_check(slot.spec_draft.size(), slot.n_remaining());
+                        for (size_t j = 0; j < n; ++j) {
+                            const int idx = slot.spec_i_batch.at(j);
+                            if (idx < off || idx >= off + n_tokens) {
+                                continue;
+                            }
+                            const auto & q = slot.spec_draft_q.at(j);
+                            std::uniform_real_distribution<float> uniform;
+                            const float accept = uniform(rng);
+                            const float residual = uniform(rng);
+                            llama_set_seq_reject_row(ctx_tgt, slot.id, batch.tokens[idx].pos[0],
+                                    slot.spec_draft[j], q.data(), q.size(), accept, residual);
+                        }
+                    }
                 }
             }
             auto submitted = llama_context_decode_async_step(ctx_tgt, *batch.view.get(), trace_id);
@@ -8167,6 +8190,9 @@ private:
                     return submitted.backend_code();
                 }
                 throw std::runtime_error(std::string("step submission failed: ") + llama_step_error_name(submitted.error()));
+            }
+            for (const auto & entry : pending_rng) {
+                common_sampler_rng(entry.first) = entry.second;
             }
             future = std::move(submitted).value();
         }
@@ -8432,10 +8458,10 @@ private:
         static const int counters[2][LLAMA_SAMPLING_ROW_OTHER] = {
             { ggml_ledger_slot("spec.verify_rows.greedy.whole"),    ggml_ledger_slot("spec.verify_rows.greedy.topk"),
               ggml_ledger_slot("spec.verify_rows.greedy.compact"),  ggml_ledger_slot("spec.verify_rows.greedy.skip"),
-              ggml_ledger_slot("spec.verify_rows.greedy.sample") },
+              ggml_ledger_slot("spec.verify_rows.greedy.sample"), ggml_ledger_slot("spec.verify_rows.greedy.reject") },
             { ggml_ledger_slot("spec.verify_rows.temp.whole"),      ggml_ledger_slot("spec.verify_rows.temp.topk"),
               ggml_ledger_slot("spec.verify_rows.temp.compact"),    ggml_ledger_slot("spec.verify_rows.temp.skip"),
-              ggml_ledger_slot("spec.verify_rows.temp.sample") },
+              ggml_ledger_slot("spec.verify_rows.temp.sample"), ggml_ledger_slot("spec.verify_rows.temp.reject") },
         };
         int64_t counts[2][LLAMA_SAMPLING_ROW_OTHER] = {};
         for (const auto & slot : slots) {
@@ -8828,7 +8854,6 @@ private:
                     result.prob  = spec_probs[i].prob;
                     result.probs = std::move(spec_probs[i].probs);
                 } else if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
-                    // post_sampling_probs is not supported with speculative decoding
                     populate_token_probs(rows, slot, result, false, params_base.special, spec_i_batch[i]);
                 }
 

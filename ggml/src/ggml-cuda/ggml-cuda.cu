@@ -13880,9 +13880,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TOP_K_CANDIDATES: {
             const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
             return GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_VOLTA &&
-                op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                op->src[0]->type == (ggml_get_op_params_i32(op, 4) == TOPK_MERGE ? GGML_TYPE_I32 : GGML_TYPE_F32) && ggml_is_contiguous(op->src[0]) &&
                 (!op->src[1] || (op->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[1]))) &&
-                (!op->src[2] || (op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2])));
+                (!op->src[2] || (op->src[2]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[2]))) &&
+                (!op->src[3] || (op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3])));
         }
         case GGML_OP_TOP_K:
             return op->src[0]->ne[0] <= INT_MAX;

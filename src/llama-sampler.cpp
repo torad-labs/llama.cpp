@@ -4912,29 +4912,29 @@ static llama_sampler_dist * llama_sampler_chain_row(struct llama_sampler * chain
     return dist;
 }
 
-// Rejection sampling of draft against the row (llama_sampler_chain_reject_row): one pass for the row's blocks' sums and
-// q's tokens' probabilities, and a walk of one block when the draw lands outside q's tokens
+LLAMA_SAMPLER_ROW_VEC static float llama_sampler_row_max_lane(__m256 v) {
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, v);
+    return *std::max_element(lanes, lanes + 8);
+}
+
+LLAMA_SAMPLER_ROW_VEC static float llama_sampler_row_weight(float logit, float max_l) {
+    return _mm_cvtss_f32(_mm256_castps256_ps128(llama_sampler_row_expf(_mm256_set1_ps(logit - max_l))));
+}
+
+// Read each block once. Keep its sum at its own scale and the divided logits of q until the row maximum is known.
 LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sampler_row & row, llama_token draft,
         const llama_token_data * q, size_t n_q, double u_accept, double u_residual) {
-    const int32_t n_blocks = (row.n + LLAMA_SAMPLER_ROW_BLOCK - 1)/LLAMA_SAMPLER_ROW_BLOCK;
-
+    const int32_t n_blocks = 1 + (row.n - 1)/LLAMA_SAMPLER_ROW_BLOCK;
+    struct block_mass {
+        float anchor, max_out;
+        double sum, outside;
+    };
+    std::vector<block_mass> blocks(n_blocks);
     alignas(32) float buf[LLAMA_SAMPLER_ROW_BLOCK];
     alignas(32) float p[LLAMA_SAMPLER_ROW_BLOCK];
     int32_t n_b = 0;
 
-    __m256 v_max = _mm256_set1_ps(-INFINITY);
-    for (int32_t b = 0; b < n_blocks; ++b) {
-        const float * x = llama_sampler_row_block(row, b, buf, n_b);
-        v_max = llama_sampler_row_block_max(x, n_b, v_max);
-    }
-    alignas(32) float lanes[8];
-    _mm256_store_ps(lanes, v_max);
-    float max_l = *std::max_element(lanes, lanes + 8);
-    if (row.temp != 1.0f) {
-        max_l /= row.temp;
-    }
-
-    // q's tokens in id order with the row's unnormalized probability of each, taken from their blocks
     std::vector<llama_token_data> s;
     s.reserve(n_q);
     for (size_t k = 0; k < n_q; ++k) {
@@ -4944,18 +4944,67 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
     }
     std::sort(s.begin(), s.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
 
-    std::vector<double> sums(n_blocks);
-    double z = 0.0;
+    __m256 v_max = _mm256_set1_ps(-INFINITY);
+    const __m256 v_temp = _mm256_set1_ps(row.temp);
     size_t j = 0;
+    float max_l = -INFINITY;
+    bool poisoned = false;
     for (int32_t b = 0; b < n_blocks; ++b) {
+        const int32_t beg = b*LLAMA_SAMPLER_ROW_BLOCK;
         const float * x = llama_sampler_row_block(row, b, buf, n_b);
-        sums[b] = llama_sampler_row_block_probs(x, n_b, row.temp, max_l, p);
-        z += sums[b];
-        // the block's sum without q's tokens: what the walk outside q's support reads
-        for (; j < s.size() && s[j].id < (b + 1)*LLAMA_SAMPLER_ROW_BLOCK; ++j) {
-            s[j].logit = p[s[j].id - b*LLAMA_SAMPLER_ROW_BLOCK];
-            sums[b] -= s[j].logit;
+        __m256 v_out = _mm256_set1_ps(-INFINITY);
+        for (int32_t i = 0; i < n_b; i += 8) {
+            const __m256 v = _mm256_loadu_ps(x + i);
+            v_max = _mm256_max_ps(v_max, v);
+            const __m256 l = row.temp == 1.0f ? v : _mm256_div_ps(v, v_temp);
+            _mm256_store_ps(buf + i, l);
+            v_out = _mm256_max_ps(l, v_out); // ignore NaNs
         }
+        // Keep the old lane order for NaNs. Divide before subtracting, including the padded lanes.
+        max_l = llama_sampler_row_max_lane(v_max)/row.temp;
+        auto & m = blocks[b];
+        m.anchor = std::isfinite(max_l) ? max_l : 0.0f;
+        m.sum = llama_sampler_row_block_probs(buf, n_b, 1.0f, m.anchor, p);
+        poisoned |= std::isnan(m.sum);
+        m.outside = m.sum;
+        const size_t first = j;
+        for (; j < s.size() && s[j].id < beg + n_b; ++j) {
+            const int32_t i = s[j].id - beg;
+            s[j].logit = buf[i];
+            m.outside -= p[i];
+        }
+        // A zero target still needs the first positive weight, even if subtracting q rounded the block sum to zero.
+        if (first != j) {
+            for (size_t k = first; k < j; ++k) {
+                buf[s[k].id - beg] = -INFINITY;
+            }
+            v_out = _mm256_set1_ps(-INFINITY);
+            for (int32_t i = 0; i < n_b; i += 8) {
+                v_out = _mm256_max_ps(_mm256_load_ps(buf + i), v_out);
+            }
+        }
+        m.max_out = llama_sampler_row_max_lane(v_out);
+    }
+
+    double z = 0.0;
+    j = 0;
+    for (int32_t b = 0; b < n_blocks; ++b) {
+        auto & m = blocks[b];
+        double on_q = 0.0;
+        for (; j < s.size() && s[j].id/LLAMA_SAMPLER_ROW_BLOCK == b; ++j) {
+            s[j].logit = llama_sampler_row_weight(s[j].logit, max_l);
+            on_q += s[j].logit;
+        }
+        if (m.sum > 0.0 && m.anchor != max_l) {
+            // Use the final float weights for q. Only the aggregate outside q needs a change of scale.
+            m.outside = llama_sampler_row_weight(m.max_out, max_l) > 0.0f ?
+                m.outside*std::exp(double(m.anchor) - max_l) : 0.0;
+            m.sum = m.outside + on_q;
+        }
+        z += m.sum;
+    }
+    if (poisoned || !std::isfinite(max_l)) {
+        z = NAN;
     }
 
     float p_x = 0.0f, q_x = 0.0f;
@@ -4997,34 +5046,48 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
     const double sum_tgt = target*z;
     double sum_run = 0.0;
     int32_t b = 0;
-    while (b + 1 < n_blocks && sum_run + sums[b] < sum_tgt) {
-        sum_run += sums[b++];
-    }
-    llama_token last = LLAMA_TOKEN_NULL;
-    j = std::lower_bound(s.begin(), s.end(), b*LLAMA_SAMPLER_ROW_BLOCK,
-            [](const llama_token_data & t, int32_t id) { return t.id < id; }) - s.begin();
-    for (; b < n_blocks; ++b) {
-        const float * x = llama_sampler_row_block(row, b, buf, n_b);
-        llama_sampler_row_block_probs(x, n_b, row.temp, max_l, p);
-        for (int32_t i = 0; i < n_b; ++i) {
-            const llama_token id = b*LLAMA_SAMPLER_ROW_BLOCK + i;
-            if (j < s.size() && s[j].id == id) {
-                ++j;
-                continue;
-            }
-            if (p[i] > 0.0f) {
-                last = id;
-            }
-            sum_run += p[i];
-            if (sum_run >= sum_tgt && p[i] > 0.0f) {
-                return id;
-            }
+    if (std::isnan(sum_tgt)) {
+        // The old walk never crossed a NaN target. It kept the last positive weight outside q, or the draft.
+        b = n_blocks - 1;
+        while (b >= 0 && !(llama_sampler_row_weight(blocks[b].max_out, max_l) > 0.0f)) {
+            --b;
+        }
+    } else {
+        while (b + 1 < n_blocks && sum_run + blocks[b].outside < sum_tgt) {
+            sum_run += blocks[b++].outside;
+        }
+        while (b < n_blocks && !(llama_sampler_row_weight(blocks[b].max_out, max_l) > 0.0f)) {
+            ++b;
         }
     }
-    // rounding past the end: the last token outside q, else in q, with residual mass. With none anywhere, a rejection
-    // had probability 0 and the draft is kept
+    if (b < 0 || b == n_blocks) {
+        return last_in != LLAMA_TOKEN_NULL ? last_in : draft;
+    }
+
+    const int32_t beg = b*LLAMA_SAMPLER_ROW_BLOCK;
+    const float * x = llama_sampler_row_block(row, b, buf, n_b);
+    llama_sampler_row_block_probs(x, n_b, row.temp, max_l, p);
+    j = std::lower_bound(s.begin(), s.end(), beg,
+            [](const llama_token_data & t, int32_t id) { return t.id < id; }) - s.begin();
+    llama_token last = LLAMA_TOKEN_NULL;
+    for (int32_t i = 0; i < n_b; ++i) {
+        const llama_token id = beg + i;
+        if (j < s.size() && s[j].id == id) {
+            ++j;
+            continue;
+        }
+        if (p[i] > 0.0f) {
+            last = id;
+        }
+        sum_run += p[i];
+        if (sum_run >= sum_tgt && p[i] > 0.0f) {
+            return id;
+        }
+    }
+    // The block sum and its token walk can round to opposite sides of the draw.
     return last != LLAMA_TOKEN_NULL ? last : last_in != LLAMA_TOKEN_NULL ? last_in : draft;
 }
+
 struct llama_sampler_greedy_row {
     const float *                   logits          = nullptr;
     int32_t                         n               = 0;

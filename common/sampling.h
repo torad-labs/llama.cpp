@@ -5,6 +5,7 @@
 #include "common.h"
 
 #include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -125,7 +126,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // as above, over the draft.size() + 1 rows fetched before it, so each sequence of a step can verify on a thread of its own
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const struct llama_sampling_row * rows, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
-        bool grammar_first = false, bool token_only = true);
+        bool grammar_first = false, bool token_only = true, const std::function<void(size_t, llama_token)> & on_sample = nullptr);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
@@ -152,6 +153,7 @@ int32_t common_sampler_greedy_adjusted_max(const struct common_sampler * gsmpl);
 // append the token IDs the chain changes now (llama_sampler_chain_greedy_adjusted)
 void    common_sampler_greedy_adjusted(const struct common_sampler * gsmpl, std::vector<llama_token> & ids);
 float   common_sampler_pure_temp(const struct common_sampler * gsmpl);
+std::mt19937 & common_sampler_rng(struct common_sampler * gsmpl);
 uint32_t common_sampler_next_seed(struct common_sampler * gsmpl);
 
 // LLAMA_OUTPUT_CANDIDATES_LEGACY=1: no context gives rows as candidates; a row is read whole or cut by its own sampler graph

@@ -1358,6 +1358,7 @@ extern "C" {
         uint32_t n_sampled_probs;
         uint32_t n_candidates;
         bool greedy_candidates; // strict greedy shortlist, not a top-k sampling distribution
+        bool rejection_decided; // token is a draft acceptance or residual draw
     };
 
     // Read one sampling row after one synchronization, with or without backend samplers.
@@ -1371,6 +1372,7 @@ extern "C" {
         LLAMA_SAMPLING_ROW_COMPACT,
         LLAMA_SAMPLING_ROW_SKIP,
         LLAMA_SAMPLING_ROW_SAMPLE,
+        LLAMA_SAMPLING_ROW_REJECT,
         LLAMA_SAMPLING_ROW_OTHER,
     };
 
@@ -1404,6 +1406,11 @@ extern "C" {
     // Returns false if the context does not support it. Call llama_set_seq_sample_seed() before each decode step.
     LLAMA_API bool llama_set_seq_temp_sample(struct llama_context * ctx, llama_seq_id seq_id, float temp, uint32_t seed);
     LLAMA_API void llama_set_seq_sample_seed(struct llama_context * ctx, llama_seq_id seq_id, uint32_t seed);
+
+    // Set after the seed, which clears the previous step's proposals. Unlisted positions draw from the target.
+    LLAMA_API bool llama_supports_seq_temp_reject(const struct llama_context * ctx);
+    LLAMA_API void llama_set_seq_reject_row(struct llama_context * ctx, llama_seq_id seq_id, llama_pos pos, llama_token draft,
+            const llama_token_data * q, size_t n_q, float u_accept, float u_residual);
 
     //
     // NextN / speculative decoding API

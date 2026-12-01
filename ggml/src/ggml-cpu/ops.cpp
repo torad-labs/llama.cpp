@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ggml-topk-reject.h"
 #include "ggml-attn-mask.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
@@ -9018,13 +9019,56 @@ void ggml_compute_forward_top_k(
     }
 }
 
+static void topk_row_stats(const float * values, int n, int offset, float inv_temp,
+        const int32_t * desc, int32_t * s, int width) {
+    float peak = -INFINITY;
+    int best = 0;
+    for (int i = 0; i < n; ++i) {
+        if (values[i] > peak) { peak = values[i]; best = i; }
+    }
+    s[TK_BEGIN] = offset;
+    s[TK_END] = offset + n;
+    memcpy(s + TK_PEAK, &peak, sizeof(peak));
+    s[TK_BEST] = offset + best;
+    const int nq = std::clamp(desc[1], 0, width - TK_Q);
+    double sum = 0, outside = 0;
+    for (int i = 0, j = 0; i < n; ++i) {
+        const int id = offset + i;
+        while (j < nq && desc[4 + 2*j] < id) { ++j; }
+        const double w = topk_weight(values[i], peak, inv_temp);
+        sum += w;
+        if (j < nq && desc[4 + 2*j] == id) { memcpy(s + TK_Q + j, values + i, sizeof(float)); }
+        else { outside += w; }
+    }
+    memcpy(s + TK_SUM, &sum, sizeof(sum));
+    memcpy(s + TK_OUT, &outside, sizeof(outside));
+}
+
+static int topk_walk(const float * values, int n, int offset, float inv_temp, const int32_t * desc, int nq,
+        const topk_reject_plan & plan) {
+    double target = plan.target;
+    int last = -1;
+    for (int i = 0, j = 0; i < n; ++i) {
+        const int id = offset + i;
+        while (j < nq && desc[4 + 2*j] < id) { ++j; }
+        const double q = j < nq && desc[4 + 2*j] == id ? topk_float(desc[5 + 2*j]) : 0;
+        const double r = topk_residual(values[i], plan.peak, inv_temp, plan.sum, q);
+        if (r > 0) {
+            last = id;
+            if (target < r) { break; }
+            target -= r;
+        }
+    }
+    return last;
+}
+
 void ggml_compute_forward_top_k_candidates(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src  = dst->src[0];
     const ggml_tensor * draw = dst->src[1];
-    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I64);
+    const int stage = ggml_get_op_params_i32(dst, 4);
     GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
     const int64_t stride = src->ne[0];
-    const int64_t k = dst->ne[0];
+    const int64_t k = dst->ne[0]/(stage == TOPK_RECORDS ? 2 : 1);
     const int64_t parts = dst->ne[1];
     const int32_t offset = ggml_get_op_params_i32(dst, 0);
     const int32_t vocab = ggml_get_op_params_i32(dst, 1);
@@ -9032,9 +9076,28 @@ void ggml_compute_forward_top_k_candidates(const ggml_compute_params * params, g
     const bool first_nan = offset == 0 && ggml_get_op_params_i32(dst, 2);
     const int64_t count = std::min(k, ncols);
     const int32_t * draw_ptr = draw ? (const int32_t *) draw->data : nullptr;
-    int32_t * tmp = count ? (int32_t *) params->wdata + (stride + CACHE_LINE_SIZE_F32)*params->ith : nullptr;
+    const int64_t sw_local = stage == TOPK_LOCAL && dst->src[3] ? TK_Q + (dst->src[3]->ne[0] - 4)/2 : 0;
+    int32_t * tmp = count && stage != TOPK_STATS && stage != TOPK_MERGE ?
+        (int32_t *) params->wdata + (std::max(stride, sw_local) + CACHE_LINE_SIZE_F32)*params->ith : nullptr;
     for (int64_t row = params->ith; row < dst->ne[2]; row += params->nth) {
+        const int64_t r = row + ggml_get_op_params_i32(dst, 3);
+        const auto * reject = dst->src[3];
+        const int32_t * desc = reject ? (const int32_t *) reject->data + r*reject->ne[0] : nullptr;
+        const float inv_temp = draw_ptr ? topk_float(draw_ptr[2*r]) : 0;
+        if (stage == TOPK_STATS) {
+            int32_t * s = (int32_t *) dst->data + row*parts*k;
+            std::fill_n(s, parts*k, 0);
+            if (desc[0] >= 0 && ncols > 0) {
+                topk_row_stats((const float *) src->data + row*stride, ncols, offset, inv_temp, desc, s, k);
+            }
+            continue;
+        }
         uint64_t * out = (uint64_t *) dst->data + row*parts*k;
+        if (stage == TOPK_MERGE) {
+            topk_merge((const uint64_t *) src->data + row*src->ne[1]*k, src->ne[1], k,
+                desc[0] >= 0 || inv_temp > 0, first_nan, out);
+            continue;
+        }
         std::fill(out, out + parts*k, uint64_t(UINT32_MAX));
         if (dst->src[2]) {
             for (int64_t p = 0; p < parts; ++p) { out[p*k + 1] = 0; }
@@ -9043,7 +9106,6 @@ void ggml_compute_forward_top_k_candidates(const ggml_compute_params * params, g
         const float * values = (const float *) src->data + row*stride;
         if (const ggml_tensor * skip = dst->src[2]) {
             const int64_t a_max = skip->ne[0];
-            const int64_t r = row + ggml_get_op_params_i32(dst, 3);
             const int32_t * ids = (const int32_t *) skip->data + r*a_max;
             std::fill_n(tmp, ncols, 0);
             auto record = [&](int32_t col) {
@@ -9070,10 +9132,31 @@ void ggml_compute_forward_top_k_candidates(const ggml_compute_params * params, g
             continue;
         }
         if (draw_ptr) {
-            float inv_temp = 0.0f;
-            memcpy(&inv_temp, draw_ptr + 2*row + 0, sizeof(inv_temp));
+            if (desc && desc[0] >= 0) {
+                const int sw = TK_Q + (reject->ne[0] - 4)/2;
+                const ggml_tensor * all = dst->src[4];
+                const int32_t * stats;
+                if (all) {
+                    stats = (const int32_t *) all->data + r*all->ne[1]*sw;
+                } else {
+                    topk_row_stats(values, ncols, offset, inv_temp, desc, tmp, sw);
+                    stats = tmp;
+                }
+                const auto plan = topk_plan(stats, sw, all ? all->ne[1] : 1, desc, inv_temp);
+                int id = plan.token;
+                if (plan.part == ggml_get_op_params_i32(dst, 5)) {
+                    id = topk_walk(values, ncols, offset, inv_temp, desc, std::min<int>(desc[1], sw - TK_Q), plan);
+                }
+                if (id >= offset && id < offset + ncols) {
+                    uint32_t bits;
+                    const float score = std::isnan(values[id - offset]) ? -INFINITY : values[id - offset];
+                    memcpy(&bits, &score, sizeof(bits));
+                    out[0] = (uint64_t(bits) << 32) | uint32_t(id);
+                }
+                continue;
+            }
             if (inv_temp > 0.0f) {
-                const uint32_t seed = (uint32_t) draw_ptr[2*row + 1];
+                const uint32_t seed = (uint32_t) draw_ptr[2*r + 1];
                 constexpr float inv2p32 = 2.3283064365386963e-10f;
                 float    best_s  = -INFINITY;
                 uint32_t best_id = UINT32_MAX;

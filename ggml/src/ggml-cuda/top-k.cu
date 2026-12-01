@@ -1,5 +1,6 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include "ggml-topk-reject.h"
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -593,6 +594,14 @@ static __device__ __forceinline__ uint32_t topk_radix_warp_incl_scan(uint32_t v,
     return v;
 }
 
+struct topk_reject_rows {
+    const int32_t * data;
+    int width;
+
+    __device__ const int32_t * row(int r) const { return data + int64_t(r)*width; }
+    __device__ bool active(int r) const { return data && row(r)[0] >= 0; }
+};
+
 // One block a segment of seg_len columns, nseg segments a row: a whole row (nseg 1), or a tile of a wide row whose k
 // best, keys and columns, a second launch selects among (CAND: src_key/src_col are that first launch's out_key/out_col).
 // A tile narrower than k pads its candidates with key 0, below every float's key, so they are never taken.
@@ -605,7 +614,7 @@ template <int ITEMS, bool CAND, bool CANONICAL = false>
 static __global__ void __launch_bounds__(TOPK_RADIX_BLOCK) topk_radix(
         const float * src, const uint32_t * src_key, const int * src_col, int * out_col, uint32_t * out_key,
         const int64_t row_stride, const int seg_len, const int nseg, const int ncols, const int k, const bool first_nan,
-        const float inv_cap, const float cap) {
+        const float inv_cap, const float cap, topk_reject_rows reject) {
     constexpr int BLOCK  = TOPK_RADIX_BLOCK;
     constexpr int NWARPS = BLOCK / WARP_SIZE;
     static_assert(NWARPS <= WARP_SIZE, "one warp scans the warps' sums");
@@ -620,6 +629,7 @@ static __global__ void __launch_bounds__(TOPK_RADIX_BLOCK) topk_radix(
     const int warp = tid / WARP_SIZE;
 
     const int     row  = blockIdx.x / nseg;
+    if (reject.active(row)) { return; }
     const int     col0 = (blockIdx.x % nseg) * seg_len;
     const int     n    = min(seg_len, ncols - col0);
     const int     kn   = min(k, n);
@@ -792,15 +802,15 @@ template <bool CAND, bool CANONICAL = false>
 static void topk_radix_launch(const int nblocks, const float * src, const uint32_t * src_key, const int * src_col,
                               int * out_col, uint32_t * out_key, const int64_t row_stride, const int seg_len,
                               const int nseg, const int ncols, const int k, cudaStream_t stream, bool first_nan = false,
-                              const float inv_cap = 0.0f, const float cap = 0.0f) {
+                              const float inv_cap = 0.0f, const float cap = 0.0f, topk_reject_rows reject = {}) {
     if (seg_len <= 4*TOPK_RADIX_BLOCK) {
-        topk_radix<4, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap);
+        topk_radix<4, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap, reject);
     } else if (seg_len <= 8*TOPK_RADIX_BLOCK) {
-        topk_radix<8, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap);
+        topk_radix<8, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap, reject);
     } else if (seg_len <= 16*TOPK_RADIX_BLOCK) {
-        topk_radix<16, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap);
+        topk_radix<16, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap, reject);
     } else {
-        topk_radix<0, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap);
+        topk_radix<0, CAND, CANONICAL><<<nblocks, TOPK_RADIX_BLOCK, 0, stream>>>(src, src_key, src_col, out_col, out_key, row_stride, seg_len, nseg, ncols, k, first_nan, inv_cap, cap, reject);
     }
 }
 
@@ -842,12 +852,13 @@ static bool ggml_cuda_top_k_radix(ggml_cuda_pool & pool, const float * src, int 
 
 static __global__ void topk_pack_candidates(const float * src, const int * ids, uint64_t * dst,
         const int ncols, const int k, const int count, const int parts, const int offset, const int64_t total,
-        const float inv_cap, const float cap) {
+        const float inv_cap, const float cap, topk_reject_rows reject) {
     const int64_t i = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
     if (i >= total) { return; }
     const int candidate = i % k;
     const int part = (i / k) % parts;
     const int64_t row = i / (int64_t(k)*parts);
+    if (reject.active(row)) { return; }
     uint64_t record = UINT32_MAX;
     if (part == 0 && candidate < count) {
         const int id = ids[row*count + candidate];
@@ -863,13 +874,13 @@ template <bool only_sampled, bool sparse = false>
 static __global__ void topk_gumbel_max_kernel(
         const float * __restrict__ src, const int32_t * __restrict__ draw, uint64_t * __restrict__ dst,
         const int stride, const int ncols, const int k, const int parts, const int offset, const bool first_nan,
-        const float inv_cap, const float cap, const int32_t * skips = nullptr) {
+        const float inv_cap, const float cap, const int32_t * skips = nullptr, topk_reject_rows reject = {}) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
 
     const float    inv_temp = draw ? __int_as_float(draw[2*row + 0]) : 0.0f;
     const uint32_t seed     = draw ? (uint32_t) draw[2*row + 1] : 0u;
-    if (only_sampled && !(inv_temp > 0.0f)) {
+    if (reject.active(row) || (only_sampled && !(inv_temp > 0.0f))) {
         return;
     }
 
@@ -1055,25 +1066,321 @@ static __global__ void topk_gumbel_max_kernel(
     }
 }
 
+static constexpr int TOPK_REJECT_TILE = 256;
+
+struct topk_reject_tile {
+    float peak;
+    double sum, outside;
+};
+
+static __device__ int topk_q_begin(const int32_t * q, int nq, int id) {
+    int lo = 0;
+    while (lo < nq) {
+        const int mid = lo + (nq - lo)/2;
+        if (q[2*mid] < id) { lo = mid + 1; } else { nq = mid; }
+    }
+    return lo;
+}
+
+static __device__ double topk_sum(double x, double * warps) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    for (int d = WARP_SIZE/2; d; d >>= 1) { x += __shfl_xor_sync(0xffffffffu, x, d); }
+    if (!lane) { warps[threadIdx.x/WARP_SIZE] = x; }
+    __syncthreads();
+    x = lane < TOPK_REJECT_TILE/WARP_SIZE ? warps[lane] : 0;
+    for (int d = TOPK_REJECT_TILE/WARP_SIZE/2; d; d >>= 1) { x += __shfl_xor_sync(0xffffffffu, x, d); }
+    return __shfl_sync(0xffffffffu, x, 0);
+}
+
+static __global__ void topk_plan_rows(const int32_t * stats, int sw, int parts, const int32_t * draws,
+        topk_reject_rows reject, topk_reject_plan * plans, int nrows) {
+    const int row = blockIdx.x*blockDim.x + threadIdx.x;
+    if (row < nrows && reject.active(row)) {
+        plans[row] = topk_plan(stats + int64_t(row)*sw*parts, sw, parts, reject.row(row), __int_as_float(draws[2*int64_t(row)]));
+    }
+}
+
+// Keep the off-q sum separately. Subtracting near-unit q support from the row sum can erase the entire residual.
+static __global__ void topk_reject_stats(const float * values, int stride, int ncols, const int32_t * draws,
+        topk_reject_rows reject, topk_reject_tile * tiles, int ntiles, int offset, float inv_cap, float cap, const topk_reject_plan * plans, int part) {
+    const int row = blockIdx.x / ntiles;
+    if (!reject.active(row) || (plans && plans[row].part != part)) { return; }
+    const int id = int(blockIdx.x % ntiles)*TOPK_REJECT_TILE + threadIdx.x;
+    const int32_t * desc = reject.row(row);
+    const int nq = min(max(0, desc[1]), (reject.width - 4)/2);
+    const int32_t * q = desc + 4;
+    const float z = id < ncols ? topk_apply_softcap(values[int64_t(row)*stride + id], inv_cap, cap) : -INFINITY;
+    __shared__ float peaks[TOPK_REJECT_TILE/WARP_SIZE];
+    __shared__ double sums[TOPK_REJECT_TILE/WARP_SIZE], off[TOPK_REJECT_TILE/WARP_SIZE];
+    const int gid = id < ncols ? offset + id : INT_MAX;
+    const int j = topk_q_begin(q, nq, gid);
+    const bool in_q = j < nq && q[2*j] == gid;
+    const float inv_temp = __int_as_float(draws[2*int64_t(row)]);
+    if (plans) {
+        const double qi = in_q ? __int_as_float(q[2*j + 1]) : 0;
+        const double r = topk_residual(z, plans[row].peak, inv_temp, plans[row].sum, qi);
+        const double mass = topk_sum(r, sums);
+        if (!threadIdx.x) { tiles[blockIdx.x].outside = mass; }
+        return;
+    }
+    const float peak = block_reduce<block_reduce_method::MAX, TOPK_REJECT_TILE>(isnan(z) ? -INFINITY : z, peaks);
+    const double w = topk_weight(z, peak, inv_temp);
+    const double sum = topk_sum(w, sums);
+    const double outside = topk_sum(in_q ? 0 : w, off);
+    if (!threadIdx.x) { tiles[blockIdx.x] = {peak, sum, outside}; }
+}
+
+static __global__ void topk_save_stats(const float * values, int stride, int ncols, const int32_t * draws,
+        topk_reject_rows reject, const topk_reject_tile * tiles, int ntiles, int offset, int32_t * stats, int sw,
+        int parts, float inv_cap, float cap) {
+    const int row = blockIdx.x;
+    if (!reject.active(row)) { return; }
+    const int tid = threadIdx.x;
+    tiles += int64_t(row)*ntiles;
+    values += int64_t(row)*stride;
+    stats += int64_t(row)*sw*parts;
+    __shared__ float peaks[TOPK_REJECT_TILE/WARP_SIZE];
+    __shared__ double sums[TOPK_REJECT_TILE/WARP_SIZE], off[TOPK_REJECT_TILE/WARP_SIZE];
+    float peak = -INFINITY;
+    for (int b = tid; b < ntiles; b += blockDim.x) { peak = fmaxf(peak, tiles[b].peak); }
+    peak = block_reduce<block_reduce_method::MAX, TOPK_REJECT_TILE>(peak, peaks);
+    const float inv_temp = __int_as_float(draws[2*int64_t(row)]);
+    double sum = 0, outside = 0;
+    __shared__ int best_tile, best_id;
+    if (!tid) { best_tile = ntiles; best_id = ncols; }
+    __syncthreads();
+    int first = ntiles;
+    for (int b = tid; b < ntiles; b += blockDim.x) {
+        const double scale = topk_weight(tiles[b].peak, peak, inv_temp);
+        sum += scale*tiles[b].sum;
+        outside += scale*tiles[b].outside;
+        if (tiles[b].peak == peak) { first = min(first, b); }
+    }
+    atomicMin(&best_tile, first);
+    sum = topk_sum(sum, sums);
+    outside = topk_sum(outside, off);
+    const int id = best_tile*TOPK_REJECT_TILE + tid;
+    if (id < ncols && topk_apply_softcap(values[id], inv_cap, cap) == peak) { atomicMin(&best_id, id); }
+    __syncthreads();
+    if (!tid) {
+        stats[TK_BEGIN] = offset;
+        stats[TK_END] = offset + ncols;
+        stats[TK_PEAK] = __float_as_int(peak);
+        stats[TK_BEST] = offset + (best_id < ncols ? best_id : 0);
+        memcpy(stats + TK_SUM, &sum, sizeof(sum));
+        memcpy(stats + TK_OUT, &outside, sizeof(outside));
+    }
+    const int32_t * desc = reject.row(row);
+    const int nq = min(desc[1], sw - TK_Q);
+    for (int j = tid; j < nq; j += blockDim.x) {
+        const int gid = desc[4 + 2*j];
+        if (gid >= offset && gid < offset + ncols) {
+            stats[TK_Q + j] = __float_as_int(topk_apply_softcap(values[gid - offset], inv_cap, cap));
+        }
+    }
+}
+
+static __global__ void topk_merge_rows(const uint64_t * src, int parts, int k, uint64_t * dst,
+        const int32_t * draws, topk_reject_rows reject, bool first_nan, int nrows) {
+    const int r = blockIdx.x*blockDim.x + threadIdx.x;
+    if (r < nrows) {
+        topk_merge(src + int64_t(r)*parts*k, parts, k, reject.active(r) || __int_as_float(draws[2*int64_t(r)]) > 0,
+            first_nan, dst + int64_t(r)*k);
+    }
+}
+
+static __global__ void topk_reject_draw(const float * values, int stride, int ncols, const int32_t * draws,
+        topk_reject_rows reject, topk_reject_tile * tiles, int ntiles, uint64_t * output, int64_t width,
+        float inv_cap, float cap, int offset, const topk_reject_plan * plans, int part) {
+    const int row = blockIdx.x;
+    if (!reject.active(row)) { return; }
+    const int tid = threadIdx.x;
+    tiles += int64_t(row)*ntiles;
+    values += int64_t(row)*stride;
+    output += int64_t(row)*width;
+    for (int64_t i = tid + 1; i < width; i += blockDim.x) { output[i] = UINT32_MAX; }
+
+    const int32_t * desc = reject.row(row);
+    const int draft = desc[0];
+    const int nq = min(max(0, desc[1]), (reject.width - 4)/2);
+    const int32_t * q = desc + 4;
+    const float inv_temp = __int_as_float(draws[2*int64_t(row)]);
+    auto logit = [&](int id) { return topk_apply_softcap(values[id], inv_cap, cap); };
+    auto emit = [&](int id) {
+        const float z = logit(id);
+        output[0] = (uint64_t(__float_as_uint(isnan(z) ? -INFINITY : z)) << 32) | uint32_t(offset + id);
+    };
+
+    __shared__ float peaks[TOPK_REJECT_TILE/WARP_SIZE];
+    __shared__ double sums[TOPK_REJECT_TILE/WARP_SIZE];
+    float peak = -INFINITY;
+    double sum = 0;
+    if (plans) {
+        const auto & plan = plans[row];
+        if (plan.part != part) {
+            if (!tid) {
+                if (plan.token >= offset && plan.token < offset + ncols) { emit(plan.token - offset); }
+                else { output[0] = UINT32_MAX; }
+            }
+            return;
+        }
+        peak = plan.peak;
+        sum = plan.sum;
+    } else {
+        for (int b = tid; b < ntiles; b += blockDim.x) { peak = fmaxf(peak, tiles[b].peak); }
+        peak = block_reduce<block_reduce_method::MAX, TOPK_REJECT_TILE>(peak, peaks);
+        if (peak == -INFINITY) {
+            if (!tid) { emit(0); }
+            return;
+        }
+        for (int b = tid; b < ntiles; b += blockDim.x) { sum += tiles[b].sum*topk_weight(tiles[b].peak, peak, inv_temp); }
+        sum = topk_sum(sum, sums);
+
+        const int jx = topk_q_begin(q, nq, draft);
+        if (draft < ncols && jx < nq && q[2*jx] == draft) {
+            const double qx = __int_as_float(q[2*jx + 1]);
+            const double px = topk_weight(logit(draft), peak, inv_temp)/sum;
+            if (qx > 0 && (px >= qx || double(__int_as_float(desc[2]))*qx < px)) {
+                if (!tid) { emit(draft); }
+                return;
+            }
+        }
+
+        for (int b = tid; b < ntiles; b += blockDim.x) {
+            const int start = b*TOPK_REJECT_TILE;
+            double r = tiles[b].outside*topk_weight(tiles[b].peak, peak, inv_temp);
+            for (int j = topk_q_begin(q, nq, offset + start); j < nq; ++j) {
+                const int id = q[2*j] - offset;
+                if (id >= ncols || id - start >= TOPK_REJECT_TILE) { break; }
+                r += topk_residual(logit(id), peak, inv_temp, sum, __int_as_float(q[2*j + 1]));
+            }
+            tiles[b].outside = r;
+        }
+        __syncthreads();
+    }
+    __shared__ int selected;
+    __shared__ double within;
+    if (!tid) {
+        double total = 0;
+        if (!plans) { for (int b = 0; b < ntiles; ++b) { total += tiles[b].outside; } }
+        const float u = __int_as_float(desc[3]);
+        double target = plans ? plans[row].target : (u >= 1 ? INFINITY : u*total);
+        selected = -1;
+        for (int b = 0; b < ntiles; ++b) {
+            const double mass = tiles[b].outside;
+            if (mass > 0) {
+                selected = b;
+                within = target;
+                if (target < mass) { break; }
+                target -= mass;
+            }
+        }
+        // An empty residual cannot reject a valid proposal. Use the first peak for a missing proposal.
+        if (selected < 0) {
+            if (!plans) {
+                for (int b = 0; b < ntiles; ++b) {
+                    if (tiles[b].peak == peak) { selected = b; break; }
+                }
+            }
+            within = -1;
+        }
+    }
+    __syncthreads();
+    if (selected < 0) {
+        // A shard total may round up when every tile residual underflows. Choose its highest eligible logit.
+        float best = -INFINITY;
+        for (int64_t i = tid; i < ncols; i += blockDim.x) { best = fmaxf(best, logit(i)); }
+        best = block_reduce<block_reduce_method::MAX, TOPK_REJECT_TILE>(best, peaks);
+        __shared__ int best_id;
+        if (!tid) { best_id = ncols; }
+        __syncthreads();
+        for (int64_t i = tid; i < ncols; i += blockDim.x) {
+            if (logit(i) == best) { atomicMin(&best_id, int(i)); break; }
+        }
+        __syncthreads();
+        if (!tid) { emit(best_id < ncols ? best_id : 0); }
+        return;
+    }
+    const int id = selected*TOPK_REJECT_TILE + tid;
+    const int gid = id < ncols ? offset + id : INT_MAX;
+    const int j = topk_q_begin(q, nq, gid);
+    const double qi = j < nq && q[2*j] == gid ? __int_as_float(q[2*j + 1]) : 0;
+    __shared__ double residual[TOPK_REJECT_TILE];
+    const float z = id < ncols ? logit(id) : -INFINITY;
+    residual[tid] = within < 0 ? double(z == peak) : topk_residual(z, peak, inv_temp, sum, qi);
+    __syncthreads();
+    if (!tid) {
+        double target = within;
+        int chosen = 0;
+        for (int i = 0; i < TOPK_REJECT_TILE; ++i) {
+            if (residual[i] > 0) {
+                chosen = i;
+                if (target < residual[i]) { break; }
+                target -= residual[i];
+            }
+        }
+        emit(selected*TOPK_REJECT_TILE + chosen);
+    }
+}
+
 void ggml_cuda_op_top_k_candidates(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * src_override, float softcap, float input_scale) {
     const ggml_tensor * src  = src_override ? src_override : dst->src[0];
     const ggml_tensor * draw = dst->src[1];
-    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I64);
+    const int stage = ggml_get_op_params_i32(dst, 4);
     GGML_ASSERT(ggml_is_contiguous(src) && ggml_is_contiguous(dst));
     const int stride = src->ne[0];
     const int offset = ggml_get_op_params_i32(dst, 0);
     const int vocab = ggml_get_op_params_i32(dst, 1);
     const int ncols = vocab ? std::clamp(vocab - offset, 0, stride) : stride;
     const bool first_nan = offset == 0 && ggml_get_op_params_i32(dst, 2);
-    const float inv_cap = softcap != 0.0f ? 1.0f / softcap : 0.0f;
+    const float inv_cap = input_scale;
     const int nrows = dst->ne[2];
-    const int k = dst->ne[0];
+    const int k = dst->ne[0]/(stage == TOPK_RECORDS ? 2 : 1);
     const int count = std::min(k, ncols);
     const float * values = (const float *) src->data;
     cudaStream_t stream = ctx.stream();
+    if (nrows == 0) { return; }
+    const int row0 = ggml_get_op_params_i32(dst, 3);
+    const int32_t * draws = draw ? (const int32_t *) draw->data + 2*int64_t(row0) : nullptr;
+    topk_reject_rows reject = {};
+    if (const ggml_tensor * desc = dst->src[3]) {
+        reject = { (const int32_t *) desc->data + row0*desc->ne[0], int(desc->ne[0]) };
+        if (stage == TOPK_MERGE) {
+            topk_merge_rows<<<(nrows + 127)/128, 128, 0, stream>>>((const uint64_t *) src->data, src->ne[1],
+                k, (uint64_t *) dst->data, draws, reject, first_nan, nrows);
+            return;
+        }
+        if (stage == TOPK_STATS) {
+            CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+            if (!ncols) { return; }
+        }
+        if (ncols > 0) {
+            const int ntiles = 1 + (ncols - 1)/TOPK_REJECT_TILE;
+            const auto * all = dst->src[4];
+            const int32_t * stats = all ? (const int32_t *) all->data + row0*all->ne[0]*all->ne[1] : nullptr;
+            const int part = ggml_get_op_params_i32(dst, 5);
+            ggml_cuda_pool_alloc<topk_reject_plan> plans(ctx.pool());
+            if (all) {
+                plans.alloc(nrows);
+                topk_plan_rows<<<(nrows + 127)/128, 128, 0, stream>>>(stats, all->ne[0], all->ne[1], draws, reject, plans.get(), nrows);
+            }
+            ggml_cuda_pool_alloc<topk_reject_tile> tiles(ctx.pool(), size_t(nrows)*ntiles);
+            topk_reject_stats<<<int64_t(ntiles)*nrows, TOPK_REJECT_TILE, 0, stream>>>(
+                values, stride, ncols, draws, reject, tiles.get(), ntiles, offset, inv_cap, softcap, plans.get(), part);
+            if (stage == TOPK_STATS) {
+                topk_save_stats<<<nrows, TOPK_REJECT_TILE, 0, stream>>>(values, stride, ncols, draws, reject, tiles.get(),
+                    ntiles, offset, (int32_t *) dst->data, dst->ne[0], dst->ne[1], inv_cap, softcap);
+                return;
+            }
+            topk_reject_draw<<<nrows, TOPK_REJECT_TILE, 0, stream>>>(
+                values, stride, ncols, draws, reject, tiles.get(), ntiles, (uint64_t *) dst->data,
+                int64_t(k)*dst->ne[1], inv_cap, softcap, offset, plans.get(), part);
+        } else {
+            reject = {}; // ordinary empty-row padding
+        }
+    }
     if (const ggml_tensor * skip = dst->src[2]) {
-        if (nrows == 0) { return; }
         const int32_t * ids = (const int32_t *) skip->data + int64_t(ggml_get_op_params_i32(dst, 3))*skip->ne[0];
         const size_t shared = sizeof(uint32_t)*((std::min(ncols, TOPK_SKIP_TILE) + 31)/32);
         topk_gumbel_max_kernel<false, true><<<nrows, 256, shared, stream>>>(
@@ -1082,15 +1389,15 @@ void ggml_cuda_op_top_k_candidates(ggml_backend_cuda_context & ctx, ggml_tensor 
     }
     if (k == 1 && nrows > 0) {
         topk_gumbel_max_kernel<false><<<nrows, 256, 0, stream>>>(
-            values, draw ? (const int32_t *) draw->data : nullptr, (uint64_t *) dst->data,
-            stride, ncols, k, dst->ne[1], offset, first_nan, inv_cap, softcap);
+            values, draws, (uint64_t *) dst->data,
+            stride, ncols, k, dst->ne[1], offset, first_nan, inv_cap, softcap, nullptr, reject);
         return;
     }
     ggml_cuda_pool_alloc<int> ids(ctx.pool(), std::max(size_t(1), size_t(nrows)*count));
     if (count > 0 && nrows > 0) {
         if (ncols <= 16*TOPK_RADIX_BLOCK || 2*int64_t(count) > TOPK_RADIX_TILE) {
             topk_radix_launch<false, true>(nrows, values, nullptr, nullptr, ids.get(), nullptr,
-                                          stride, ncols, 1, ncols, count, stream, first_nan, inv_cap, softcap);
+                                          stride, ncols, 1, ncols, count, stream, first_nan, inv_cap, softcap, reject);
         } else {
             const int tile = TOPK_RADIX_TILE;
             const int ntiles = (ncols + tile - 1) / tile;
@@ -1098,20 +1405,20 @@ void ggml_cuda_op_top_k_candidates(ggml_backend_cuda_context & ctx, ggml_tensor 
             ggml_cuda_pool_alloc<uint32_t> keys(ctx.pool(), size_t(nrows)*ncand);
             ggml_cuda_pool_alloc<int> cols(ctx.pool(), size_t(nrows)*ncand);
             topk_radix_launch<false, true>(nrows*ntiles, values, nullptr, nullptr, cols.get(), keys.get(),
-                                          stride, tile, ntiles, ncols, count, stream, first_nan, inv_cap, softcap);
+                                          stride, tile, ntiles, ncols, count, stream, first_nan, inv_cap, softcap, reject);
             topk_radix_launch<true>(nrows, nullptr, keys.get(), cols.get(), ids.get(), nullptr,
-                                   ncand, ncand, 1, ncand, count, stream);
+                                   ncand, ncand, 1, ncand, count, stream, false, 0, 0, reject);
         }
     }
-    const int64_t total = ggml_nelements(dst);
+    const int64_t total = int64_t(nrows)*dst->ne[1]*k;
     if (total > 0) {
         topk_pack_candidates<<<(total + 255)/256, 256, 0, stream>>>(values, ids.get(), (uint64_t *) dst->data,
-            stride, k, count, dst->ne[1], offset, total, inv_cap, softcap);
+            stride, k, count, dst->ne[1], offset, total, inv_cap, softcap, reject);
     }
     if (draw != nullptr && nrows > 0) {
         topk_gumbel_max_kernel<true><<<nrows, 256, 0, stream>>>(
-            values, (const int32_t *) draw->data, (uint64_t *) dst->data,
-            stride, ncols, k, dst->ne[1], offset, first_nan, inv_cap, softcap);
+            values, draws, (uint64_t *) dst->data,
+            stride, ncols, k, dst->ne[1], offset, first_nan, inv_cap, softcap, nullptr, reject);
     }
 }
 

@@ -2836,7 +2836,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 const llama_vocab * vocab_tgt = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
                 for (int32_t j = 0; j < checked; ++j) {
                     if (llama_vocab_is_eog(vocab_tgt, result[j])) {
-                        checked = j;
+                        checked = j + (samples(dp) ? 1 : 0);
                         break;
                     }
                 }
@@ -5758,7 +5758,7 @@ void common_speculative_sample_and_accept_rows(
     GGML_ASSERT(seq.rows.size() >= n_check + 1 && "a sequence needs one row more than it checks");
     if (n_check == seq.draft->size()) {
         seq.accepted = seq.draft_q ?
-            common_sampler_sample_and_accept_n_rejection(seq.smpl, vocab, seq.rows.data(), *seq.draft, *seq.draft_q, false, token_only) :
+            common_sampler_sample_and_accept_n_rejection(seq.smpl, vocab, seq.rows.data(), *seq.draft, *seq.draft_q, false, token_only, on_sample) :
             common_sampler_sample_and_accept_n(seq.smpl, vocab, seq.rows.data(), *seq.draft, false, on_sample, token_only);
         return;
     }
@@ -5766,7 +5766,7 @@ void common_speculative_sample_and_accept_rows(
     const llama_tokens draft(seq.draft->begin(), seq.draft->begin() + n_check);
     if (seq.draft_q) {
         const std::vector<std::vector<llama_token_data>> draft_q(seq.draft_q->begin(), seq.draft_q->begin() + n_check);
-        seq.accepted = common_sampler_sample_and_accept_n_rejection(seq.smpl, vocab, seq.rows.data(), draft, draft_q, false, token_only);
+        seq.accepted = common_sampler_sample_and_accept_n_rejection(seq.smpl, vocab, seq.rows.data(), draft, draft_q, false, token_only, on_sample);
     } else {
         seq.accepted = common_sampler_sample_and_accept_n(seq.smpl, vocab, seq.rows.data(), draft, false, on_sample, token_only);
     }

@@ -617,7 +617,7 @@ static void test_multi_ubatch_temp_sample_independent_draws(const char * model_p
     llama_model * model = llama_model_load_from_file(model_path, mparams);
     GGML_ASSERT(model != nullptr);
 
-    auto run_eval = [&](uint32_t n_ubatch, uint32_t seed) {
+    auto run_eval = [&](uint32_t n_ubatch, uint32_t seed, bool reject = false) {
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = 64;
         cparams.n_batch = 16;
@@ -632,15 +632,42 @@ static void test_multi_ubatch_temp_sample_independent_draws(const char * model_p
         common_batch b(ctx);
         for (int i = 0; i < 8; ++i) {
             b.add(5 + (i % 4), i, 0, true);
+            if (reject && i < 7) {
+                llama_token_data q = { 8 + i, 0.0f, 1.0f };
+                llama_set_seq_reject_row(ctx, 0, i, q.id, &q, 1, i % 2 ? 0.999999f : 0.0f, 0.37f);
+            }
         }
         GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
 
         std::vector<llama_token> toks(8, LLAMA_TOKEN_NULL);
         for (int i = 0; i < 8; ++i) {
-            GGML_ASSERT(llama_get_sampling_row_route_ith(ctx, i) == LLAMA_SAMPLING_ROW_SAMPLE);
+            GGML_ASSERT(llama_get_sampling_row_route_ith(ctx, i) == (reject && i < 7 ? LLAMA_SAMPLING_ROW_REJECT : LLAMA_SAMPLING_ROW_SAMPLE));
             const auto row = llama_get_sampling_row_ith(ctx, i);
             GGML_ASSERT(row.token != LLAMA_TOKEN_NULL);
+            if (reject && i < 7) {
+                GGML_ASSERT(row.rejection_decided && (row.token == 8 + i) == (i % 2 == 0));
+            } else {
+                GGML_ASSERT(!row.rejection_decided);
+            }
             toks[i] = row.token;
+        }
+        if (reject) {
+            for (bool clear : {false, true}) {
+                llama_memory_clear(llama_get_memory(ctx), true);
+                llama_set_seq_sample_seed(ctx, 0, seed);
+                if (!clear) {
+                    for (int i = 0; i < 7; ++i) {
+                        llama_token_data q = { 28 + i, 0.0f, 1.0f };
+                        llama_set_seq_reject_row(ctx, 0, i, q.id, &q, 1, 0.0f, 0.77f);
+                    }
+                }
+                GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+                for (int i = 0; i < 7; ++i) {
+                    const auto row = llama_get_sampling_row_ith(ctx, i);
+                    GGML_ASSERT(row.rejection_decided == !clear);
+                    GGML_ASSERT(clear || row.token == 28 + i);
+                }
+            }
         }
         llama_free(ctx);
         return toks;
@@ -651,6 +678,7 @@ static void test_multi_ubatch_temp_sample_independent_draws(const char * model_p
     const auto split_a  = run_eval(2, 12345u);
     const auto split_a2 = run_eval(2, 12345u);
     const auto split_b  = run_eval(2, 54321u);
+    GGML_ASSERT(run_eval(2, 7, true) == run_eval(8, 7, true));
     GGML_ASSERT(split_a == single_a);
     GGML_ASSERT(split_a == split_a2);
     GGML_ASSERT(split_a != split_b);

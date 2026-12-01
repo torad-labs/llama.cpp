@@ -112,6 +112,48 @@ static void test_what_a_sequence_keeps() {
         assert(common_sampler_last(seqs[i].smpl.get()) == kept[i].back());
     }
 
+    // Device verdicts have already drawn from p - q. Do not verify a second time from a one-token row.
+    {
+        auto smpl = sampler(17);
+        const llama_tokens draft = { a, b, c };
+        const std::vector<std::vector<llama_token_data>> q = { {{a, 0, 1}}, {{b, 0, 1}}, {{c, 0, 1}} };
+        common_speculative_verify seq;
+        seq.smpl = smpl.get();
+        seq.draft = &draft;
+        seq.draft_q = &q;
+        for (llama_token t : { a, x, c, d }) {
+            llama_sampling_row row = {};
+            row.token = t;
+            row.rejection_decided = t != d;
+            seq.rows.push_back(row);
+        }
+        common_speculative_sample_and_accept_rows(g_vocab, seq, true);
+        assert(seq.accepted == llama_tokens({a, x}));
+        assert(common_sampler_last(smpl.get()) == x);
+    }
+
+    // An enabled EOG is a proposal like any other, and its acceptance is the last emitted token.
+    {
+        auto smpl = sampler(97);
+        const llama_tokens draft = {end};
+        const std::vector<std::vector<llama_token_data>> q = {{{end, 0, 0.5f}, {a, 0, 0.5f}}};
+        auto logits = row_end;
+        logits[a] = logits[end];
+        common_speculative_verify seq;
+        seq.smpl = smpl.get();
+        seq.draft = &draft;
+        seq.draft_q = &q;
+        seq.rows = {row_of(logits), row_of(row_x)};
+        size_t callbacks = 0;
+        common_speculative_sample_and_accept_rows(g_vocab, seq, false, [&](size_t i, llama_token tok) {
+            assert(i == 0 && tok == end);
+            const auto * p = common_sampler_get_candidates(seq.smpl, true);
+            assert(p->size >= 2 && p->data[0].p == 0.5f && p->data[1].p == 0.5f);
+            ++callbacks;
+        });
+        assert(seq.accepted == llama_tokens({end}) && callbacks == 1);
+    }
+
     // by rejection too, no more than the request may still emit: a draft proposed with certainty the target agrees with
     for (const int32_t n_remaining : {2, 1, -1}) {
         const llama_tokens draft = {a, b, c};

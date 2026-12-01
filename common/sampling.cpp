@@ -887,6 +887,10 @@ float common_sampler_pure_temp(const struct common_sampler * gsmpl) {
     return gsmpl && !top_k_prefilter_legacy() ? gsmpl->pure_temp : 0.0f;
 }
 
+std::mt19937 & common_sampler_rng(struct common_sampler * gsmpl) {
+    return gsmpl->rng;
+}
+
 uint32_t common_sampler_next_seed(struct common_sampler * gsmpl) {
     return gsmpl ? gsmpl->rng() : 0u;
 }
@@ -1306,7 +1310,7 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 template <typename row_fn>
 static std::vector<llama_token> sample_and_accept_n_rejection(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const row_fn & row, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
-        bool grammar_first, bool token_only) {
+        bool grammar_first, bool token_only, const std::function<void(size_t, llama_token)> & on_sample) {
     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
 
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
@@ -1337,21 +1341,37 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
                 "through each row's candidates (the vector pass takes a chain of a logit bias, a temperature and dist on a CPU with AVX2 and FMA)");
     }
 
+    auto emit = [&](size_t i, llama_token id) {
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        if (on_sample) {
+            on_sample(i, id);
+        }
+    };
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const auto & q = draft_q[i];
 
         const llama_sampling_row r = row(i);
-        if (chain_one_pass && !q.empty() && one_pass(r)) {
+        if (r.rejection_decided) {
+            GGML_ASSERT(!on_sample && r.token != LLAMA_TOKEN_NULL);
+            gsmpl->cur_p = { nullptr, 0, -1, true };
+            emit(i, r.token);
+            if (r.token != draft[i] || llama_vocab_is_eog(vocab, r.token)) {
+                break;
+            }
+            continue;
+        }
+        if (!on_sample && chain_one_pass && !q.empty() && one_pass(r)) {
             const double u_accept   = uni(gsmpl->rng);
             const double u_residual = uni(gsmpl->rng);
             const llama_token id = llama_sampler_chain_reject_row(gsmpl->chain, r.logits, n_vocab, draft[i], q.data(), q.size(),
                     u_accept, u_residual);
             // no candidates were built for this row
             gsmpl->cur_p = { nullptr, 0, -1, true };
-            common_sampler_accept(gsmpl, id, true);
-            result.push_back(id);
-            if (id == draft[i]) {
+            emit(i, id);
+            if (id == draft[i] && !llama_vocab_is_eog(vocab, id)) {
                 continue;
             }
             break;
@@ -1400,8 +1420,10 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
         }
 
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
-            common_sampler_accept(gsmpl, draft[i], true);
-            result.push_back(draft[i]);
+            emit(i, draft[i]);
+            if (llama_vocab_is_eog(vocab, draft[i])) {
+                break;
+            }
             continue;
         }
 
@@ -1441,18 +1463,14 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
             }
         }
 
-        common_sampler_accept(gsmpl, id, true);
-        result.push_back(id);
-
+        emit(i, id);
         break;
     }
 
     if (i == draft.size()) {
         const llama_token id = common_sampler_sample(gsmpl, vocab, row(i), grammar_first, token_only);
 
-        common_sampler_accept(gsmpl, id, true);
-
-        result.push_back(id);
+        emit(i, id);
     }
 
     return result;
@@ -1463,16 +1481,16 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     const auto row = [&](size_t i) {
         return llama_get_sampling_row_ith(ctx, idxs[i]);
     };
-    return sample_and_accept_n_rejection(gsmpl, llama_model_get_vocab(llama_get_model(ctx)), row, draft, draft_q, grammar_first, false);
+    return sample_and_accept_n_rejection(gsmpl, llama_model_get_vocab(llama_get_model(ctx)), row, draft, draft_q, grammar_first, false, nullptr);
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const struct llama_sampling_row * rows, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
-        bool grammar_first, bool token_only) {
+        bool grammar_first, bool token_only, const std::function<void(size_t, llama_token)> & on_sample) {
     const auto row = [&](size_t i) {
         return rows[i];
     };
-    return sample_and_accept_n_rejection(gsmpl, vocab, row, draft, draft_q, grammar_first, token_only);
+    return sample_and_accept_n_rejection(gsmpl, vocab, row, draft, draft_q, grammar_first, token_only && !on_sample, on_sample);
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {

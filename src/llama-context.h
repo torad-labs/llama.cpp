@@ -407,6 +407,8 @@ public:
     void set_output_skip(int32_t n);
     void set_seq_greedy_skip(llama_seq_id seq_id, const llama_token * ids, int32_t n_ids);
     bool set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_t seed);
+    bool supports_seq_temp_reject() const;
+    void set_seq_reject_row(llama_seq_id seq_id, llama_pos pos, llama_token draft, const llama_token_data * q, size_t n_q, float u_accept, float u_residual);
     void set_seq_sample_seed(llama_seq_id seq_id, uint32_t seed);
 
     // the MTP store (llama-ext.h): this context is the target, head its MTP head
@@ -574,7 +576,7 @@ private:
     // output rows as their largest logits (llama_set_output_candidates): a decode reads the records
     // ggml_top_k_candidates packed for a row, and the row's first reader cuts them to the k largest
     struct candidates_info {
-        enum : uint8_t { ROW_WHOLE, ROW_RECORDS, ROW_DRAFT_RECORDS, ROW_GREEDY_RECORDS, ROW_SKIP_RECORDS, ROW_SAMPLE_RECORDS, ROW_DSPARK_DRAW, ROW_CUT, ROW_CUT_GREEDY, ROW_CUT_SKIP, ROW_CUT_SAMPLE };
+        enum : uint8_t { ROW_WHOLE, ROW_RECORDS, ROW_DRAFT_RECORDS, ROW_GREEDY_RECORDS, ROW_SKIP_RECORDS, ROW_SAMPLE_RECORDS, ROW_DSPARK_DRAW, ROW_CUT, ROW_CUT_GREEDY, ROW_CUT_SKIP, ROW_CUT_SAMPLE, ROW_REJECT_RECORDS, ROW_CUT_REJECT };
         enum seq_mode : uint8_t { SEQ_TOP_K, SEQ_GREEDY, SEQ_GREEDY_TOP_K, SEQ_TEMP_SAMPLE };
 
         buffer_view<int64_t>     records = {nullptr, 0}; // [n_outputs][n_record]
