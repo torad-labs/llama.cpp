@@ -1295,6 +1295,9 @@ protected:
             const llama_pos * /*positions*/,
             llama_step_id     /*feed_step*/) {}
 
+    // True when store_context_features stays on ctx_dft's stream and needs no host wait before draft.
+    virtual bool can_defer_feed_retire() const { return false; }
+
     // Immutable pending feed span: owns frozen positions and a device handoff lease until settle().
     struct feed_span {
         llama_seq_id               seq_id    = -1;
@@ -1305,16 +1308,63 @@ protected:
         llama_device_handoff_lease dev_lease;
     };
     std::vector<feed_span> feed_pending;
+    std::vector<llama_seq_id> feed_retire_seqs;
     llama_step_future feed_future;
     llama_device_handoff_lease feed_source;
 
-public:
-    void settle(spec_settle_trigger why) override {
+    bool retire_feed() {
+        if (!feed_future.valid()) {
+            feed_source.release();
+            feed_retire_seqs.clear();
+            return true;
+        }
+        llama_host_output_lease host;
+        auto err = LLAMA_STEP_ERR_NONE;
+        if (feed_future.is_no_host()) {
+            err = feed_future.await_compute();
+        } else {
+            auto ready = feed_future.await_host();
+            if (ready) {
+                host = std::move(ready).value();
+            } else {
+                err = ready.error();
+            }
+        }
+        feed_source.release();
+        feed_future.discard();
+        if (err != LLAMA_STEP_ERR_NONE) {
+            LOG_WRN("%s: async draft feed failed (%s); resetting %zu sequences\n",
+                    __func__, llama_step_error_name(err), feed_retire_seqs.size());
+            for (const llama_seq_id seq_id : feed_retire_seqs) {
+                reset_feed(seq_id);
+            }
+            feed_retire_seqs.clear();
+            return false;
+        }
+        feed_retire_seqs.clear();
+        return true;
+    }
+
+    void settle_impl(spec_settle_trigger why, bool allow_defer) {
         if (feed_pending.empty()) {
+            if (!allow_defer) {
+                retire_feed();
+            }
             return;
         }
 
         ggml_ledger_add(spec_feed_ledger::get().settled[why], (int64_t) feed_pending.size());
+        if (allow_defer && can_defer_feed_retire() && feed_future.valid() && feed_future.is_no_host()) {
+            feed_retire_seqs.clear();
+            feed_retire_seqs.reserve(feed_pending.size());
+            for (auto & sp : feed_pending) {
+                store_context_features(sp.seq_id, sp.first, sp.n_rows, sp.positions.data(), sp.feed_step);
+                feed_retire_seqs.push_back(sp.seq_id);
+            }
+            feed_pending.clear();
+            return;
+        }
+
         llama_host_output_lease host;
         auto err = LLAMA_STEP_ERR_NONE;
         if (feed_future.is_no_host()) {
@@ -1335,6 +1385,7 @@ public:
                 reset_feed(sp.seq_id);
             }
             feed_pending.clear();
+            feed_retire_seqs.clear();
             feed_future.discard();
             return;
         }
@@ -1343,7 +1394,13 @@ public:
             store_context_features(sp.seq_id, sp.first, sp.n_rows, sp.positions.data(), sp.feed_step);
         }
         feed_pending.clear();
+        feed_retire_seqs.clear();
         feed_future.discard();
+    }
+
+public:
+    void settle(spec_settle_trigger why) override {
+        settle_impl(why, why == SPEC_SETTLE_FLUSH || why == SPEC_SETTLE_DRAFT);
     }
 
     bool flush() override {
@@ -1365,6 +1422,17 @@ protected:
 
 public:
     ~common_speculative_impl_draft_dflash() override {
+        if (feed_future.valid()) {
+            if (feed_future.is_no_host()) {
+                (void) feed_future.await_compute();
+            } else {
+                (void) feed_future.await_host();
+            }
+            feed_future.discard();
+        }
+        feed_source.release();
+        feed_pending.clear();
+        feed_retire_seqs.clear();
         auto * ctx_dft = this->params.ctx_dft;
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
@@ -1498,7 +1566,7 @@ public:
                 feed_pending = std::move(spans);
                 spans.clear();
                 if (!last || feed_wait) {
-                    settle(last ? SPEC_SETTLE_LEGACY_WAIT : SPEC_SETTLE_FLUSH);
+                    settle_impl(last ? SPEC_SETTLE_LEGACY_WAIT : SPEC_SETTLE_FLUSH, /*allow_defer=*/ false);
                 }
             };
             batch_inject.clear();
@@ -2374,6 +2442,8 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     // the device copy of the context rows is placed by batch row; the host copy follows the micro-batches' order
     bool feed_together() const override { return !inkling || context_on_device; }
 
+    bool can_defer_feed_retire() const override { return context_ring_on_device; }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && (size_t) seq_id < draw_seed.size()) {
             // reseed per request rather than per round, or two identical requests differ
@@ -2696,6 +2766,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
         ring_lease.release();
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            retire_feed();
             if (adaptive) {
                 depth_ctrl.invalidate_round();
             }
@@ -2773,6 +2844,21 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
                 last_checked[seq_id] = checked;
                 verify_passes[seq_id] = 0;
                 verified_rows[seq_id] = 0;
+            }
+        }
+        // Draft token reads above already synchronized ctx_dft, so retire any deferred feed now.
+        if (!retire_feed()) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_block_beg[seq_id] < 0) {
+                    continue;
+                }
+                dparams[seq_id].result->clear();
+                if (dparams[seq_id].result_q) {
+                    dparams[seq_id].result_q->clear();
+                }
+            }
+            if (adaptive) {
+                depth_ctrl.invalidate_round();
             }
         }
     }

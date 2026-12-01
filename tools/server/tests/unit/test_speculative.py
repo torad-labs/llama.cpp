@@ -802,6 +802,89 @@ def test_inkling_dspark_stochastic_verify_reads_top_k(inkling_pair, monkeypatch)
     assert counts.get("temp.whole", 0) == 0, counts
 
 
+def test_inkling_dspark_pure_temp_verify_uses_sample_route(inkling_pair, monkeypatch):
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    s = create_inkling_server(inkling_pair, "greedy")
+    s.start()
+    n_replies = int(os.environ.get("INKLING_DSPARK_PURE_TEMP_REPLIES", 1000))
+    replies = []
+    obs_pos0 = {}
+    try:
+        for seed in range(n_replies):
+            body = inkling_reply(s, seed, 1.0)
+            toks = body["tokens"]
+            assert len(toks) == 4
+            replies.append(tuple(toks))
+            obs_pos0[toks[0]] = obs_pos0.get(toks[0], 0) + 1
+        assert tuple(inkling_reply(s, 0, 1.0)["tokens"]) == replies[0]
+        assert len(set(replies)) > 1
+
+        # Multi-round verification exercises multi-row seed derivation across steps.
+        long_res = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+            "seed": 7, "n_predict": 24, "ignore_eos": True, "return_tokens": True,
+        })
+        assert long_res.status_code == 200
+        assert len(long_res.body["tokens"]) == 24
+        assert len(set(long_res.body["tokens"])) > 1
+
+        drafted, accepted, _ = spec_counts(s)
+        reject_rows = spec_reject_rows(s)
+        ledger = s.make_request("GET", "/ledger")
+        assert ledger.status_code == 200
+        counts = {name.removeprefix("spec.verify_rows."): entry["sum"]
+                  for name, entry in ledger.body["slots"].items() if name.startswith("spec.verify_rows.")}
+
+        # n_probs > 0 must fall back to full logits for both pre- and post-sampling probabilities.
+        ref_probs = {}
+        for post in (False, True):
+            res = s.make_request("POST", "/completion", data={
+                "prompt": INKLING_PROMPT, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+                "seed": 11, "n_predict": 4, "n_probs": 128 if not post else 8,
+                "post_sampling_probs": post, "return_tokens": True,
+            })
+            assert res.status_code == 200
+            cprobs = res.body["completion_probabilities"]
+            assert len(cprobs) == 4
+            key = "top_probs" if post else "top_logprobs"
+            assert len(cprobs[0][key]) >= (128 if not post else 8)
+            if not post:
+                for cand in cprobs[0]["top_logprobs"]:
+                    ref_probs[cand["id"]] = math.exp(cand["logprob"])
+
+        ledger_after = s.make_request("GET", "/ledger")
+        assert ledger_after.status_code == 200
+        counts_after = {name.removeprefix("spec.verify_rows."): entry["sum"]
+                        for name, entry in ledger_after.body["slots"].items() if name.startswith("spec.verify_rows.")}
+    finally:
+        s.stop()
+
+    assert drafted > 0 and accepted > 0 and reject_rows == 0
+    assert counts.get("temp.sample", 0) > 0, counts
+    assert counts.get("temp.whole", 0) == 0, counts
+    assert counts_after.get("temp.whole", 0) > 0, counts_after
+
+    chi2, cells, pooled_e, pooled_o = 0.0, 0, 0.0, 0
+    for tok, p in ref_probs.items():
+        e = p * n_replies
+        o = obs_pos0.get(tok, 0)
+        if e < 5.0:
+            pooled_e += e
+            pooled_o += o
+            continue
+        chi2 += (o - e) ** 2 / e
+        cells += 1
+    if pooled_e >= 5.0:
+        chi2 += (pooled_o - pooled_e) ** 2 / pooled_e
+        cells += 1
+    dof = cells - 1
+    assert dof > 0, f"expected multiple chi-square cells, got {cells}"
+    bound = dof + 6.0 * math.sqrt(2.0 * dof)
+    print(f"INKLING_PURE_TEMP_VERIFY: chi2={chi2:.1f}/{dof} (bound {bound:.1f}), "
+          f"drafted={drafted:.0f} accepted={accepted:.0f}, counts={counts}")
+    assert chi2 < bound, f"chi-square {chi2:.1f} over {dof} dof"
+
+
 @pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
 @pytest.mark.parametrize("inkling_tp4", ["ties"], indirect=True)
 def test_inkling_dspark_tp4_verify_keeps_top_k_beside_skip(inkling_tp4, monkeypatch):

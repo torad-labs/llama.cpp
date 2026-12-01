@@ -1582,16 +1582,20 @@ static void ggml_cuda_ar_ce_publish_send(const ggml_cuda_ar_pipeline * p, int ra
 static void ggml_cuda_ar_ce_wait_recv_peer(const ggml_cuda_ar_pipeline * p, int rank, int peer, cudaStream_t stream) {
 #if GGML_CUDA_AR_HAS_STREAM_MEM_OPS
     if (p->ce_memop) {
+        const size_t base = p->copy_peer ? GGML_CUDA_AR_CE_LAND : GGML_CUDA_AR_CE_READ;
         CU_CHECK(cuStreamWaitValue32(
             reinterpret_cast<CUstream>(stream),
-            reinterpret_cast<CUdeviceptr>(ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_READ, rank, peer)),
+            reinterpret_cast<CUdeviceptr>(ggml_cuda_ar_ce_at(p, base, rank, peer)),
             1u, CU_STREAM_WAIT_VALUE_EQ));
         return;
     }
 #endif
+    const uint32_t * sent = p->copy_peer ? ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_LAND, rank, peer)
+                                         : ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_SENT, 0, peer);
+    const size_t read_base = p->copy_peer ? GGML_CUDA_AR_CE_DT_ADD : GGML_CUDA_AR_CE_READ;
     ggml_cuda_ar_ce_wait_new<<<1, 32, 0, stream>>>(
-        (const volatile uint32_t *) ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_SENT, 0, peer),
-        (volatile uint32_t *) ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_READ, rank, peer));
+        (const volatile uint32_t *) sent,
+        (volatile uint32_t *) ggml_cuda_ar_ce_at(p, read_base, rank, peer));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1617,15 +1621,17 @@ static void ggml_cuda_ar_ce_wait_recv_all_d2d(const ggml_cuda_ar_pipeline * p, i
 static void ggml_cuda_ar_ce_release_recv_peer(const ggml_cuda_ar_pipeline * p, int rank, int peer, cudaStream_t stream) {
 #if GGML_CUDA_AR_HAS_STREAM_MEM_OPS
     if (p->ce_memop) {
+        const size_t base = p->copy_peer ? GGML_CUDA_AR_CE_LAND : GGML_CUDA_AR_CE_READ;
         CU_CHECK(cuStreamWriteValue32(
             reinterpret_cast<CUstream>(stream),
-            reinterpret_cast<CUdeviceptr>(ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_READ, rank, peer)),
+            reinterpret_cast<CUdeviceptr>(ggml_cuda_ar_ce_at(p, base, rank, peer)),
             0u, CU_STREAM_WRITE_VALUE_DEFAULT));
         return;
     }
 #endif
+    const size_t base = p->copy_peer ? GGML_CUDA_AR_CE_DT_ADD : GGML_CUDA_AR_CE_READ;
     ggml_cuda_ar_ce_bump<<<1, 32, 0, stream>>>(
-        ggml_cuda_ar_ce_at(p, GGML_CUDA_AR_CE_READ, rank, peer));
+        ggml_cuda_ar_ce_at(p, base, rank, peer));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1668,7 +1674,7 @@ static const char * ggml_cuda_ar_ce_status_name(cudaStreamCaptureStatus s) {
            s == cudaStreamCaptureStatusInvalidated ? "invalidated" : "none";
 }
 
-// Refresh pooled events on each compute stream after an invalidated capture so acquire_slot syncs succeed.
+// Drain AR streams, zero rendezvous tokens, and refresh pooled events after a refused capture.
 static void ggml_cuda_ar_ce_reset_after_refusal(ggml_cuda_ar_pipeline * p, ggml_backend_t * backends) {
     for (int i = 0; i < p->n_devices; ++i) {
         ggml_cuda_set_device(p->devices[i]);
@@ -1687,6 +1693,25 @@ static void ggml_cuda_ar_ce_reset_after_refusal(ggml_cuda_ar_pipeline * p, ggml_
                        __func__, i, ggml_cuda_ar_ce_status_name(cs), cid, (int) err,
                        ggml_cuda_ar_ce_status_name(ts), tid, ggml_cuda_ar_ce_status_name(rs), rid);
 
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        CUDA_CHECK(cudaStreamSynchronize(p->streams[i]));
+        if (p->recv_streams[i] && p->recv_streams[i] != p->streams[i]) {
+            CUDA_CHECK(cudaStreamSynchronize(p->recv_streams[i]));
+        }
+        for (int k = 0; k + 1 < p->n_devices; ++k) {
+            if (p->recv_peer_streams[i][k] && p->recv_peer_streams[i][k] != p->recv_streams[i] &&
+                    p->recv_peer_streams[i][k] != p->streams[i]) {
+                CUDA_CHECK(cudaStreamSynchronize(p->recv_peer_streams[i][k]));
+            }
+        }
+    }
+    if (p->ce_tokens.host != nullptr) {
+        std::memset(p->ce_tokens.host, 0, GGML_CUDA_AR_CE_TOK_COUNT * GGML_CUDA_AR_CE_STRIDE * sizeof(uint32_t));
+    }
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+        const cudaStream_t s = cuda_ctx->stream();
         for (int slot = 0; slot < GGML_CUDA_AR_POOL_SIZE; ++slot) {
             ggml_cuda_ar_event_slot & ev = p->ev_pool[i][slot];
             CUDA_CHECK(cudaEventRecord(ev.app, s));

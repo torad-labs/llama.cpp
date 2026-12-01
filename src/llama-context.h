@@ -811,7 +811,7 @@ private:
     llama_step_host_payload build_step_host_payload(const llama_step_plan & plan, bool freeze_rows);
     llama_step_error release_legacy_step_handles(bool observe_compute);
     void settle_step_on_sync();
-    bool step_settle(bool with_readback);
+    bool step_settle(bool with_readback, bool already_drained = false);
     bool reconcile_output_slab();
     bool output_slab_busy() const noexcept;
     bool ensure_output_slab(size_t bytes, uint32_t rows, bool pinned);
@@ -819,13 +819,15 @@ private:
     void drain_failed_step(llama_step_id id);
 
     // A step issued and not yet observed complete. The compute event is recorded after the latest one, so observing it
-    // completes every earlier entry as well; each host-output step keeps its own readback event.
+    // completes every earlier entry as well; each host-output step keeps its own readback event unless it shares compute.
     struct step_inflight {
         llama_step_id   id;
         llama_step_plan plan;
-        uint32_t        n_ubatches   = 1;
-        bool            freeze_rows  = false;
-        bool            readback_evt = false;
+        uint32_t        n_ubatches      = 1;
+        bool            freeze_rows     = false;
+        bool            readback_evt    = false;
+        bool            readback_shared = false;
+        bool            readback_synced = false;
     };
 
     llama_step_executor                      step_exec{&lease_book};

@@ -2003,8 +2003,8 @@ llama_step_host_payload llama_context::build_step_host_payload(const llama_step_
 }
 
 // A published step is complete on every participating rank. The compute event was recorded after the latest issued step,
-// so one wait on it completes all of them; a step that has a result keeps a readback event of its own.
-bool llama_context::step_settle(bool with_readback) {
+// so one wait on it completes all of them; a step that has a result keeps a readback event of its own unless it shares compute.
+bool llama_context::step_settle(bool with_readback, bool already_drained) {
     if (step_inflight_q.empty()) {
         return true;
     }
@@ -2022,7 +2022,11 @@ bool llama_context::step_settle(bool with_readback) {
         const llama_step_state st = step_exec.state(e.id);
         if (st == LLAMA_STEP_STATE_FAILED || st == LLAMA_STEP_STATE_CANCELLED) {
             any_failed = true;
-            drain_failed_step(e.id);
+            if (already_drained) {
+                step_exec.mark_drained(e.id);
+            } else {
+                drain_failed_step(e.id);
+            }
         }
     };
 
@@ -2037,37 +2041,52 @@ bool llama_context::step_settle(bool with_readback) {
         const llama_step_state st = step_exec.state(e.id);
         need_compute |= st == LLAMA_STEP_STATE_SUBMITTED || st == LLAMA_STEP_STATE_H2D_COMPLETE;
     }
+    bool compute_fold_valid = false;
+    llama_step_id compute_fold_id = {};
+    ggml_backend_meta_event_fold compute_fold = {};
     if (need_compute) {
         const step_inflight & latest = step_inflight_q.back();
-        if (ev_step_compute_recorded && ev_step_compute && step_compute_backend != nullptr) {
+        if (!already_drained && ev_step_compute_recorded && ev_step_compute && step_compute_backend != nullptr) {
             ev_step_compute_recorded = false;
             if (ggml_backend_is_meta(step_compute_backend)) {
-                ggml_backend_meta_event_fold fold = {};
-                const bool ok = ggml_backend_meta_event_synchronize_fold(ev_step_compute.get(), &fold);
+                const bool ok = ggml_backend_meta_event_synchronize_fold(ev_step_compute.get(), &compute_fold);
                 for (const auto & e : step_inflight_q) {
                     if (e.id != latest.id) {
                         complete_folded(e);
                     }
                 }
-                for (uint32_t r = 0; r < fold.n_ranks && r < (uint32_t) LLAMA_STEP_MAX_RANKS; ++r) {
+                for (uint32_t r = 0; r < compute_fold.n_ranks && r < (uint32_t) LLAMA_STEP_MAX_RANKS; ++r) {
                     const uint64_t bit = uint64_t(1) << r;
-                    if ((fold.expected_mask & bit) == 0) {
+                    if ((compute_fold.expected_mask & bit) == 0) {
                         continue;
                     }
-                    const bool rank_ok = ok && (fold.failed_mask & bit) == 0;
-                    step_exec.record_rank_enqueue(latest.id, r, fold.enqueue_begin_ns[r], fold.enqueue_end_ns[r]);
-                    step_exec.on_rank_h2d_complete(latest.id, r, rank_ok, fold.complete_ns[r]);
-                    step_exec.on_rank_compute_complete(latest.id, r, rank_ok, fold.complete_ns[r]);
+                    const bool rank_ok = ok && (compute_fold.failed_mask & bit) == 0;
+                    step_exec.record_rank_enqueue(latest.id, r, compute_fold.enqueue_begin_ns[r], compute_fold.enqueue_end_ns[r]);
+                    step_exec.on_rank_h2d_complete(latest.id, r, rank_ok, compute_fold.complete_ns[r]);
+                    step_exec.on_rank_compute_complete(latest.id, r, rank_ok, compute_fold.complete_ns[r]);
+                }
+                if (ok && compute_fold.failed_mask == 0) {
+                    compute_fold_valid = true;
+                    compute_fold_id = latest.id;
+                    for (auto & e : step_inflight_q) {
+                        if (e.readback_shared) {
+                            e.readback_synced = true;
+                        }
+                    }
                 }
             } else {
                 ggml_backend_event_synchronize(ev_step_compute.get());
-                for (const auto & e : step_inflight_q) {
+                for (auto & e : step_inflight_q) {
                     complete_folded(e);
+                    if (e.readback_shared) {
+                        e.readback_synced = true;
+                    }
                 }
             }
         } else {
-            if (sched) {
+            if (sched && !already_drained) {
                 ggml_backend_sched_synchronize(sched.get());
+                already_drained = true;
             }
             for (const auto & e : step_inflight_q) {
                 complete_folded(e);
@@ -2090,7 +2109,20 @@ bool llama_context::step_settle(bool with_readback) {
             if (readback_hook_for_test) {
                 readback_hook_for_test(e.id);
             }
-            if (e.readback_evt && ev_step_readback && step_readback_backend != nullptr) {
+            if (e.readback_synced) {
+                if (compute_fold_valid && e.id == compute_fold_id) {
+                    step_exec.bind_host_payload(e.id, build_step_host_payload(e.plan, e.freeze_rows));
+                    for (uint32_t r = 0; r < compute_fold.n_ranks && r < (uint32_t) LLAMA_STEP_MAX_RANKS; ++r) {
+                        const uint64_t bit = uint64_t(1) << r;
+                        if ((e.plan.readback_rank_mask & bit) == 0) {
+                            continue;
+                        }
+                        step_exec.on_rank_readback_complete(e.id, r, true, compute_fold.complete_ns[r]);
+                    }
+                } else {
+                    step_exec.mark_readback_ready(e.id, build_step_host_payload(e.plan, e.freeze_rows));
+                }
+            } else if (!already_drained && e.readback_evt && ev_step_readback && step_readback_backend != nullptr) {
                 if (ggml_backend_is_meta(step_readback_backend)) {
                     ggml_backend_meta_event_fold rb_fold = {};
                     const bool ok = ggml_backend_meta_event_synchronize_fold(ev_step_readback.get(), &rb_fold);
@@ -2110,12 +2142,14 @@ bool llama_context::step_settle(bool with_readback) {
                     step_exec.mark_readback_ready(e.id, build_step_host_payload(e.plan, e.freeze_rows));
                 }
             } else {
-                if (sched) {
+                if (sched && !already_drained) {
                     ggml_backend_sched_synchronize(sched.get());
+                    already_drained = true;
                 }
                 step_exec.mark_readback_ready(e.id, build_step_host_payload(e.plan, e.freeze_rows));
             }
             e.readback_evt = false;
+            e.readback_synced = false;
             drain_if_failed(e);
         }
     }
@@ -2144,9 +2178,11 @@ bool llama_context::step_settle(bool with_readback) {
 void llama_context::settle_step_on_sync() {
     ev_step_compute_recorded = false;
     for (auto & e : step_inflight_q) {
-        e.readback_evt = false;
+        e.readback_evt    = false;
+        e.readback_shared = false;
+        e.readback_synced = false;
     }
-    step_settle(true);
+    step_settle(true, /*already_drained=*/ true);
 
     // Legacy C-ABI adapter: the latest result is held by one counted lease until the next decode, so raw output
     // pointers stay valid exactly as long as they used to.
@@ -2868,6 +2904,9 @@ llama_sampling_row_route llama_context::get_sampling_row_route_ith(int32_t idx) 
         case candidates_info::ROW_SKIP_RECORDS:
         case candidates_info::ROW_CUT_SKIP:
             return LLAMA_SAMPLING_ROW_SKIP;
+        case candidates_info::ROW_SAMPLE_RECORDS:
+        case candidates_info::ROW_CUT_SAMPLE:
+            return LLAMA_SAMPLING_ROW_SAMPLE;
         default:
             return LLAMA_SAMPLING_ROW_OTHER;
     }
@@ -5420,15 +5459,19 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
     }
 
     // Record step-level completion markers outside graph capture.
-    // No-host prefills skip readback events completely.
+    // No-host prefills skip readback events; same-backend readback shares the compute event.
     const bool track_readback_event = has_host_output && !multi_readback &&
             !need_host_layer_inp && !need_host_nextn && !has_samplers &&
             !cparams.embeddings && cparams.lens_layers.empty() && readback_backend != nullptr;
-    ensure_step_events(primary_backend, track_readback_event ? readback_backend : nullptr);
+    const bool share_readback_event = track_readback_event &&
+            readback_backend == primary_backend &&
+            step_plan.readback_rank_mask == step_plan.compute_rank_mask;
+    ensure_step_events(primary_backend, (track_readback_event && !share_readback_event) ? readback_backend : nullptr);
 
     // The compute event is recorded after the latest issued step: observing it completes every earlier one too.
     ev_step_compute_recorded = false;
     bool readback_evt        = false;
+    bool readback_shared     = false;
     if (ev_step_compute && step_compute_backend != nullptr) {
         if (ggml_backend_is_meta(step_compute_backend)) {
             ggml_backend_meta_event_arm(ev_step_compute.get(), step_id.generation, step_plan.compute_rank_mask);
@@ -5438,8 +5481,9 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
         }
         ev_step_compute_recorded   = true;
         ev_step_compute_generation = step_id.generation;
+        readback_shared            = share_readback_event;
     }
-    if (track_readback_event && ev_step_readback && step_readback_backend != nullptr) {
+    if (track_readback_event && !readback_shared && ev_step_readback && step_readback_backend != nullptr) {
         if (ggml_backend_is_meta(step_readback_backend)) {
             ggml_backend_meta_event_arm(ev_step_readback.get(), step_id.generation, step_plan.readback_rank_mask);
             ggml_backend_meta_event_record_ranks(step_readback_backend, ev_step_readback.get(), step_plan.readback_rank_mask);
@@ -5453,7 +5497,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
     // compute are only known done once the compute event was observed.
     last_submitted_step = step_id;
     step_inflight_q.push_back({ step_id, std::move(step_plan), std::max<uint32_t>(1u, ubatch_count),
-            /*freeze_rows=*/ out_future != nullptr, readback_evt });
+            /*freeze_rows=*/ out_future != nullptr, readback_evt, readback_shared, /*readback_synced=*/ false });
     outputs_pending = preserve_active_host ? outputs_pending : has_host_output;
 
     if (out_future != nullptr) {
