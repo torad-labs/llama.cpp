@@ -149,8 +149,8 @@ class ProfilePlanTest(unittest.TestCase):
         self.assertEqual(q8["GGML_CUDA_AR_GATHER_Q8"], "1")
         self.assertNotIn("GGML_CUDA_AR_HOST_OWNER_ROWS", q8)
         _, bf16 = plan(*profile, "--reduction-wire", "bf16")
-        self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", bf16)
-        self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", bf16)
+        self.assertEqual(bf16["GGML_CUDA_AR_WIRE_Q8"], "0")
+        self.assertEqual(bf16["GGML_CUDA_AR_GATHER_Q8"], "0")
         with self.assertRaises(ValueError):
             plan(*profile, "--reduction-route", "engine", "--host-owner-rows")
 
@@ -181,7 +181,9 @@ class ProfilePlanTest(unittest.TestCase):
                                "GGML_CUDA_F32_FEW": "0", "GGML_CUDA_MOE_FUSE": "0", "GGML_CUDA_MMQ_TMA": "0",
                                "GGML_CUDA_INKLING2_L2_PERSIST": "0", "GGML_CUDA_L2_EXPERT_WARM": "0",
                                "LLAMA_INKLING2_ROUTER_BAKE": "0", "GGML_CUDA_MOE_ROUTE_GATE": "0",
-                               "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0"})
+                               "GGML_CUDA_AR_COPY_ENGINE_CAPTURE": "0",
+                               "LLAMA_PROMPT_SHAPES": "0", "LLAMA_INKLING2_EXPERT_LAYOUT": "auto",
+                               "GGML_CUDA_AR_WIRE_Q8": "0", "GGML_CUDA_AR_GATHER_Q8": "0"})
 
     def test_every_pool_holds_a_full_session_and_fits_the_combined_session_limits(self):
         for name in serve.PROFILES:
@@ -319,8 +321,8 @@ class OptionTest(unittest.TestCase):
             env = plan("--tuned", str(tuned))[1]
             self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("48", "62"))
             cli = plan("--tuned", str(tuned), "--keep-graphs", "32")[1]
-            self.assertNotIn("LLAMA_GRAPH_SLOTS", cli)
-            self.assertNotIn("GGML_META_CAPTURE_GRAPHS", cli)
+            self.assertEqual(cli["LLAMA_GRAPH_SLOTS"], "32")
+            self.assertEqual(cli["GGML_META_CAPTURE_GRAPHS"], "46")
             tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "48"}}))
             self.assertEqual(plan("--tuned", str(tuned))[1]["GGML_META_CAPTURE_GRAPHS"], "62")
             tuned.write_text(json.dumps({"tensor-4": {"--keep-graphs": "40", "--ubatch-size": "512"}}))
@@ -345,7 +347,7 @@ class OptionTest(unittest.TestCase):
                                 "--tuned", str(tuned)], check=True, stdout=subprocess.DEVNULL)
             apply({"LLAMA_GRAPH_SLOTS": "48", "GGML_META_CAPTURE_GRAPHS": "62"})
             apply({"--keep-graphs": "32"})
-            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), (None, None))
+            self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("32", "46"))
             tuned.write_text(json.dumps({"tensor-4": {"--keep-graphs": "40", "LLAMA_GRAPH_SLOTS": "48"}}))
             self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("40", "54"))
             tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "0", "GGML_META_CAPTURE_GRAPHS": "62"}}))
@@ -369,8 +371,8 @@ class OptionTest(unittest.TestCase):
             self.assertEqual(counts(plan("--tuned", str(tuned), "--keep-graphs", "16")[1]), ("16", "30"))
         env = plan("--keep-graphs", "32")[1]
         self.assertEqual(env, plan("--kept-graphs", "32")[1])
-        self.assertNotIn("LLAMA_GRAPH_SLOTS", env)
-        self.assertNotIn("GGML_META_CAPTURE_GRAPHS", env)
+        self.assertEqual(env["LLAMA_GRAPH_SLOTS"], "32")
+        self.assertEqual(env["GGML_META_CAPTURE_GRAPHS"], "46")
         self.assertNotIn("LLAMA_GRAPH_PROMPT_KEPT", env)
         no_pk = plan("--keep-graphs", "32", "--no-keep-prompt-graphs")[1]
         self.assertEqual(no_pk["GGML_META_CAPTURE_GRAPHS"], "38")
@@ -426,19 +428,20 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(plan("--prompt-shapes", "8")[1]["LLAMA_PROMPT_SHAPE_SMALL"], "8")
         self.assertEqual(plan("--prompt-shapes", "4")[1]["LLAMA_PROMPT_SHAPE_SMALL"], "4")
         off = plan("--no-prompt-shapes")[1]
-        for key in ("LLAMA_PROMPT_SHAPES", "LLAMA_PROMPT_SHAPE_SMALL", "LLAMA_PROMPT_SHAPE_ROWS"):
+        self.assertEqual(off["LLAMA_PROMPT_SHAPES"], "0")
+        for key in ("LLAMA_PROMPT_SHAPE_SMALL", "LLAMA_PROMPT_SHAPE_ROWS"):
             self.assertNotIn(key, off)
-        self.assertEqual(off, {k: v for k, v in default.items() if not k.startswith("LLAMA_PROMPT_SHAPE")})
+        self.assertEqual(off, {**{k: v for k, v in default.items() if not k.startswith("LLAMA_PROMPT_SHAPE")}, "LLAMA_PROMPT_SHAPES": "0"})
         # the last of the two on the command line wins
         self.assertEqual(plan("--no-prompt-shapes", "--prompt-shapes", "16")[1]["LLAMA_PROMPT_SHAPE_SMALL"], "16")
-        self.assertNotIn("LLAMA_PROMPT_SHAPES", plan("--prompt-shapes", "16", "--no-prompt-shapes")[1])
+        self.assertEqual(plan("--prompt-shapes", "16", "--no-prompt-shapes")[1]["LLAMA_PROMPT_SHAPES"], "0")
         with tempfile.TemporaryDirectory() as root:
             tuned = Path(root) / "tuned.json"
             tuned.write_text(json.dumps({"tensor-4": {"--prompt-shapes": "8"}}))
             self.assertEqual(plan("--tuned", str(tuned))[1]["LLAMA_PROMPT_SHAPE_SMALL"], "8")
-            self.assertNotIn("LLAMA_PROMPT_SHAPES", plan("--tuned", str(tuned), "--no-prompt-shapes")[1])
+            self.assertEqual(plan("--tuned", str(tuned), "--no-prompt-shapes")[1]["LLAMA_PROMPT_SHAPES"], "0")
             tuned.write_text(json.dumps({"tensor-4": {"--prompt-shapes": "off"}}))
-            self.assertNotIn("LLAMA_PROMPT_SHAPES", plan("--tuned", str(tuned))[1])
+            self.assertEqual(plan("--tuned", str(tuned))[1]["LLAMA_PROMPT_SHAPES"], "0")
             self.assertEqual(plan("--tuned", str(tuned), "--prompt-shapes", "32")[1], default)
 
     def test_expert_row_limit_only_overrides_sm120_kquants(self):
@@ -456,7 +459,7 @@ class OptionTest(unittest.TestCase):
     def test_expert_layout_and_ledger_options(self):
         self.assertEqual(plan()[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "rotated")
         self.assertEqual(plan("--expert-layout", "contiguous")[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "contiguous")
-        self.assertNotIn("LLAMA_INKLING2_EXPERT_LAYOUT", plan("--expert-layout", "auto")[1])
+        self.assertEqual(plan("--expert-layout", "auto")[1]["LLAMA_INKLING2_EXPERT_LAYOUT"], "auto")
         self.assertNotIn("GGML_LEDGER", plan()[1])
         self.assertEqual(plan("--ledger")[1]["GGML_LEDGER"], "1")
         self.assertNotIn("GGML_LEDGER_FILE", plan("--ledger")[1])
@@ -518,13 +521,13 @@ class OptionTest(unittest.TestCase):
             cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows",
                            "--f32-few", "--kv-mixed", "--save-async", "--restore-async",
                            "--no-prompt-shapes", "--checkpoint-ram", "0")[1]
-            self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", cleared)
-            self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", cleared)
+            self.assertEqual(cleared["GGML_CUDA_AR_WIRE_Q8"], "0")
+            self.assertEqual(cleared["GGML_CUDA_AR_GATHER_Q8"], "0")
             self.assertNotIn("GGML_CUDA_F32_FEW", cleared)
             self.assertNotIn("LLAMA_INKLING2_KV_MIXED", cleared)
             self.assertNotIn("LLAMA_STATE_SAVE_ASYNC", cleared)
             self.assertNotIn("LLAMA_STATE_RESTORE_ASYNC", cleared)
-            self.assertNotIn("LLAMA_PROMPT_SHAPES", cleared)
+            self.assertEqual(cleared["LLAMA_PROMPT_SHAPES"], "0")
             self.assertNotIn("LLAMA_PROMPT_SHAPE_SMALL", cleared)
             self.assertNotIn("LLAMA_PROMPT_SHAPE_ROWS", cleared)
             self.assertNotIn("LLAMA_CHECKPOINT_RAM_MIB", cleared)

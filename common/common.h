@@ -77,7 +77,7 @@ struct common_cpu_params {
     bool     mask_valid                  = false;   // Default: any CPU
     enum ggml_sched_priority  priority   = GGML_SCHED_PRIO_NORMAL;  // Scheduling prio : (0 - normal, 1 - medium, 2 - high, 3 - realtime)
     bool     strict_cpu                  = false;   // Use strict CPU placement
-    uint32_t poll                        = 50;      // Polling (busywait) level (0 - no polling, 100 - mostly polling)
+    uint32_t poll                        = 0;       // Polling (busywait) level (0 - no polling, 100 - mostly polling)
 };
 
 int32_t common_cpu_get_num_physical_cores();
@@ -351,6 +351,9 @@ struct common_params_model {
 struct common_params_speculative_draft {
     int32_t n_max = 3; // maximum number of tokens to draft during speculative decoding
     int32_t n_min = 0; // minimum number of draft tokens to use for speculative decoding
+    bool n_max_explicit    = false;
+    bool n_min_explicit    = false;
+    bool n_ubatch_explicit = false;
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
@@ -653,6 +656,7 @@ struct common_params {
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
     bool attn_mask_bits    = false; // bit-packed attention mask (one bit per KV cell) instead of f16; needs flash attention
+    bool attn_mask_bits_explicit = false;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -1102,6 +1106,21 @@ struct common_gguf_info {
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
+
+// Temporarily applies thread-local env fallbacks for the duration of a single model/context init call.
+struct common_scoped_env_defaults {
+    size_t n_pushed = 0;
+
+    common_scoped_env_defaults() = default;
+    common_scoped_env_defaults(const common_scoped_env_defaults &) = delete;
+    common_scoped_env_defaults & operator=(const common_scoped_env_defaults &) = delete;
+
+    void push_default(const char * name, const char * value);
+    void apply_inkling2_serving_defaults(bool enable_rotated_experts);
+    ~common_scoped_env_defaults();
+};
+
+bool common_gguf_is_inkling2(const std::string & path);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {

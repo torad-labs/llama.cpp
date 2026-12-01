@@ -1500,6 +1500,7 @@ struct ggml_cuda_device_info {
     };
 
     cuda_device_info devices[GGML_CUDA_MAX_DEVICES] = {};
+    bool nvlink[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_DEVICES] = {};
 
     std::array<float, GGML_CUDA_MAX_DEVICES> default_tensor_split = {};
 };
@@ -3405,4 +3406,36 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 
     kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(std::forward<Args>(args)... );
     CUDA_CHECK(cudaGetLastError());
+}
+
+static inline bool ggml_cuda_devices_share_gpu(const int * devices, size_t n_devices) {
+    const auto & info = ggml_cuda_info();
+    for (size_t i = 0; i < n_devices; ++i) {
+        for (size_t j = i + 1; j < n_devices; ++j) {
+            if (info.devices[devices[i]].physical_device == info.devices[devices[j]].physical_device) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool ggml_cuda_devices_have_nvlink(const int * devices, size_t n_devices) {
+    if (n_devices < 2) {
+        return false;
+    }
+    const auto & info = ggml_cuda_info();
+    for (size_t i = 0; i < n_devices; ++i) {
+        const int pa = info.devices[devices[i]].physical_device;
+        if (pa < 0 || pa >= GGML_CUDA_MAX_DEVICES) {
+            return false;
+        }
+        for (size_t j = i + 1; j < n_devices; ++j) {
+            const int pb = info.devices[devices[j]].physical_device;
+            if (pb < 0 || pb >= GGML_CUDA_MAX_DEVICES || pa == pb || !info.nvlink[pa][pb]) {
+                return false;
+            }
+        }
+    }
+    return true;
 }

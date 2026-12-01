@@ -1375,6 +1375,29 @@ static void common_init_sampler_from_model(
     get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA),    sparams.mirostat_eta,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
 }
 
+void common_scoped_env_defaults::push_default(const char * name, const char * value) {
+    ggml_env_push_default(name, value);
+    ++n_pushed;
+}
+
+void common_scoped_env_defaults::apply_inkling2_serving_defaults(bool enable_rotated_experts) {
+    push_default("GGML_CUDA_ALLREDUCE", "auto");
+    push_default("GGML_CUDA_AR_WIRE_Q8", "1");
+    push_default("GGML_CUDA_AR_GATHER_Q8", "1");
+    push_default("LLAMA_GRAPH_SLOTS", "64");
+    push_default("GGML_META_CAPTURE_GRAPHS", "78");
+    push_default("LLAMA_PROMPT_SHAPES", "1");
+    if (enable_rotated_experts) {
+        push_default("LLAMA_INKLING2_EXPERT_LAYOUT", "rotated");
+    }
+}
+
+common_scoped_env_defaults::~common_scoped_env_defaults() {
+    if (n_pushed > 0) {
+        ggml_env_pop_defaults(n_pushed);
+    }
+}
+
 struct common_init_result::impl {
     impl() = default;
     ~impl() = default;
@@ -1515,14 +1538,41 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+bool common_gguf_is_inkling2(const std::string & path) {
+    if (path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return false;
+    }
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return false;
+    }
+    const std::string arch = gguf_get_val_str(gguf_ctx.get(), arch_id);
+    return arch == "inkling2" || arch == "inkling2_loop";
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    common_scoped_env_defaults env_defaults;
+    const auto model_paths = params.model.get_paths();
+    if (!model_only && !model_paths.empty() && common_gguf_is_inkling2(model_paths.front())) {
+        // Scope Inkling 2 serving defaults strictly to this thread and init call; rotated banks stay server-only.
+        env_defaults.apply_inkling2_serving_defaults(/*enable_rotated_experts=*/false);
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = common_model_load(model_paths, mparams);
     if (model == NULL) {
         return;
     }
@@ -1537,6 +1587,40 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     if (model_only) {
         return;
+    }
+
+    if (!params.attn_mask_bits_explicit && !cparams.attn_mask_bits &&
+            cparams.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+        char arch[64] = {};
+        const bool is_inkling2 = llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) >= 0 &&
+            (strcmp(arch, "inkling2") == 0 || strcmp(arch, "inkling2_loop") == 0);
+        if (is_inkling2) {
+            auto dev_supports_bits = [](ggml_backend_dev_t dev) {
+                if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    return true;
+                }
+                const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+                return reg != nullptr && strcmp(reg, "CUDA") == 0;
+            };
+            bool supported = params.n_gpu_layers == 0;
+            if (!supported) {
+                if (!params.devices.empty()) {
+                    supported = std::all_of(params.devices.begin(), params.devices.end(), dev_supports_bits);
+                } else {
+                    supported = true;
+                    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !dev_supports_bits(dev)) {
+                            supported = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (supported) {
+                cparams.attn_mask_bits = true;
+            }
+        }
     }
 
     const llama_vocab * vocab = llama_model_get_vocab(model);

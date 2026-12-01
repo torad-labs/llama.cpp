@@ -504,6 +504,13 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ggml_cuda_probe_nvlink(
+        ggml_cuda_device_info & info,
+        decltype(&nvmlDeviceGetHandleByPciBusId_v2) get_device,
+        decltype(&nvmlDeviceGetP2PStatus) get_p2p_status);
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -590,6 +597,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     const auto shutdown = reinterpret_cast<decltype(&nvmlShutdown)>(get_symbol("nvmlShutdown"));
     const auto get_device = reinterpret_cast<decltype(&nvmlDeviceGetHandleByPciBusId_v2)>(get_symbol("nvmlDeviceGetHandleByPciBusId_v2"));
     const auto get_brand = reinterpret_cast<decltype(&nvmlDeviceGetBrand)>(get_symbol("nvmlDeviceGetBrand"));
+    const auto get_p2p_status = reinterpret_cast<decltype(&nvmlDeviceGetP2PStatus)>(get_symbol("nvmlDeviceGetP2PStatus"));
     const bool nvml_initialized = init && shutdown && get_device && get_brand && init() == NVML_SUCCESS;
 
     const auto should_use_fp32_acc = [&](const cudaDeviceProp & prop, const int cc) {
@@ -741,6 +749,9 @@ static ggml_cuda_device_info ggml_cuda_init() {
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (nvml_initialized && get_p2p_status && info.physical_device_count >= 2) {
+        ggml_cuda_probe_nvlink(info, get_device, get_p2p_status);
+    }
     if (nvml_initialized) {
         (void) shutdown();
     }
@@ -2548,7 +2559,18 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
 #endif // defined(__linux__)
     } else {
         std::string env_str(env);
-        if (env_str == "nccl") {
+        if (env_str == "auto") {
+#if defined(__linux__)
+            if (ggml_env_switch("GGML_CUDA_NCCL_GATHER_SLICES") ||
+                    ggml_cuda_devices_have_nvlink(ret->dev_ids.data(), ret->dev_ids.size())) {
+                ggml_backend_cuda_comm_init_nccl(ret);
+            } else {
+                ggml_backend_cuda_comm_init_internal(ret);
+            }
+#else
+            ggml_backend_cuda_comm_init_internal(ret);
+#endif // defined(__linux__)
+        } else if (env_str == "nccl") {
             ggml_backend_cuda_comm_init_nccl(ret);
         } else if (env_str == "internal-nccl-gather") {
             ggml_backend_cuda_comm_init_nccl(ret);
@@ -14473,5 +14495,37 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
 
     return cuda_backend;
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static void ggml_cuda_probe_nvlink(
+        ggml_cuda_device_info & info,
+        decltype(&nvmlDeviceGetHandleByPciBusId_v2) get_device,
+        decltype(&nvmlDeviceGetP2PStatus) get_p2p_status) {
+    nvmlDevice_t nvml_devs[GGML_CUDA_MAX_DEVICES] = {};
+    const int n_phys = std::min(info.physical_device_count, GGML_CUDA_MAX_DEVICES);
+    for (int p = 0; p < n_phys; ++p) {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, p) == cudaSuccess) {
+            char pci_bus_id[32];
+            snprintf(pci_bus_id, sizeof(pci_bus_id), "%04x:%02x:%02x.0",
+                     (unsigned int) prop.pciDomainID, (unsigned int) prop.pciBusID, (unsigned int) prop.pciDeviceID);
+            if (get_device(pci_bus_id, &nvml_devs[p]) != NVML_SUCCESS) {
+                nvml_devs[p] = nullptr;
+            }
+        }
+    }
+    for (int a = 0; a < n_phys; ++a) {
+        for (int b = a + 1; b < n_phys; ++b) {
+            nvmlGpuP2PStatus_t st = NVML_P2P_STATUS_UNKNOWN;
+            if (nvml_devs[a] && nvml_devs[b] &&
+                    get_p2p_status(nvml_devs[a], nvml_devs[b], NVML_P2P_CAPS_INDEX_NVLINK, &st) == NVML_SUCCESS &&
+                    st == NVML_P2P_STATUS_OK) {
+                info.nvlink[a][b] = true;
+                info.nvlink[b][a] = true;
+            }
+        }
+    }
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 GGML_BACKEND_DL_IMPL(ggml_backend_cuda_reg)

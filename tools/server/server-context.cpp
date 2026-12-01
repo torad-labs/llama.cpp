@@ -2013,7 +2013,18 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        llama_init = common_init_from_params(params_base);
+        {
+            common_scoped_env_defaults server_env_defaults;
+            const auto model_paths = params_base.model.get_paths();
+            if (!model_paths.empty() && common_gguf_is_inkling2(model_paths.front()) &&
+                    params_base.lora_adapters.empty() && params_base.cb_eval == nullptr &&
+                    !ggml_env_switch("LLAMA_INKLING2_EXPERT_SPLIT") &&
+                    !ggml_env_switch("LLAMA_INKLING2_EXPERT_SPLIT_LEGACY")) {
+                // Server never attaches new LoRA adapters after startup, so rotated banks are safe when no --lora is configured.
+                server_env_defaults.push_default("LLAMA_INKLING2_EXPERT_LAYOUT", "rotated");
+            }
+            llama_init = common_init_from_params(params_base);
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();

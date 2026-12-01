@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -90,7 +91,25 @@ struct knob_state {
     std::atomic<double>   fval{0.0};
 };
 
-knob_state g_state[sizeof(g_knobs)/sizeof(g_knobs[0])];
+knob_state  g_state[sizeof(g_knobs)/sizeof(g_knobs[0])];
+std::mutex  g_sval_mutex;
+std::string g_svals[sizeof(g_knobs)/sizeof(g_knobs[0])];
+
+struct tls_default_entry {
+    std::string name;
+    std::string value;
+};
+
+thread_local std::deque<tls_default_entry> g_tls_defaults;
+
+const char * find_tls_default(const char * name) {
+    for (size_t i = g_tls_defaults.size(); i > 0; --i) {
+        if (g_tls_defaults[i - 1].name == name) {
+            return g_tls_defaults[i - 1].value.c_str();
+        }
+    }
+    return nullptr;
+}
 
 bool g_strict = false;
 
@@ -371,9 +390,11 @@ void init() {
 }
 
 struct knob_read {
-    bool    is_set; // the environment has a usable value
-    int64_t ival;
-    double  fval;
+    bool         is_set;    // the environment or thread-local fallback has a usable value
+    bool         from_env;  // true when read from process env, false when from thread-local fallback
+    int64_t      ival;
+    double       fval;
+    const char * raw_value;
 };
 
 // reads a declared knob of the given type; the caller turns an unset one into its default
@@ -390,8 +411,12 @@ knob_read read_knob(const char * name, uint8_t type, bool want_auto, int * index
     }
     *index = i;
 
-    knob_read res = { false, (int64_t) k.def, k.def };
+    knob_read res = { false, false, (int64_t) k.def, k.def, nullptr };
     const char * value = getenv(name);
+    bool from_env = value != nullptr;
+    if (value == nullptr) {
+        value = find_tls_default(name);
+    }
     if (value == nullptr) {
         return res;
     }
@@ -400,7 +425,7 @@ knob_read read_knob(const char * name, uint8_t type, bool want_auto, int * index
     if (text.empty() && type != GGML_TUNABLE_BOOL) {
         return res;
     }
-    knob_read set = { true, res.ival, res.fval };
+    knob_read set = { true, from_env, res.ival, res.fval, value };
     const std::string problem = check_value(k, text, &set.ival, &set.fval, &set.is_set);
     if (problem.empty()) {
         return set;
@@ -414,8 +439,12 @@ knob_read read_knob(const char * name, uint8_t type, bool want_auto, int * index
     return set.is_set ? set : res;
 }
 
-void record(int i, uint8_t source, int64_t ival, double fval) {
+void record(int i, uint8_t source, int64_t ival, double fval, const char * sval = nullptr) {
     knob_state & s = g_state[i];
+    if (g_knobs[i].type == GGML_TUNABLE_STR) {
+        std::lock_guard<std::mutex> lock(g_sval_mutex);
+        g_svals[i] = sval != nullptr ? sval : "";
+    }
     s.ival.store(ival, std::memory_order_relaxed);
     s.fval.store(fval, std::memory_order_relaxed);
     s.source.store(source, std::memory_order_relaxed);
@@ -424,10 +453,45 @@ void record(int i, uint8_t source, int64_t ival, double fval) {
 
 } // namespace
 
+void ggml_env_push_default(const char * name, const char * value) {
+    if (name == nullptr || value == nullptr) {
+        return;
+    }
+    g_tls_defaults.push_back({ std::string(name), std::string(value) });
+}
+
+void ggml_env_pop_defaults(size_t count) {
+    const size_t n_pop = count >= g_tls_defaults.size() ? g_tls_defaults.size() : count;
+    for (size_t i = 0; i < n_pop; ++i) {
+        g_tls_defaults.pop_back();
+    }
+}
+
+bool ggml_env_is_set(const char * name) {
+    if (name == nullptr) {
+        return false;
+    }
+    const char * value = getenv(name);
+    if (value == nullptr) {
+        value = find_tls_default(name);
+    }
+    if (value == nullptr) {
+        return false;
+    }
+    const int i = find_knob(name);
+    if (i >= 0 && g_knobs[i].type == GGML_TUNABLE_BOOL) {
+        return true;
+    }
+    return !trimmed(value).empty();
+}
+
 bool ggml_env_switch(const char * name) {
     // a name no knob declares keeps the plain reading: tests and tools have switches of their own
     if (find_knob(name) < 0) {
         const char * value = getenv(name);
+        if (value == nullptr) {
+            value = find_tls_default(name);
+        }
         bool         on    = false;
         if (value == nullptr) {
             return false;
@@ -441,7 +505,7 @@ bool ggml_env_switch(const char * name) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_BOOL, false, &i);
     const bool on = r.is_set ? r.ival != 0 : g_knobs[i].def != 0;
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_DEFAULT, on ? 1 : 0, 0.0);
+    record(i, r.is_set ? (r.from_env ? SOURCE_ENV : SOURCE_AUTO) : SOURCE_DEFAULT, on ? 1 : 0, 0.0);
     return on;
 }
 
@@ -449,14 +513,14 @@ bool ggml_env_switch_or(const char * name, bool fallback) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_BOOL, true, &i);
     const bool on = r.is_set ? r.ival != 0 : fallback;
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_AUTO, on ? 1 : 0, 0.0);
+    record(i, r.is_set && r.from_env ? SOURCE_ENV : SOURCE_AUTO, on ? 1 : 0, 0.0);
     return on;
 }
 
 int64_t ggml_env_int(const char * name) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_INT, false, &i);
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_DEFAULT, r.ival, 0.0);
+    record(i, r.is_set ? (r.from_env ? SOURCE_ENV : SOURCE_AUTO) : SOURCE_DEFAULT, r.ival, 0.0);
     return r.ival;
 }
 
@@ -464,14 +528,14 @@ int64_t ggml_env_int_or(const char * name, int64_t fallback) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_INT, true, &i);
     const int64_t v = r.is_set ? r.ival : fallback;
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_AUTO, v, 0.0);
+    record(i, r.is_set && r.from_env ? SOURCE_ENV : SOURCE_AUTO, v, 0.0);
     return v;
 }
 
 double ggml_env_float(const char * name) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_FLOAT, false, &i);
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_DEFAULT, 0, r.fval);
+    record(i, r.is_set ? (r.from_env ? SOURCE_ENV : SOURCE_AUTO) : SOURCE_DEFAULT, 0, r.fval);
     return r.fval;
 }
 
@@ -479,15 +543,16 @@ double ggml_env_float_or(const char * name, double fallback) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_FLOAT, true, &i);
     const double v = r.is_set ? r.fval : fallback;
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_AUTO, 0, v);
+    record(i, r.is_set && r.from_env ? SOURCE_ENV : SOURCE_AUTO, 0, v);
     return v;
 }
 
 const char * ggml_env_str(const char * name) {
     int i = 0;
     const knob_read r = read_knob(name, GGML_TUNABLE_STR, false, &i);
-    record(i, r.is_set ? SOURCE_ENV : SOURCE_DEFAULT, 0, 0.0);
-    return r.is_set ? getenv(name) : nullptr;
+    const char * val = r.is_set ? r.raw_value : nullptr;
+    record(i, r.is_set ? (r.from_env ? SOURCE_ENV : SOURCE_AUTO) : SOURCE_DEFAULT, 0, 0.0, val);
+    return val;
 }
 
 size_t ggml_tunables_count(void) {
@@ -536,7 +601,17 @@ bool ggml_tunables_dump(const char * path) {
             case GGML_TUNABLE_INT:   fprintf(f, "%" PRId64, s.ival.load()); break;
             case GGML_TUNABLE_FLOAT: fprintf(f, "%.17g", s.fval.load()); break;
             case GGML_TUNABLE_STR: {
-                const char * value = source == SOURCE_ENV ? getenv(k.name) : nullptr;
+                std::string copied;
+                const char * value = nullptr;
+                if (source == SOURCE_ENV) {
+                    value = getenv(k.name);
+                } else if (source == SOURCE_AUTO) {
+                    std::lock_guard<std::mutex> lock(g_sval_mutex);
+                    if (!g_svals[i].empty()) {
+                        copied = g_svals[i];
+                        value = copied.c_str();
+                    }
+                }
                 if (value != nullptr) {
                     json_string(f, value);
                 } else {
