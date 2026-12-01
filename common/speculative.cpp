@@ -5083,6 +5083,80 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
     return { type };
 }
 
+bool common_speculative_is_inkling2_dspark_gguf(const std::string & path, bool require_own_head) {
+    if (path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gguf_params = {
+        /* .no_alloc = */ true,
+        /* .ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return false;
+    }
+    const int64_t arch_id = gguf_find_key(gguf_ctx.get(), "general.architecture");
+    if (arch_id < 0 || gguf_get_kv_type(gguf_ctx.get(), arch_id) != GGUF_TYPE_STRING) {
+        return false;
+    }
+    if (std::string(gguf_get_val_str(gguf_ctx.get(), arch_id)) != "dflash") {
+        return false;
+    }
+    const int64_t rank_id = gguf_find_key(gguf_ctx.get(), "dflash.dspark.markov_rank");
+    if (rank_id < 0) {
+        return false;
+    }
+    bool has_markov_w1 = false;
+    bool has_tok_embd  = false;
+    bool has_tok_norm  = false;
+    bool has_output    = false;
+    auto scan_tensors = [&](const gguf_context * ctx) {
+        has_markov_w1 = has_markov_w1 || gguf_find_tensor(ctx, "markov_w1.weight") >= 0;
+        if (require_own_head) {
+            has_tok_embd = has_tok_embd || gguf_find_tensor(ctx, "token_embd.weight") >= 0;
+            has_tok_norm = has_tok_norm || gguf_find_tensor(ctx, "token_embd_norm.weight") >= 0;
+            has_output   = has_output   || gguf_find_tensor(ctx, "output.weight") >= 0;
+        }
+    };
+    auto satisfied = [&]() {
+        return has_markov_w1 && (!require_own_head || (has_tok_embd && has_tok_norm && has_output));
+    };
+    scan_tensors(gguf_ctx.get());
+    if (satisfied()) {
+        return true;
+    }
+    const int64_t split_count_id = gguf_find_key(gguf_ctx.get(), "split.count");
+    if (split_count_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), split_count_id) == GGUF_TYPE_UINT16) {
+        const uint16_t n_split = gguf_get_val_u16(gguf_ctx.get(), split_count_id);
+        uint16_t split_no = 0;
+        const int64_t split_no_id = gguf_find_key(gguf_ctx.get(), "split.no");
+        if (split_no_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), split_no_id) == GGUF_TYPE_UINT16) {
+            split_no = gguf_get_val_u16(gguf_ctx.get(), split_no_id);
+        }
+        if (n_split > 1) {
+            std::vector<char> buf(path.size() + 32, 0);
+            const int prefix_len = llama_split_prefix(buf.data(), buf.size(), path.c_str(), split_no, n_split);
+            if (prefix_len > 0) {
+                const std::string split_prefix(buf.data(), (size_t) prefix_len);
+                for (uint16_t idx = 0; idx < n_split && !satisfied(); ++idx) {
+                    if (idx == split_no) {
+                        continue;
+                    }
+                    const int shard_len = llama_split_path(buf.data(), buf.size(), split_prefix.c_str(), idx, n_split);
+                    if (shard_len <= 0) {
+                        continue;
+                    }
+                    gguf_context_ptr shard_ctx(gguf_init_from_file(buf.data(), gguf_params));
+                    if (shard_ctx) {
+                        scan_tensors(shard_ctx.get());
+                    }
+                }
+            }
+        }
+    }
+    return satisfied();
+}
+
 static uint32_t common_get_enabled_speculative_configs(const std::vector<common_speculative_type> & configs) {
     uint32_t result = 0;
     for (size_t i = 0; i < configs.size(); i++) {
@@ -5248,9 +5322,28 @@ common_params common_base_params_to_speculative(const common_params & params) {
                 std::fill_n(result.tensor_split, llama_max_devices(), 0.0f);
             }
         } else {
-            const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
-                    [](ggml_backend_dev_t d) { return d != nullptr; });
-            if (n_devs == 1 || result.split_mode == LLAMA_SPLIT_MODE_TENSOR || result.split_mode == LLAMA_SPLIT_MODE_DATA) {
+            const auto count_devs = [](const std::vector<ggml_backend_dev_t> & devs) {
+                return (size_t) std::count_if(devs.begin(), devs.end(),
+                        [](ggml_backend_dev_t d) { return d != nullptr; });
+            };
+            const size_t n_spec_devs = count_devs(params_spec.devices);
+            // Count only resolved draft devices; an explicit --spec-draft-device none ({nullptr}) yields 0.
+            size_t n_draft_devs = 0;
+            if (!result.devices.empty()) {
+                n_draft_devs = count_devs(result.devices);
+            } else {
+                for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                    auto * dev = ggml_backend_dev_get(i);
+                    if (ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+                        ++n_draft_devs;
+                    }
+                }
+            }
+            const bool inkling_dspark = common_speculative_is_inkling2_dspark_gguf(params_spec.mparams.path, /*require_own_head=*/true);
+            if (inkling_dspark && result.split_mode == LLAMA_SPLIT_MODE_TENSOR && n_draft_devs >= 2) {
+                // Keep tensor split for multi-device Inkling 2 DSpark; target proportions do not apply to the draft.
+                std::fill_n(result.tensor_split, llama_max_devices(), 0.0f);
+            } else if (n_spec_devs == 1 || result.split_mode == LLAMA_SPLIT_MODE_TENSOR || result.split_mode == LLAMA_SPLIT_MODE_DATA) {
                 result.split_mode = LLAMA_SPLIT_MODE_LAYER;
             }
         }
@@ -5383,10 +5476,20 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
 
-    const bool draft_tp = params.speculative.draft.split_mode == LLAMA_SPLIT_MODE_TENSOR;
-    if (draft_tp && (!has_draft || std::count_if(params.devices.begin(), params.devices.end(),
-            [](ggml_backend_dev_t dev) { return dev != nullptr; }) < 2)) {
-        LOG_ERR("%s: --spec-draft-split-mode tensor requires a separate draft and at least two listed devices\n", __func__);
+    const bool explicit_draft_tp = params.speculative.draft.split_mode == LLAMA_SPLIT_MODE_TENSOR;
+    const bool draft_tp = explicit_draft_tp || (has_draft && params.split_mode == LLAMA_SPLIT_MODE_TENSOR);
+    size_t n_draft_devs = std::count_if(params.devices.begin(), params.devices.end(),
+            [](ggml_backend_dev_t dev) { return dev != nullptr; });
+    if (params.devices.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_buffer_type(dev) != ggml_backend_cpu_buffer_type()) {
+                ++n_draft_devs;
+            }
+        }
+    }
+    if (draft_tp && (!has_draft || n_draft_devs < 2)) {
+        LOG_ERR("%s: --spec-draft-split-mode tensor requires a separate draft and at least two devices\n", __func__);
         return;
     }
 
@@ -5411,6 +5514,34 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
         if (inkling) {
+            if (!params.attn_mask_bits_explicit && !cparams.attn_mask_bits &&
+                    cparams.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+                auto dev_supports_bits = [](ggml_backend_dev_t dev) {
+                    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        return true;
+                    }
+                    const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+                    return reg != nullptr && strcmp(reg, "CUDA") == 0;
+                };
+                bool supported = params.n_gpu_layers == 0;
+                if (!supported) {
+                    if (!params.devices.empty()) {
+                        supported = std::all_of(params.devices.begin(), params.devices.end(), dev_supports_bits);
+                    } else {
+                        supported = true;
+                        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && !dev_supports_bits(dev)) {
+                                supported = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (supported) {
+                    cparams.attn_mask_bits = true;
+                }
+            }
             const uint32_t n_seq = std::max(1, params.n_parallel);
             const uint32_t block_rows = 8u*n_seq;
             const uint32_t output_rows = std::clamp(params.speculative.draft.n_max, 1, 7) + 1;
@@ -5427,7 +5558,14 @@ common_speculative_init_result::common_speculative_init_result(
             return;
         }
 
-        llama_context * ctx_dft = llama_init_from_model(model_dft, cparams);
+        llama_context * ctx_dft = nullptr;
+        {
+            common_scoped_env_defaults draft_env_defaults;
+            if (inkling) {
+                draft_env_defaults.apply_inkling2_serving_defaults(/*enable_rotated_experts=*/false);
+            }
+            ctx_dft = llama_init_from_model(model_dft, cparams);
+        }
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);
             return;

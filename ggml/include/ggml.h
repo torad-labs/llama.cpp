@@ -3079,6 +3079,11 @@ extern "C" {
     GGML_API int64_t ggml_env_int_or   (const char * name, int64_t fallback);
     GGML_API double  ggml_env_float_or (const char * name, double  fallback);
 
+    // thread-local fallback values used only when the process environment variable is unset
+    GGML_API void ggml_env_push_default(const char * name, const char * value);
+    GGML_API void ggml_env_pop_defaults(size_t count);
+    GGML_API bool ggml_env_is_set(const char * name);
+
     enum ggml_tunable_type {
         GGML_TUNABLE_BOOL,
         GGML_TUNABLE_INT,

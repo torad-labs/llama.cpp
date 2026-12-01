@@ -412,6 +412,8 @@ def make_plan(args):
         argv += ["--prompt-step-ms", str(args.prompt_step_ms)]
     if args.attn_mask_bits:
         argv += ["--attn-mask-bits"]
+    else:
+        argv += ["--no-attn-mask-bits"]
     if swa_kv:
         argv += ["--cache-type-k-swa", swa_kv, "--cache-type-v-swa", swa_kv]
     # The model card's sampling defaults; reasoning effort is left to the template's default of high
@@ -519,10 +521,8 @@ def make_plan(args):
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
         meta_graphs = min(args.meta_graphs or args.keep_graphs + prompt_headroom + args.checkpoint_rows, MAX_GRAPHS)
-        if args.keep_graphs != ENGINE_GRAPHS:
-            env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
-        if meta_graphs != ENGINE_META_GRAPHS:
-            env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
+        env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
+        env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
         set_default_on("LLAMA_GRAPH_PROMPT_KEPT", args.keep_prompt_graphs, "keep_prompt_graphs")
     else:
         env.update({"LLAMA_GRAPH_SLOTS": "3", "GGML_META_CAPTURE_GRAPHS": "4",
@@ -544,18 +544,16 @@ def make_plan(args):
             env.pop("LLAMA_PROMPT_SHAPE_SMALL", None)
         if args.prompt_shape_rows is not None:
             env["LLAMA_PROMPT_SHAPE_ROWS"] = str(args.prompt_shape_rows)
-    elif "prompt_shapes" in args.explicit:
-        env.pop("LLAMA_PROMPT_SHAPES", None)
-        env.pop("LLAMA_PROMPT_SHAPE_SMALL", None)
-        env.pop("LLAMA_PROMPT_SHAPE_ROWS", None)
+    else:
+        env["LLAMA_PROMPT_SHAPES"] = "0"
+        if "prompt_shapes" in args.explicit:
+            env.pop("LLAMA_PROMPT_SHAPE_SMALL", None)
+            env.pop("LLAMA_PROMPT_SHAPE_ROWS", None)
     if args.expert_row_limit is not None and args.expert_row_limit != 23:
         env["GGML_CUDA_MMVQ_KQUANT_MMID_MAX"] = str(args.expert_row_limit)
     elif "expert_row_limit" in args.explicit:
         env.pop("GGML_CUDA_MMVQ_KQUANT_MMID_MAX", None)
-    if args.expert_layout != "auto":
-        env["LLAMA_INKLING2_EXPERT_LAYOUT"] = args.expert_layout
-    else:
-        env.pop("LLAMA_INKLING2_EXPERT_LAYOUT", None)
+    env["LLAMA_INKLING2_EXPERT_LAYOUT"] = args.expert_layout
     if args.ledger or args.ledger_file is not None:
         env["GGML_LEDGER"] = "1"
         if args.ledger_file is not None:
@@ -590,8 +588,8 @@ def make_plan(args):
         env["GGML_CUDA_AR_WIRE_Q8"] = "1"
         env["GGML_CUDA_AR_GATHER_Q8"] = "1"
     else:
-        env.pop("GGML_CUDA_AR_WIRE_Q8", None)
-        env.pop("GGML_CUDA_AR_GATHER_Q8", None)
+        env["GGML_CUDA_AR_WIRE_Q8"] = "0"
+        env["GGML_CUDA_AR_GATHER_Q8"] = "0"
     return argv, env
 
 

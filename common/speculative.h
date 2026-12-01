@@ -140,6 +140,9 @@ std::vector<enum common_speculative_type> common_speculative_types_from_names(co
 // infer the spec types from the GGUF metadata of a draft model; empty if unknown
 std::vector<enum common_speculative_type> common_speculative_types_from_gguf(const std::string & path);
 
+// true when path is an Inkling 2 DSpark draft GGUF (dflash arch with markov_rank and markov_w1.weight)
+bool common_speculative_is_inkling2_dspark_gguf(const std::string & path, bool require_own_head = false);
+
 // convert string to type
 enum common_speculative_type common_speculative_type_from_name(const std::string & name);
 

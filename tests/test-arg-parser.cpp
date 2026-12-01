@@ -1,12 +1,17 @@
 #include "arg.h"
 #include "common.h"
 #include "download.h"
+#include "gguf.h"
 #include "llama.h"
 #include "speculative.h"
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include <sstream>
 #include <unordered_set>
@@ -454,6 +459,182 @@ static void test(void) {
             argv = {"binary_name", "--spec-draft-mtp-adaptive", bad};
             assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), adaptive, LLAMA_EXAMPLE_SERVER));
         }
+    }
+
+    {
+        common_params poll_def;
+        assert(poll_def.cpuparams.poll == 0);
+
+        auto write_dspark_gguf = [](const std::string & path, bool inkling, bool has_markov, bool own_head,
+                uint16_t split_no = 0, uint16_t split_count = 0) {
+            gguf_context * gctx = gguf_init_empty();
+            if (split_no == 0) {
+                gguf_set_val_str(gctx, "general.architecture", "dflash");
+                if (inkling) {
+                    gguf_set_val_u32(gctx, "dflash.dspark.markov_rank", 16);
+                }
+            }
+            if (split_count > 1) {
+                gguf_set_val_u16(gctx, "split.no", split_no);
+                gguf_set_val_u16(gctx, "split.count", split_count);
+            }
+            ggml_context * mctx = ggml_init({ggml_tensor_overhead() * 8 + 1024, nullptr, false});
+            auto add_tensor = [&](const char * name) {
+                ggml_tensor * t = ggml_new_tensor_2d(mctx, GGML_TYPE_F32, 4, 4);
+                ggml_set_name(t, name);
+                gguf_add_tensor(gctx, t);
+            };
+            if (has_markov) {
+                add_tensor("markov_w1.weight");
+            }
+            if (own_head) {
+                add_tensor("token_embd.weight");
+                add_tensor("token_embd_norm.weight");
+                add_tensor("output.weight");
+            }
+            assert(gguf_write_to_file(gctx, path.c_str(), false));
+            ggml_free(mctx);
+            gguf_free(gctx);
+        };
+        struct temp_dir_guard {
+            std::filesystem::path dir;
+            ~temp_dir_guard() {
+                if (!dir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(dir, ec);
+                }
+            }
+        } tmp_guard;
+        std::random_device rd;
+        std::mt19937_64 rng((uint64_t(rd()) << 32) ^ uint64_t(rd()));
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            std::ostringstream oss;
+            oss << "test-arg-parser-" << std::hex << rng();
+            auto candidate = std::filesystem::temp_directory_path() / oss.str();
+            if (std::filesystem::create_directory(candidate)) {
+                tmp_guard.dir = candidate;
+                break;
+            }
+        }
+        assert(!tmp_guard.dir.empty());
+        const std::string inkling_own_path      = (tmp_guard.dir / "inkling-dspark-own-head.gguf").string();
+        const std::string inkling_borrowed_path = (tmp_guard.dir / "inkling-dspark-borrowed-head.gguf").string();
+        const std::string plain_path            = (tmp_guard.dir / "plain-dspark.gguf").string();
+        const std::string shard1_path           = (tmp_guard.dir / "inkling-dspark-sharded-00001-of-00002.gguf").string();
+        const std::string shard2_path           = (tmp_guard.dir / "inkling-dspark-sharded-00002-of-00002.gguf").string();
+        write_dspark_gguf(inkling_own_path, true, true, true);
+        write_dspark_gguf(inkling_borrowed_path, true, true, false);
+        write_dspark_gguf(plain_path, false, true, true);
+        write_dspark_gguf(shard1_path, true, false, false, 0, 2);
+        write_dspark_gguf(shard2_path, true, true, true, 1, 2);
+
+        // non-Inkling DSpark keeps generic defaults (must not force 7/1/256)
+        common_params dspark_plain;
+        argv = {"binary_name", "--spec-type", "draft-dspark", "-md", plain_path.c_str()};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_plain, LLAMA_EXAMPLE_SERVER));
+        assert(dspark_plain.speculative.draft.n_max == 3);
+        assert(dspark_plain.speculative.draft.n_min == 0);
+        assert(dspark_plain.speculative.draft.n_ubatch == 0);
+
+        common_params dspark_explicit;
+        argv = {"binary_name", "--spec-type", "draft-dspark", "-md", inkling_own_path.c_str(),
+                "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-ubatch", "128"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_explicit, LLAMA_EXAMPLE_SERVER));
+        assert(dspark_explicit.speculative.draft.n_max == 3);
+        assert(dspark_explicit.speculative.draft.n_min == 0);
+        assert(dspark_explicit.speculative.draft.n_ubatch == 128);
+
+        common_params dspark_inferred;
+        argv = {"binary_name", "-md", inkling_own_path.c_str()};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_inferred, LLAMA_EXAMPLE_SERVER));
+        assert(dspark_inferred.speculative.draft.n_max == 7);
+        assert(dspark_inferred.speculative.draft.n_min == 1);
+        assert(dspark_inferred.speculative.draft.n_ubatch == 256);
+
+        common_params dspark_borrowed_inferred;
+        argv = {"binary_name", "-md", inkling_borrowed_path.c_str()};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_borrowed_inferred, LLAMA_EXAMPLE_SERVER));
+        assert(dspark_borrowed_inferred.speculative.draft.n_max == 7);
+        assert(dspark_borrowed_inferred.speculative.draft.n_min == 1);
+        assert(dspark_borrowed_inferred.speculative.draft.n_ubatch == 256);
+
+        common_params dspark_sharded_inferred;
+        argv = {"binary_name", "-md", shard1_path.c_str()};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_sharded_inferred, LLAMA_EXAMPLE_SERVER));
+        assert(dspark_sharded_inferred.speculative.draft.n_max == 7);
+        assert(dspark_sharded_inferred.speculative.draft.n_min == 1);
+        assert(dspark_sharded_inferred.speculative.draft.n_ubatch == 256);
+
+        common_params dspark_tp;
+        dspark_tp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+        dspark_tp.tensor_split[0] = 1.0f;
+        dspark_tp.devices = {
+            reinterpret_cast<ggml_backend_dev_t>(uintptr_t(1)),
+            reinterpret_cast<ggml_backend_dev_t>(uintptr_t(2)),
+        };
+        dspark_tp.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK};
+        dspark_tp.speculative.draft.mparams.path = inkling_own_path;
+        dspark_tp.speculative.draft.devices = dspark_tp.devices;
+        const auto dspark_tp_spec = common_base_params_to_speculative(dspark_tp);
+        assert(dspark_tp_spec.split_mode == LLAMA_SPLIT_MODE_TENSOR);
+        assert(dspark_tp_spec.tensor_split[0] == 0.0f);
+
+        // sharded own-head Inkling DSpark must also auto-select tensor mode
+        dspark_tp.speculative.draft.mparams.path = shard1_path;
+        assert(common_base_params_to_speculative(dspark_tp).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+
+        // borrowed-head Inkling DSpark must stay layer mode (dflash rejects tensor split without own head)
+        dspark_tp.speculative.draft.mparams.path = inkling_borrowed_path;
+        assert(common_base_params_to_speculative(dspark_tp).split_mode == LLAMA_SPLIT_MODE_LAYER);
+
+        // explicit --spec-draft-device none ({nullptr}) must stay layer mode even when target has 2+ GPUs
+        dspark_tp.speculative.draft.mparams.path = inkling_own_path;
+        dspark_tp.speculative.draft.devices = {nullptr};
+        assert(common_base_params_to_speculative(dspark_tp).split_mode == LLAMA_SPLIT_MODE_LAYER);
+
+        // single draft device stays layer mode
+        dspark_tp.speculative.draft.devices = {reinterpret_cast<ggml_backend_dev_t>(uintptr_t(1))};
+        assert(common_base_params_to_speculative(dspark_tp).split_mode == LLAMA_SPLIT_MODE_LAYER);
+
+        // non-Inkling DSpark draft must not auto-select tensor mode
+        dspark_tp.speculative.draft.mparams.path = plain_path;
+        dspark_tp.speculative.draft.devices = dspark_tp.devices;
+        assert(common_base_params_to_speculative(dspark_tp).split_mode == LLAMA_SPLIT_MODE_LAYER);
+
+        // thread-local env defaults must not be visible on another thread, must pop cleanly, and must survive ggml_tunables_dump
+        if (getenv("GGML_CUDA_ALLREDUCE") == nullptr && getenv("GGML_CUDA_AR_WIRE_Q8") == nullptr) {
+            {
+                common_scoped_env_defaults scoped;
+                std::string dynamic_val = "au";
+                dynamic_val += "to";
+                scoped.push_default("GGML_CUDA_ALLREDUCE", dynamic_val.c_str());
+                dynamic_val.assign(64, 'x');
+                scoped.push_default("GGML_CUDA_AR_WIRE_Q8", "1");
+                bool other_thread_saw_tls = true;
+                std::thread([&]() {
+                    other_thread_saw_tls = (ggml_env_str("GGML_CUDA_ALLREDUCE") != nullptr) ||
+                                           ggml_env_switch("GGML_CUDA_AR_WIRE_Q8");
+                }).join();
+                assert(!other_thread_saw_tls);
+                const char * ar = ggml_env_str("GGML_CUDA_ALLREDUCE");
+                assert(ar != nullptr && std::string(ar) == "auto");
+                assert(ggml_env_switch("GGML_CUDA_AR_WIRE_Q8") == true);
+            }
+            const std::string dump_path = (tmp_guard.dir / "tunables-dump.json").string();
+            assert(ggml_tunables_dump(dump_path.c_str()));
+            std::ifstream dump_in(dump_path);
+            std::ostringstream dump_buf;
+            dump_buf << dump_in.rdbuf();
+            assert(dump_buf.str().find("\"GGML_CUDA_ALLREDUCE\", \"type\": \"str\", \"value\": \"auto\", \"source\": \"auto\"") != std::string::npos);
+            assert(ggml_env_str("GGML_CUDA_ALLREDUCE") == nullptr);
+            assert(ggml_env_switch("GGML_CUDA_AR_WIRE_Q8") == false);
+        }
+
+        common_params mask_bits;
+        argv = {"binary_name", "--no-attn-mask-bits"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), mask_bits, LLAMA_EXAMPLE_SERVER));
+        assert(mask_bits.attn_mask_bits == false);
+        assert(mask_bits.attn_mask_bits_explicit == true);
     }
 
     {

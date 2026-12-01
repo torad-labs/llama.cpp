@@ -727,6 +727,18 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
             task.on_done();
         }
     }
+
+    if (common_speculative_is_inkling2_dspark_gguf(params.speculative.draft.mparams.path)) {
+        if (!params.speculative.draft.n_max_explicit) {
+            params.speculative.draft.n_max = 7;
+        }
+        if (!params.speculative.draft.n_min_explicit) {
+            params.speculative.draft.n_min = 1;
+        }
+        if (!params.speculative.draft.n_ubatch_explicit && params.speculative.draft.n_ubatch == 0) {
+            params.speculative.draft.n_ubatch = 256;
+        }
+    }
 }
 
 //
@@ -1291,6 +1303,17 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             exit(0);
         }
         params.lr.init();
+        if (common_speculative_is_inkling2_dspark_gguf(params.speculative.draft.mparams.path)) {
+            if (!params.speculative.draft.n_max_explicit) {
+                params.speculative.draft.n_max = 7;
+            }
+            if (!params.speculative.draft.n_min_explicit) {
+                params.speculative.draft.n_min = 1;
+            }
+            if (!params.speculative.draft.n_ubatch_explicit && params.speculative.draft.n_ubatch == 0) {
+                params.speculative.draft.n_ubatch = 256;
+            }
+        }
         if (ex == LLAMA_EXAMPLE_SERVER) {
             // A remote preset may still turn this process into a router. Only model processes apply kernel defaults.
             if (!params.glm53_profile.empty()) { common_glm53_profile_resolve(params.glm53_profile); }
@@ -3487,10 +3510,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--attn-mask-bits"},
-        "store the attention mask as one bit per KV cell instead of f16: 16x less compute buffer and host->device traffic for the mask (needs flash attention; CUDA and CPU backends) (default: off)",
-        [](common_params & params) {
-            params.attn_mask_bits = true;
+        {"--attn-mask-bits"}, {"--no-attn-mask-bits"},
+        "store the attention mask as one bit per KV cell instead of f16: 16x less compute buffer and host->device traffic for the mask (needs flash attention; CUDA and CPU backends) (default: auto, on for Inkling 2)",
+        [](common_params & params, bool value) {
+            params.attn_mask_bits = value;
+            params.attn_mask_bits_explicit = true;
         }
     ).set_env("LLAMA_ARG_ATTN_MASK_BITS"));
     add_opt(common_arg(
@@ -4422,6 +4446,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("--spec-draft-ubatch must be at least 1");
             }
             params.speculative.draft.n_ubatch = value;
+            params.speculative.draft.n_ubatch_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_UBATCH"));
     add_opt(common_arg(
@@ -4450,12 +4475,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
 
     add_opt(common_arg(
         {"--spec-draft-n-max"}, "N",
-        string_format("number of tokens to draft for speculative decoding (default: %d)", params.speculative.draft.n_max),
+        string_format("number of tokens to draft for speculative decoding (default: %d, or 7 for Inkling 2 draft-dspark)", params.speculative.draft.n_max),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft.n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4517,9 +4543,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_DSPARK_ADAPTIVE"));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
-        string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
+        string_format("minimum number of draft tokens to use for speculative decoding (default: %d, or 1 for Inkling 2 draft-dspark)", params.speculative.draft.n_min),
         [](common_params & params, int value) {
             params.speculative.draft.n_min = value;
+            params.speculative.draft.n_min_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MIN"));
     add_opt(common_arg(
@@ -4530,6 +4557,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_ubatch = value;
+            params.speculative.draft.n_ubatch_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
     add_opt(common_arg(

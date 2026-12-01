@@ -1805,7 +1805,7 @@ static bool ggml_cuda_ar_peer_alloc(ggml_cuda_ar_pipeline * p, int i, size_t byt
 // Sets up both inboxes and checks the link before a reduction relies on it: each device stores a pattern into the
 // peer's inbox, the host reads it back, and the inboxes are zeroed so no slot holds a call's token. False when the
 // cards cannot map each other's memory or the pattern does not arrive; the host paths then reduce everything.
-static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p) {
+static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p, size_t probe_bytes = 0) {
     for (int i = 0; i < p->n_devices; ++i) {
         for (int peer = 0; peer < p->n_devices; ++peer) {
             const auto & a = ggml_cuda_info().devices[p->devices[i]];
@@ -1820,7 +1820,8 @@ static bool ggml_cuda_ar_p2p_init(ggml_cuda_ar_pipeline * p) {
         }
     }
 
-    const int    n_packets = (int) (GGML_CUDA_AR_POOL_SIZE * ggml_cuda_ar_p2p_slot_packets(p));
+    const size_t slot_packets = probe_bytes > 0 ? (probe_bytes + 3) / 4 : ggml_cuda_ar_p2p_slot_packets(p);
+    const int    n_packets    = (int) (GGML_CUDA_AR_POOL_SIZE * slot_packets);
     const size_t bytes     = (size_t) n_packets * sizeof(uint2) * (p->n_devices - 1);
     for (int i = 0; i < p->n_devices; ++i) {
         if (!ggml_cuda_ar_peer_alloc(p, i, bytes, p->p2p[i])) {
@@ -1909,8 +1910,13 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 
     auto * p = new ggml_cuda_ar_pipeline{};
     p->n_devices        = n_devices;
+    const bool shared_gpu = ggml_cuda_devices_share_gpu(devices, n_devices);
+    const char * ar_env = ggml_env_str("GGML_CUDA_ALLREDUCE");
+    const bool auto_route = ar_env != nullptr && strcmp(ar_env, "auto") == 0;
+    // Under GGML_CUDA_ALLREDUCE=auto, 3+ distinct PCIe GPUs without NVLink default to the host copy-engine route.
+    const bool pcie_multi_host = auto_route && !shared_gpu && n_devices >= 3 && !ggml_cuda_devices_have_nvlink(devices, n_devices);
     p->copy_bytes       = GGML_CUDA_AR_COPY_MAX_BYTES;
-    p->copy_threshold   = (size_t) ggml_env_int("GGML_CUDA_AR_COPY_THRESHOLD");
+    p->copy_threshold   = (size_t) ggml_env_int_or("GGML_CUDA_AR_COPY_THRESHOLD", pcie_multi_host ? 1 : 1048576);
     // 0 = use the per-call heuristic (default).  Non-zero env value forces a
     // fixed chunk size for diagnostics, with a floor at COPY_CHUNK_BYTES_MIN.
     p->copy_chunk_bytes = (size_t) ggml_env_int("GGML_CUDA_AR_COPY_CHUNK_BYTES");
@@ -1931,11 +1937,12 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->wire_q8          = ggml_env_switch("GGML_CUDA_AR_WIRE_Q8");
     p->gather_q8        = ggml_env_switch("GGML_CUDA_AR_GATHER_Q8");
     // Wire bytes up to which the host LL path reduces (0 disables this path), capped at one chunk's size.
-    p->ll_max_bytes     = std::min((uint64_t) ggml_env_int("GGML_CUDA_AR_LL_MAX_BYTES"),
+    p->ll_max_bytes     = std::min((uint64_t) ggml_env_int_or("GGML_CUDA_AR_LL_MAX_BYTES", pcie_multi_host ? 0 : 16384),
                                    (uint64_t) GGML_CUDA_AR_MAX_BYTES);
     // The same for the LL kernel card to card (ggml_cuda_ar_p2p_init), which takes over from the limit above where it is
     // larger.
-    p->p2p_max_bytes    = std::min((uint64_t) ggml_env_int("GGML_CUDA_AR_P2P_MAX_BYTES"),
+    const bool p2p_max_bytes_is_set = ggml_env_is_set("GGML_CUDA_AR_P2P_MAX_BYTES");
+    p->p2p_max_bytes    = std::min((uint64_t) ggml_env_int_or("GGML_CUDA_AR_P2P_MAX_BYTES", pcie_multi_host ? 0 : 131072),
                                    (uint64_t) GGML_CUDA_AR_MAX_BYTES);
     // Default 1: a reduce whose only reader is a scatter by rows sums each element only on the rank that reads it.
     p->host_owner_rows  = ggml_env_switch("GGML_CUDA_AR_HOST_OWNER_ROWS");
@@ -2059,11 +2066,22 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
 
-    if (p->p2p_max_bytes > 0 && !ggml_cuda_ar_p2p_init(p)) {
+    const bool want_copy_peer = ggml_env_switch_or("GGML_CUDA_AR_COPY_PEER", !pcie_multi_host);
+    bool p2p_ok = false;
+    if (p->p2p_max_bytes > 0) {
+        p2p_ok = ggml_cuda_ar_p2p_init(p);
+        if (!p2p_ok) {
+            for (size_t i = 0; i < n_devices; ++i) {
+                ggml_cuda_ar_p2p_free(p, i);
+            }
+            p->p2p_max_bytes = 0;
+        }
+    } else if (pcie_multi_host && want_copy_peer && !p2p_max_bytes_is_set) {
+        // Explicit GGML_CUDA_AR_COPY_PEER=1 probes peer reachability when LL P2P defaulted to 0 via auto route.
+        p2p_ok = ggml_cuda_ar_p2p_init(p, 4096);
         for (size_t i = 0; i < n_devices; ++i) {
             ggml_cuda_ar_p2p_free(p, i);
         }
-        p->p2p_max_bytes = 0;
     }
 
     // Copy-engine path: device scratch sized for the largest piece copy_impl
@@ -2076,7 +2094,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     // the other's memory, unless GGML_CUDA_AR_COPY_PEER=0: each device then
     // copies its share straight into its peer's dev_tmp, which is mapped for
     // both cards.  A mapping that fails leaves the host staging.
-    p->copy_peer = p->p2p_max_bytes > 0 && ggml_env_switch("GGML_CUDA_AR_COPY_PEER");
+    p->copy_peer = p2p_ok && want_copy_peer;
     const size_t receive_bytes = p->copy_bytes * (n_devices - 1);
     for (size_t i = 0; p->copy_peer && i < n_devices; ++i) {
         if (!ggml_cuda_ar_peer_alloc(p, (int) i, receive_bytes, p->dev_tmp[i])) {
@@ -2178,13 +2196,6 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
 #endif
     // Ranks on one GPU share its work queues: in captured steps one rank's publish can queue behind the other ranks'
     // branches that wait on it, so these ranks keep their reductions on their compute streams.
-    bool shared_gpu = false;
-    for (size_t i = 0; i < n_devices; ++i) {
-        for (size_t j = i + 1; j < n_devices; ++j) {
-            shared_gpu = shared_gpu || ggml_cuda_info().devices[p->devices[i]].physical_device ==
-                                       ggml_cuda_info().devices[p->devices[j]].physical_device;
-        }
-    }
     if (p->ce_cap && shared_gpu) {
         GGML_LOG_INFO("%s: ranks share a GPU: copy-engine capture off, reductions stay off the copy engines\n", __func__);
         p->ce_cap         = false;
@@ -2244,7 +2255,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
     }
     p->host_slices = !ggml_env_switch("GGML_CUDA_AR_GATHER_HOST_SLICES_LEGACY") &&
-                     ggml_env_switch("GGML_CUDA_AR_GATHER_HOST_SLICES") && !p->gather_peer;
+                     ggml_env_switch_or("GGML_CUDA_AR_GATHER_HOST_SLICES", !pcie_multi_host) && !p->gather_peer;
     p->owner_slices = ggml_env_switch("GGML_CUDA_AR_GATHER_OWNER_SLICES") && p->gather_peer;
     bool recv_streams_ok = true;
     for (size_t i = 0; i < n_devices; ++i) {
