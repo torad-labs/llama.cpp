@@ -2307,6 +2307,21 @@ extern "C" {
             int                   n_vocab,
             bool                  first_nan);
 
+    // With a descriptor, returns I64 [k, 1, rows]. A vocabulary split gathers only shard statistics and compact records.
+    // Parameters are mirrored. reject_params is contiguous I32
+    // [4 + 2*max_q, rows]: draft, n_q, u_accept bits, u_residual bits, then (unique ascending token ID, q bits) pairs.
+    // For draft >= 0 supply a positive finite inverse temperature and uniforms in [0,1]. Return one record in part 0,
+    // drawing from max(p-q,0) in token ID order on rejection. A negative draft uses the ordinary draw/top-k path.
+    GGML_API struct ggml_tensor * ggml_top_k_candidates_reject(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * draw_params,
+            struct ggml_tensor  * reject_params,
+            int                   k,
+            int                   n_parts,
+            int                   n_vocab,
+            bool                  first_nan);
+
     // y = a*scale (scale broadcast over a, optional), each row of y scaled down to an L2 norm of at most threshold:
     // y * min(1, threshold/(|y| + eps))
     GGML_API struct ggml_tensor * ggml_norm_clip(

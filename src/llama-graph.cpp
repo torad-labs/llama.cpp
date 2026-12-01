@@ -2297,6 +2297,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     nextn            (params.nextn),
     candidates_first_nan (params.candidates_first_nan),
     candidates_sample    (params.candidates_sample),
+    reject_width         (params.reject_width),
     cand_draw            (params.cand_draw),
     cand_skip            (params.cand_skip),
     ctx0             (res->get_ctx()),
@@ -6189,6 +6190,7 @@ void llm_graph_input_cand_draw::set_input(const llama_ubatch * ubatch) {
     }
     const int64_t n_out = draw->ne[1];
     std::vector<int32_t> data(2 * (size_t) n_out, 0);
+    std::vector<int32_t> proposals(reject ? ggml_nelements(reject) : 0, -1);
     std::map<llama_seq_id, uint32_t> seq_occ;
     int64_t row = 0;
     for (uint32_t i = 0; i < ubatch->n_tokens && row < n_out; ++i) {
@@ -6204,11 +6206,19 @@ void llm_graph_input_cand_draw::set_input(const llama_ubatch * ubatch) {
                 const uint32_t occ = it->second.row_off + seq_occ[sid]++;
                 data[2*row + 0] = inv_bits;
                 data[2*row + 1] = (int32_t) (it->second.seed + occ * 0x9e3779b9u);
+                if (reject) {
+                    if (const auto * desc = it->second.at(ubatch->pos[i])) {
+                        std::copy(desc->begin(), desc->end(), proposals.begin() + row*reject->ne[0]);
+                    }
+                }
             }
         }
         ++row;
     }
     set_input_tensor(draw, data.data(), 0, data.size() * sizeof(int32_t));
+    if (reject) {
+        set_input_tensor(reject, proposals.data(), 0, ggml_nbytes(reject));
+    }
 }
 
 bool llm_graph_input_cand_draw::can_reuse(const llm_graph_params & params) {
@@ -6216,12 +6226,17 @@ bool llm_graph_input_cand_draw::can_reuse(const llm_graph_params & params) {
     return draw && draw->ne[1] == params.n_outputs;
 }
 
-ggml_tensor * llm_graph_context::build_inp_cand_draw() const {
+llm_graph_input_cand_draw * llm_graph_context::build_inp_cand_draw() const {
     auto inp = std::make_unique<llm_graph_input_cand_draw>(cand_draw);
     inp->draw = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_outputs);
     ggml_set_input(inp->draw);
     ggml_set_name(inp->draw, "inp_cand_draw");
-    return static_cast<llm_graph_input_cand_draw *>(res->add_input(std::move(inp)))->draw;
+    if (reject_width) {
+        inp->reject = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, reject_width, n_outputs);
+        ggml_set_input(inp->reject);
+        ggml_set_name(inp->reject, "inp_cand_reject");
+    }
+    return static_cast<llm_graph_input_cand_draw *>(res->add_input(std::move(inp)));
 }
 
 void llm_graph_input_cand_skip::set_input(const llama_ubatch * ubatch) {
@@ -6264,8 +6279,11 @@ ggml_tensor * llm_graph_context::build_cand_records(ggml_tensor * logits, int k,
     if (cand_skip && cparams.n_out_skip > 0) {
         return ggml_top_k_candidates_sample(ctx0, logits, nullptr, build_inp_cand_skip(), 1, cparams.n_logits_parts, n_vocab, true);
     }
-    ggml_tensor * draw = candidates_sample ? build_inp_cand_draw() : nullptr;
-    return ggml_top_k_candidates_sample(ctx0, logits, draw, nullptr, k, cparams.n_logits_parts, n_vocab, first_nan);
+    auto * inp = candidates_sample ? build_inp_cand_draw() : nullptr;
+    if (inp && inp->reject) {
+        return ggml_top_k_candidates_reject(ctx0, logits, inp->draw, inp->reject, k, cparams.n_logits_parts, n_vocab, first_nan);
+    }
+    return ggml_top_k_candidates_sample(ctx0, logits, inp ? inp->draw : nullptr, nullptr, k, cparams.n_logits_parts, n_vocab, first_nan);
 }
 
 // llama_set_output_candidates: one node takes the k largest logits of every output row, and the host reads those in place

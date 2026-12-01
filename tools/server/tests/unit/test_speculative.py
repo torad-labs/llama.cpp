@@ -7,12 +7,9 @@ import inkling_fixture as fx
 
 # We use a F16 MOE gguf as main model, and q4_0 as draft model
 
-server = ServerPreset.stories15m_moe()
-
 MODEL_DRAFT_FILE_URL = "https://huggingface.co/ggml-org-dev/tiny-llamas/resolve/main/stories15M-q4_0.gguf"
 
 def create_server():
-    global server
     server = ServerPreset.stories15m_moe()
     # set default values
     server.model_draft = download_file(MODEL_DRAFT_FILE_URL)
@@ -20,15 +17,15 @@ def create_server():
     server.spec_draft_n_min = 4
     server.spec_draft_n_max = 8
     server.fa = "off"
+    return server
 
 
-@pytest.fixture(autouse=True)
-def fixture_create_server():
+@pytest.fixture
+def server():
     return create_server()
 
 
-def test_with_and_without_draft():
-    global server
+def test_with_and_without_draft(server):
     request = {
         "prompt": "I believe the meaning of life is",
         "temperature": 0.2,
@@ -47,7 +44,7 @@ def test_with_and_without_draft():
     server.stop()
 
     # create new server with draft model
-    create_server()
+    server = create_server()
     server.start()
     res = server.make_request("POST", "/completion", data=request)
     assert res.status_code == 200
@@ -57,7 +54,7 @@ def test_with_and_without_draft():
     assert tokens_no_draft == tokens_draft
 
     server.stop()
-    create_server()
+    server = create_server()
     assert server.spec_draft_n_max is not None
     server.spec_synth_rates = [0.0] * server.spec_draft_n_max
     server.start()
@@ -69,8 +66,7 @@ def test_with_and_without_draft():
     assert res.body["tokens"] == tokens_no_draft
 
 
-def test_draft_respects_batch_capacity(tmp_path):
-    global server
+def test_draft_respects_batch_capacity(server, tmp_path):
     server.model_hf_repo = None
     server.model_hf_file = None
     server.model_file = server.model_draft
@@ -133,10 +129,9 @@ def test_draft_respects_batch_capacity(tmp_path):
         )
 
 
-def test_draft_acceptance_floor():
+def test_draft_acceptance_floor(server):
     # The other tests check that drafting happens, not that drafts are accepted.
     # This drafter/target pair is mismatched on purpose, so accept is only 15-17%.
-    global server
     server.start()
     for prompt in [
         "I believe the meaning of life is",
@@ -159,11 +154,10 @@ def test_draft_acceptance_floor():
         )
 
 
-def test_backend_sampling_lazy_grammar_mid_draft():
+def test_backend_sampling_lazy_grammar_mid_draft(server):
     # The model drafts for itself, so every draft is accepted and the token that triggers the lazy grammar sits
     # mid-verification: the rows after it were sampled on the backend without the grammar, so the verification must
     # end on that token and the slot continue on the CPU. The tokens match a CPU-sampled run.
-    global server
     server.model_hf_repo = None
     server.model_hf_file = None
     server.model_file = server.model_draft
@@ -198,7 +192,6 @@ def test_draft_token_probs(post_sampling: bool):
     # decoding one at a time, and the two round apart: up to 0.10 in logprob and 0.11 post-sampling over seed 4242 and
     # 0 to 63 on the CPU, where a prompt batch of the same tokens gives the drafted values; the tolerance is about twice
     # that. The runs may also sample apart at temperature 0.2, so the tokens are compared until they part
-    global server
     request = {
         "prompt": "I believe the meaning of life is",
         "temperature": 0.2,
@@ -210,8 +203,7 @@ def test_draft_token_probs(post_sampling: bool):
     }
 
     def run(draft: bool):
-        global server
-        create_server()
+        server = create_server()
         server.model_hf_repo = None
         server.model_hf_file = None
         server.model_file = server.model_draft
@@ -242,8 +234,7 @@ def test_draft_token_probs(post_sampling: bool):
         assert len(a[top]) == len(b[top]) > 0
 
 
-def test_different_draft_min_draft_max():
-    global server
+def test_different_draft_min_draft_max(server):
     test_values = [
         (1, 2),
         (1, 4),
@@ -269,8 +260,7 @@ def test_different_draft_min_draft_max():
         last_content = res.body["content"]
 
 
-def test_synth_is_deterministic():
-    global server
+def test_synth_is_deterministic(server):
     assert server.spec_draft_n_max is not None
     server.spec_synth_rates = [0.75 ** (i + 1) for i in range(server.spec_draft_n_max)]
     server.start()
@@ -291,8 +281,7 @@ def test_synth_is_deterministic():
     assert responses[0].body["timings"]["draft_n_accepted"] == responses[1].body["timings"]["draft_n_accepted"]
 
 
-def test_synth_ignores_target_tokens():
-    global server
+def test_synth_ignores_target_tokens(server):
     assert server.spec_draft_n_max is not None
     server.spec_synth_rates = [1.0] * server.spec_draft_n_max
     server.start()
@@ -329,8 +318,7 @@ def test_synth_ignores_target_tokens():
     assert res.body["stop_type"] == "limit"
 
 
-def test_draft_n_ubatch_smaller_than_target():
-    global server
+def test_draft_n_ubatch_smaller_than_target(server):
     request = {
         "prompt": "I believe the meaning of life is",
         "temperature": 0.0,
@@ -355,8 +343,7 @@ def test_draft_n_ubatch_smaller_than_target():
     assert res_small.body["tokens"] == res_default.body["tokens"]
 
 
-def test_slot_ctx_not_exceeded():
-    global server
+def test_slot_ctx_not_exceeded(server):
     server.n_ctx = 256
     server.start()
     res = server.make_request("POST", "/completion", data={
@@ -369,8 +356,7 @@ def test_slot_ctx_not_exceeded():
     assert len(res.body["content"]) > 0
 
 
-def test_with_ctx_shift():
-    global server
+def test_with_ctx_shift(server):
     server.n_ctx = 256
     server.enable_ctx_shift = True
     server.start()
@@ -391,8 +377,7 @@ def test_with_ctx_shift():
     (1, 2),
     (2, 2),
 ])
-def test_multi_requests_parallel(n_slots: int, n_requests: int):
-    global server
+def test_multi_requests_parallel(server, n_slots: int, n_requests: int):
     server.n_slots = n_slots
     server.start()
     tasks = []
@@ -408,10 +393,9 @@ def test_multi_requests_parallel(n_slots: int, n_requests: int):
         assert match_regex("(wise|kind|owl|answer)+", res.body["content"])
 
 
-def test_mtp_vocab_without_draft_mtp_is_refused(tmp_path):
+def test_mtp_vocab_without_draft_mtp_is_refused(server, tmp_path):
     # the draft-mtp options are read only when the MTP head drafts: without --spec-type draft-mtp no draft context
     # is built and the file would never be opened, so the server refuses them at load instead of serving without them
-    global server
     server.model_draft = None
     server.spec_type = None
     vocab = tmp_path / "vocab.i32"
@@ -802,6 +786,74 @@ def test_inkling_dspark_stochastic_verify_reads_top_k(inkling_pair, monkeypatch)
     assert counts.get("temp.whole", 0) == 0, counts
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_inkling_probabilistic_verify_reads_only_verdicts(inkling_pair, monkeypatch, legacy, record_property):
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    monkeypatch.setenv("LLAMA_SPEC_REJECT_GPU_LEGACY", str(int(legacy)))
+    s = create_inkling_server(inkling_pair, "probabilistic")
+    if s.n_gpu_layer == 0:
+        pytest.skip("CUDA verify route")
+    s.start()
+    try:
+        before = s.make_request("GET", "/ledger").body["slots"]
+        observed = {}
+        for seed in range(1000):
+            tokens = inkling_reply(s, seed, 1.0)["tokens"]
+            row = observed.setdefault(tokens[0], {})
+            row[tokens[1]] = row.get(tokens[1], 0) + 1
+        assert spec_reject_rows(s) > 0
+        slots = s.make_request("GET", "/ledger").body["slots"]
+
+        def count(route):
+            return slots.get("spec.verify_rows.temp." + route, {}).get("sum", 0)
+
+        def delta(key):
+            name = "inkling2.target." + key + "_readback_bytes"
+            return slots.get(name, {}).get("sum", 0) - before.get(name, {}).get("sum", 0)
+
+        record_property("record_readback_bytes", delta("record"))
+        record_property("logits_readback_bytes", delta("logits"))
+        record_property("verify_reject_rows", count("reject"))
+        assert (delta("logits") > 0) == legacy
+        if not legacy:
+            assert delta("record") > 0
+        assert (count("reject") > 0) != legacy
+        assert (count("whole") > 0) == legacy
+        post = s.make_request("POST", "/completion", data={
+            "prompt": INKLING_PROMPT, "temperature": 1.0, "top_k": 0, "top_p": 1.0, "min_p": 0.0,
+            "n_probs": 128, "post_sampling_probs": True, "n_predict": 12, "seed": 7,
+        })
+        assert post.status_code == 200
+        rows = post.body["completion_probabilities"]
+        assert len(rows) == 12
+        for row in rows:
+            assert 0.0 < row["prob"] < 1.0
+            assert row["prob"] == pytest.approx(next(p["prob"] for p in row["top_probs"] if p["id"] == row["id"]))
+        if not legacy:
+            # At position one, p depends on the first token. Weight each conditional reference by its observed prefix count.
+            expected, actual = {}, {}
+            for prefix, obs in observed.items():
+                ref = s.make_request("POST", "/completion", data={
+                    "prompt": INKLING_PROMPT + [prefix], "temperature": 1.0, "top_p": 1.0, "top_k": 0,
+                    "min_p": 0.0, "n_probs": 128, "n_predict": 1, "seed": 19,
+                })
+                assert ref.status_code == 200
+                for cand in ref.body["completion_probabilities"][0]["top_logprobs"]:
+                    tok = cand["id"]
+                    expected[tok] = expected.get(tok, 0) + sum(obs.values()) * math.exp(cand["logprob"])
+                for tok, n in obs.items():
+                    actual[tok] = actual.get(tok, 0) + n
+            cells = [(e, actual.get(t, 0)) for t, e in expected.items() if e >= 5]
+            small = [t for t, e in expected.items() if e < 5]
+            if sum(expected[t] for t in small) >= 5:
+                cells.append((sum(expected[t] for t in small), sum(actual.get(t, 0) for t in small)))
+            dof = len(cells) - 1
+            assert dof > 0
+            assert sum((o - e)**2/e for e, o in cells) < dof + 6 * math.sqrt(2 * dof)
+    finally:
+        s.stop()
+
+
 def test_inkling_dspark_pure_temp_verify_uses_sample_route(inkling_pair, monkeypatch):
     monkeypatch.setenv("GGML_LEDGER", "1")
     s = create_inkling_server(inkling_pair, "greedy")
@@ -963,6 +1015,23 @@ def test_inkling_ngram_multi_ubatch_pure_temp_draws_differ(tmp_path, monkeypatch
     assert drafted > 0 and accepted >= 3
     assert counts.get("temp.sample", 0) > 0, counts
     assert counts.get("temp.whole", 0) == 0, counts
+
+
+@pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")
+def test_inkling_dspark_tp4_reads_rejection_verdicts(inkling_tp4, monkeypatch):
+    monkeypatch.setenv("GGML_LEDGER", "1")
+    monkeypatch.setenv("LLAMA_ARG_SPEC_DRAFT_SPLIT_MODE", "tensor")
+    s = create_inkling_server(inkling_tp4, "probabilistic")
+    s.start()
+    try:
+        for seed in range(12):
+            assert len(inkling_reply(s, seed, 0.8)["tokens"]) == 4
+        assert spec_reject_rows(s) > 0
+        slots = s.make_request("GET", "/ledger").body["slots"]
+        assert slots["spec.verify_rows.temp.reject"]["sum"] > 0
+        assert slots.get("spec.verify_rows.temp.whole", {}).get("sum", 0) == 0
+    finally:
+        s.stop()
 
 
 @pytest.mark.skipif(os.environ.get("INKLING_DSPARK_TP4") != "1", reason="requires four logical CUDA devices")

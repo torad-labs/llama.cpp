@@ -3064,7 +3064,11 @@ struct ggml_cplan ggml_graph_plan(
                 case GGML_OP_TOP_K:
                 case GGML_OP_TOP_K_CANDIDATES:
                     {
-                        cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
+                        const int stage = node->op == GGML_OP_TOP_K ? TOPK_LOCAL : ggml_get_op_params_i32(node, 4);
+                        if (stage != TOPK_STATS && stage != TOPK_MERGE) {
+                            const int64_t stats = stage == TOPK_LOCAL && node->src[3] ? TK_Q + (node->src[3]->ne[0] - 4)/2 : 0;
+                            cur += sizeof(int32_t)*MAX(node->src[0]->ne[0], stats)*n_tasks;
+                        }
                     } break;
                 case GGML_OP_LOOP_CONTROL:
                     {

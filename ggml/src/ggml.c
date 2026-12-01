@@ -5520,6 +5520,47 @@ struct ggml_tensor * ggml_top_k_candidates_sample(
     return result;
 }
 
+struct ggml_tensor * ggml_top_k_candidates_reject(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * draw_params,
+        struct ggml_tensor  * reject_params,
+        int                   k,
+        int                   n_parts,
+        int                   n_vocab,
+        bool                  first_nan) {
+    GGML_ASSERT(n_parts > 0);
+    if (reject_params) {
+        GGML_ASSERT(draw_params && reject_params->type == GGML_TYPE_I32 && ggml_is_contiguous(reject_params));
+        GGML_ASSERT(ggml_is_matrix(reject_params) && reject_params->ne[1] == a->ne[1]);
+        GGML_ASSERT(reject_params->ne[0] >= 4 && reject_params->ne[0] <= INT32_MAX && reject_params->ne[0] % 2 == 0);
+    }
+    struct ggml_tensor * result = ggml_top_k_candidates_sample(ctx, a, draw_params, NULL, k, reject_params ? 1 : n_parts, n_vocab, first_nan);
+    result->src[3] = reject_params;
+    if (!reject_params || n_parts == 1) { return result; }
+
+    struct ggml_tensor * stats = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, TK_Q + (reject_params->ne[0] - 4)/2, n_parts, a->ne[1]);
+    stats->op = result->op;
+    stats->src[0] = a;
+    stats->src[1] = draw_params;
+    stats->src[3] = reject_params;
+    memcpy(stats->op_params, result->op_params, sizeof(stats->op_params));
+    ggml_set_op_params_i32(stats, 4, TOPK_STATS);
+
+    struct ggml_tensor * records = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 2*(int64_t)k, n_parts, a->ne[1]);
+    records->op = result->op;
+    records->src[0] = a;
+    records->src[1] = draw_params;
+    records->src[3] = reject_params;
+    records->src[4] = ggml_backend_meta_gather(ctx, stats);
+    memcpy(records->op_params, result->op_params, sizeof(records->op_params));
+    ggml_set_op_params_i32(records, 4, TOPK_RECORDS);
+
+    result->src[0] = ggml_backend_meta_gather(ctx, records);
+    ggml_set_op_params_i32(result, 4, TOPK_MERGE);
+    return result;
+}
+
 // ggml_norm_clip
 
 struct ggml_tensor * ggml_norm_clip(

@@ -10,9 +10,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern struct llama_sampler * llama_sampler_init_dry_testing(float dry_multiplier, float dry_base, int32_t dry_allowed_length, int32_t dry_penalty_last_n, const std::vector<std::vector<llama_token>>& seq_breakers);
@@ -825,6 +827,165 @@ static void test_chain_sample_row() {
     llama_sampler_free(bare);
 }
 
+static llama_sampler_ptr reject_chain(float temp, int32_t n, const std::vector<llama_logit_bias> & bias = {}) {
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    if (!bias.empty()) {
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_logit_bias(n, (int32_t) bias.size(), bias.data()));
+    }
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(temp));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(42));
+    return chain;
+}
+
+static void test_chain_reject_row() {
+    const int n = 1027;
+    auto chain = reject_chain(1.0f, n);
+    std::vector<float> x(n, -INFINITY);
+    std::vector<llama_token_data> q = { {1026, 0, 0.125f}, {-1, 0, 1}, {0, 0, 0.875f}, {n, 0, 1} };
+    auto draw = [&](double accept, double residual) {
+        return llama_sampler_chain_reject_row(chain.get(), x.data(), (int32_t) x.size(), 0, q.data(), q.size(), accept, residual);
+    };
+    if (!llama_sampler_chain_takes_row(chain.get())) {
+        GGML_ASSERT(draw(0, 0) == LLAMA_TOKEN_NULL);
+        return;
+    }
+
+    // Four equal weights: on rejection token 1026 comes first, then 257 and 769 outside q.
+    x[0] = x[257] = x[769] = x[1026] = 1.0f;
+    const double accept = 0.25f/0.875f;
+    GGML_ASSERT(draw(std::nextafter(accept, 0.0), 0) == 0);
+    GGML_ASSERT(draw(accept, 0) == 1026);
+    GGML_ASSERT(draw(1, 0.2) == 257);
+    GGML_ASSERT(draw(1, 0.6) == 257);
+    GGML_ASSERT(draw(1, std::nextafter(0.6, 1.0)) == 769);
+    GGML_ASSERT(draw(1, 1) == 769);
+    q = { {0, 0, 1} };
+    x[0] = -INFINITY;
+    GGML_ASSERT(draw(0, 0) == 257);
+    x[257] = -150.0f; // zero at the final scale, not at its block's scale
+    GGML_ASSERT(draw(0, 0) == 769);
+
+    // The block sum minus q rounds to zero although the block has one positive weight outside q.
+    x.assign(n, -INFINITY);
+    x[256] = 0;
+    x[257] = -50;
+    q = { {0, 0, 0.5f}, {256, 0, 0.5f} };
+    GGML_ASSERT(draw(1, 1) == 256); // all representable residual mass is in q
+    q = { {0, 0, 0}, {256, 0, 1} };
+    GGML_ASSERT(draw(1, 0) == 257);
+
+    // An in-support endpoint with no outside mass must not return the rejected draft.
+    x.assign(n, -INFINITY);
+    x[257] = x[769] = 0;
+    q = { {769, 0, 0.25f}, {0, 0, 0.5f}, {257, 0, 0.25f} };
+    GGML_ASSERT(draw(1, 0) == 257 && draw(1, 0.5) == 769 && draw(1, 1) == 769);
+
+    // At u=1 the SIMD sum counts tiny weights that the token-by-token walk loses after token 1.
+    x.assign(n, -INFINITY);
+    x[1] = 0;
+    std::fill(x.begin() + 2, x.begin() + 256, -39.0f);
+    q = { {0, 0, 1} };
+    GGML_ASSERT(draw(1, 1) == 255);
+
+    // Test the float p_x and p_x/q_x cut, not a ratio computed in double.
+    x.assign(3, 0);
+    q = { {0, 0, 1} };
+    GGML_ASSERT(draw(std::nextafter(double(1.0f/3.0f), 0.0), 0) == 0);
+    GGML_ASSERT(draw(1.0f/3.0f, 0) == 1);
+
+    // Float division by 1.5 ties these logits; subtracting first or multiplying by an inverse need not.
+    chain = reject_chain(1.5f, n);
+    x.assign(n, -INFINITY);
+    x[0] = 25165826.0f;
+    x.back() = 25165828.0f;
+    GGML_ASSERT(draw(std::nextafter(0.5, 0.0), 0) == 0 && draw(0.5, 0) == n - 1);
+
+    // In a poisoned sum the old walk returns the last positive weight outside q at the global scale.
+    chain = reject_chain(1.0f, n);
+    x.assign(n, -INFINITY);
+    x[0] = x[3] = 0;
+    x[300] = NAN;
+    x[511] = 150;
+    x[777] = 149;
+    x.back() = 0;
+    GGML_ASSERT(draw(0, 0) == 777);
+    x[1024] = NAN; // lane zero of the final group poisons the horizontal maximum too
+    GGML_ASSERT(draw(0, 1) == 0);
+    x.assign(n, -INFINITY);
+    GGML_ASSERT(draw(0, 0) == 0);
+    x[511] = INFINITY;
+    GGML_ASSERT(draw(0, 0) == 0);
+
+    chain = reject_chain(INFINITY, n);
+    x.assign(8, 3);
+    GGML_ASSERT(draw(0, 0) == 0 && draw(1, 0) == 1);
+    x.push_back(3); // -inf padding divided by infinite temperature gives NaN
+    GGML_ASSERT(draw(0, 0) == 8);
+    chain = reject_chain(0.25f, n);
+    x.assign(n, -std::numeric_limits<float>::max());
+    x.back() = 0; // earlier quotients overflow to -inf, but the row has one live token
+    GGML_ASSERT(draw(0, 0) == n - 1);
+    x.back() = std::numeric_limits<float>::max();
+    GGML_ASSERT(draw(0, 0) == 0);
+    for (float temp : {0.0f, -1.0f, float(NAN)}) {
+        chain = reject_chain(temp, n);
+        GGML_ASSERT(draw(0, 0) == LLAMA_TOKEN_NULL);
+    }
+}
+
+// Place a draw in the middle of every positive residual interval of a scalar full-row softmax.
+static void test_chain_reject_row_reference() {
+    const int n = 1291;
+    const float temp = 0.7f;
+    const std::vector<llama_logit_bias> bias = { {517, 0.5f}, {258, -INFINITY}, {517, 1.5f}, {0, -2.0f} };
+    auto chain = reject_chain(temp, n, bias);
+    if (!llama_sampler_chain_takes_row(chain.get())) {
+        return;
+    }
+    std::vector<float> x(n, -INFINITY);
+    for (int i = 0; i < n; i += 43) {
+        x[i] = float(i/256) + 0.25f*(i%7);
+    }
+    x[517] = 4;
+    x.back() = 6;
+    const std::vector<llama_token_data> q = { {n - 1, 0, 0.01f}, {0, 0, 0.8f}, {258, 0, 0.1f}, {517, 0, 0.09f} };
+    auto scaled = x;
+    for (const auto & lb : bias) {
+        scaled[lb.token] += lb.bias;
+    }
+    for (auto & l : scaled) {
+        l /= temp;
+    }
+    const float max_l = *std::max_element(scaled.begin(), scaled.end());
+    std::vector<double> p(n);
+    std::transform(scaled.begin(), scaled.end(), p.begin(), [max_l](float l) { return std::exp(double(l - max_l)); });
+    const double z = std::accumulate(p.begin(), p.end(), 0.0);
+    std::vector<double> proposal(n, -1);
+    for (const auto & t : q) {
+        proposal[t.id] = t.p;
+    }
+    std::vector<std::pair<llama_token, double>> intervals;
+    double total = 0;
+    for (bool on_q : {true, false}) {
+        for (int i = 0; i < n; ++i) {
+            if ((proposal[i] >= 0) != on_q) {
+                continue;
+            }
+            const double r = p[i]/z - (on_q ? proposal[i] : 0);
+            if (r > 0) {
+                total += r;
+                intervals.emplace_back(i, total);
+            }
+        }
+    }
+    double prev = 0;
+    for (const auto & interval : intervals) {
+        const double u = (prev + interval.second)/(2*total);
+        GGML_ASSERT(llama_sampler_chain_reject_row(chain.get(), x.data(), n, 0, q.data(), q.size(), 1, u) == interval.first);
+        prev = interval.second;
+    }
+}
+
 static void test_greedy_static_exclusions() {
     const llama_logit_bias deny[] = {{1, -INFINITY}, {1, -INFINITY}, {3, -INFINITY}};
     llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
@@ -858,6 +1019,8 @@ int main(void) {
     test_dist_singleton_rng();
     test_dist_coupled();
     test_chain_sample_row();
+    test_chain_reject_row();
+    test_chain_reject_row_reference();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

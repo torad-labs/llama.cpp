@@ -2903,14 +2903,57 @@ bool llama_context::set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_
         return false;
     }
     cand.seqs[seq_id] = candidates_info::SEQ_TEMP_SAMPLE;
-    cand.draw[seq_id] = { 1.0f / temp, seed, 0 };
+    cand.draw[seq_id] = { 1.0f / temp, seed, 0, {} };
     cand.skip.erase(seq_id);
     return true;
+}
+
+bool llama_context::supports_seq_temp_reject() const {
+    static const bool legacy = ggml_env_switch("LLAMA_SPEC_REJECT_GPU_LEGACY");
+    if (legacy || model.arch != LLM_ARCH_INKLING2) {
+        return false;
+    }
+    auto dev = model.dev_output();
+    auto cuda = [](ggml_backend_dev_t d) {
+        return d && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(d)), "CUDA") == 0;
+    };
+    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) {
+        auto * backend = backend_from_dev(dev);
+        if (!backend) { return false; }
+        for (size_t i = 0; i < ggml_backend_meta_n_backends(backend); ++i) {
+            if (!cuda(ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, i)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return cuda(dev);
+}
+
+void llama_context::set_seq_reject_row(llama_seq_id seq_id, llama_pos pos, llama_token draft,
+        const llama_token_data * q, size_t n_q, float u_accept, float u_residual) {
+    GGML_ASSERT(n_q <= (size_t) model.vocab.n_tokens() && draft >= 0 && draft < model.vocab.n_tokens());
+    std::vector<llama_token_data> sorted;
+    if (n_q) {
+        sorted.assign(q, q + n_q);
+        std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.id < b.id; });
+    }
+    auto & desc = cand.draw.at(seq_id).proposals[pos];
+    desc.resize(4 + 2*n_q);
+    desc[0] = draft;
+    desc[1] = (int32_t) n_q;
+    memcpy(&desc[2], &u_accept, sizeof(float));
+    memcpy(&desc[3], &u_residual, sizeof(float));
+    for (size_t i = 0; i < n_q; ++i) {
+        desc[4 + 2*i] = sorted[i].id;
+        memcpy(&desc[5 + 2*i], &sorted[i].p, sizeof(float));
+    }
 }
 
 void llama_context::set_seq_sample_seed(llama_seq_id seq_id, uint32_t seed) {
     const auto it = cand.draw.find(seq_id);
     if (it != cand.draw.end()) {
+        it->second.proposals.clear();
         it->second.seed = seed;
         it->second.row_off = 0;
     }
@@ -2932,6 +2975,9 @@ llama_sampling_row_route llama_context::get_sampling_row_route_ith(int32_t idx) 
         case candidates_info::ROW_SKIP_RECORDS:
         case candidates_info::ROW_CUT_SKIP:
             return LLAMA_SAMPLING_ROW_SKIP;
+        case candidates_info::ROW_REJECT_RECORDS:
+        case candidates_info::ROW_CUT_REJECT:
+            return LLAMA_SAMPLING_ROW_REJECT;
         case candidates_info::ROW_SAMPLE_RECORDS:
         case candidates_info::ROW_CUT_SAMPLE:
             return LLAMA_SAMPLING_ROW_SAMPLE;
@@ -3012,10 +3058,12 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
     }
 
     if (cand.state[j] == candidates_info::ROW_RECORDS || cand.state[j] == candidates_info::ROW_DRAFT_RECORDS ||
-            cand.state[j] == candidates_info::ROW_GREEDY_RECORDS || cand.state[j] == candidates_info::ROW_SAMPLE_RECORDS) {
+            cand.state[j] == candidates_info::ROW_GREEDY_RECORDS || cand.state[j] == candidates_info::ROW_SAMPLE_RECORDS ||
+            cand.state[j] == candidates_info::ROW_REJECT_RECORDS) {
         const bool draft  = cand.state[j] == candidates_info::ROW_DRAFT_RECORDS;
         const bool greedy = cand.state[j] == candidates_info::ROW_GREEDY_RECORDS;
-        const bool sample = cand.state[j] == candidates_info::ROW_SAMPLE_RECORDS;
+        const bool reject = cand.state[j] == candidates_info::ROW_REJECT_RECORDS;
+        const bool sample = reject || cand.state[j] == candidates_info::ROW_SAMPLE_RECORDS;
         // a record is a token id under its logit's bits. A key orders them as common_sampler_top_k_candidates orders a
         // whole row, by the logit and then the id: the logit's bits in the order of its value (-0 as +0, a NaN below every
         // number) over the id's complement
@@ -3076,7 +3124,7 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
         }
 
         cand.count[j] = (uint32_t) keys.size();
-        cand.state[j] = sample ? candidates_info::ROW_CUT_SAMPLE : greedy ? candidates_info::ROW_CUT_GREEDY : candidates_info::ROW_CUT;
+        cand.state[j] = reject ? candidates_info::ROW_CUT_REJECT : sample ? candidates_info::ROW_CUT_SAMPLE : greedy ? candidates_info::ROW_CUT_GREEDY : candidates_info::ROW_CUT;
     }
 
     row.sampled_logits   = logits_row;
@@ -3084,7 +3132,8 @@ bool llama_context::get_candidates_ith(int32_t idx, llama_sampling_row & row) {
     row.n_sampled_logits = cand.count[j];
     row.n_candidates     = cand.count[j];
     row.greedy_candidates = cand.state[j] == candidates_info::ROW_CUT_GREEDY || cand.state[j] == candidates_info::ROW_CUT_SKIP;
-    if (cand.state[j] == candidates_info::ROW_CUT_SAMPLE && cand.count[j] > 0) {
+    row.rejection_decided = cand.state[j] == candidates_info::ROW_CUT_REJECT;
+    if ((row.rejection_decided || cand.state[j] == candidates_info::ROW_CUT_SAMPLE) && cand.count[j] > 0) {
         row.token = ids_row[0];
     }
 
@@ -5133,7 +5182,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
         bool rows_cand  = false; // the graph gives candidates, so only the rows named whole below are read whole
         if (ggml_tensor * t_cand = res->get_cand(); t_cand && n_outputs > 0) {
             // a skip graph gives skip records for greedy rows only, and every other row of its ubatch is read whole
-            const bool skip = t_cand->src[2] != nullptr;
+            const bool skip = t_cand->op == GGML_OP_TOP_K_CANDIDATES && t_cand->src[2] != nullptr;
             // a context in skip mode cuts greedy rows only in a skip graph (the graph params above)
             const bool greedy_cut = cparams.n_out_skip <= 0 || skip;
             const uint32_t width = (uint32_t) (t_cand->ne[0]*t_cand->ne[1]);
@@ -5163,6 +5212,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
                 cand.rec_off[row] = (size_t) n_outputs_prev*cand.n_record + (size_t) (row - n_outputs_prev)*width;
                 cand.rec_n[row]   = width;
                 cand.state[row++] = !as_cand ? candidates_info::ROW_WHOLE :
+                    is_sample && cand.draw.at(seq->first).at(ubatch.pos[i]) ? candidates_info::ROW_REJECT_RECORDS :
                     is_sample ? candidates_info::ROW_SAMPLE_RECORDS :
                     is_greedy && skip ? candidates_info::ROW_SKIP_RECORDS :
                     is_greedy ? candidates_info::ROW_GREEDY_RECORDS :
@@ -5193,6 +5243,10 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
             ggml_backend_t backend_cand = ggml_backend_sched_get_tensor_backend(sched_res, t_cand);
             GGML_ASSERT(backend_cand != nullptr);
             note_readback_backend(backend_cand);
+            if (ggml_ledger_on() && model.arch == LLM_ARCH_INKLING2 && !llama_model_is_inkling_draft(model)) {
+                static const int bytes = ggml_ledger_slot("inkling2.target.record_readback_bytes");
+                ggml_ledger_add(bytes, ggml_nbytes(t_cand));
+            }
             ggml_backend_tensor_get_async(backend_cand, t_cand, cand.records.data + (size_t) n_outputs_prev*cand.n_record, 0, ggml_nbytes(t_cand));
             if (auto * draw = res->t_draft_draw) {
                 const size_t stride = 1 + 3*cand.k;
@@ -5211,6 +5265,15 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
             note_readback_backend(backend_res);
 
             float * logits_out = logits.data + n_outputs_prev*n_vocab;
+            auto read_rows = [&](size_t row, size_t count) {
+                const size_t bytes = count*n_vocab*sizeof(float);
+                if (ggml_ledger_on() && model.arch == LLM_ARCH_INKLING2 && !llama_model_is_inkling_draft(model)) {
+                    static const int slot = ggml_ledger_slot("inkling2.target.logits_readback_bytes");
+                    ggml_ledger_add(slot, bytes);
+                }
+                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + row*n_vocab, row*n_vocab*sizeof(float), bytes);
+            };
+
 
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
@@ -5221,7 +5284,6 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
                 // 69 rows of 154,880 logits (43 MB) back on every step. A row read as candidates is never read from
                 // this buffer (get_logits_ith refuses it). LLAMA_OUTPUT_ROWS_WHOLE_LEGACY=1 copies every row
                 if (rows_cand && !output_rows_whole_legacy()) {
-                    const size_t row_size = (size_t) n_vocab*sizeof(float);
                     for (int64_t r = 0; r < n_outputs; ) {
                         if (cand.state[n_outputs_prev + r] != candidates_info::ROW_WHOLE) {
                             ++r;
@@ -5231,11 +5293,11 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
                         while (e < n_outputs && cand.state[n_outputs_prev + e] == candidates_info::ROW_WHOLE) {
                             ++e;
                         }
-                        ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + r*n_vocab, r*row_size, (e - r)*row_size);
+                        read_rows(r, e - r);
                         r = e;
                     }
                 } else {
-                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                    read_rows(0, n_outputs);
                 }
                 logits_valid = true;
             }
@@ -6238,6 +6300,11 @@ llm_graph_params llama_context::graph_params(
             const bool is_sample = !skip && ubatch.n_seq_id[i] == 1 && eligible && seq->second == candidates_info::SEQ_TEMP_SAMPLE;
             all_compact &= (is_greedy || is_sample);
             any_sample  |= is_sample;
+            if (is_sample) {
+                if (const auto * desc = cand.draw.at(seq->first).at(ubatch.pos[i])) {
+                    params.reject_width = std::max(params.reject_width, (int32_t) desc->size());
+                }
+            }
             any_cand    |= eligible;
         }
         params.candidates_only      = all_compact;
@@ -8500,6 +8567,15 @@ bool llama_set_seq_greedy_skip_candidates(llama_context * ctx, llama_seq_id seq_
 
 bool llama_set_seq_temp_sample(llama_context * ctx, llama_seq_id seq_id, float temp, uint32_t seed) {
     return ctx->set_seq_temp_sample(seq_id, temp, seed);
+}
+
+bool llama_supports_seq_temp_reject(const llama_context * ctx) {
+    return ctx->supports_seq_temp_reject();
+}
+
+void llama_set_seq_reject_row(llama_context * ctx, llama_seq_id seq_id, llama_pos pos, llama_token draft,
+        const llama_token_data * q, size_t n_q, float u_accept, float u_residual) {
+    ctx->set_seq_reject_row(seq_id, pos, draft, q, n_q, u_accept, u_residual);
 }
 
 void llama_set_seq_sample_seed(llama_context * ctx, llama_seq_id seq_id, uint32_t seed) {

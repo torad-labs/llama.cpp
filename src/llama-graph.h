@@ -314,6 +314,11 @@ struct llm_cand_draw_entry {
     float    inv_temp = 0.0f;
     uint32_t seed     = 0;
     uint32_t row_off  = 0;
+    std::map<llama_pos, std::vector<int32_t>> proposals;
+    const std::vector<int32_t> * at(llama_pos pos) const {
+        const auto it = proposals.find(pos);
+        return it == proposals.end() ? nullptr : &it->second;
+    }
 };
 
 class llm_graph_input_cand_draw : public llm_graph_input_i {
@@ -327,6 +332,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * draw = nullptr; // I32 [2, n_outputs]
+    ggml_tensor * reject = nullptr; // packed sparse proposals
 
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
 };
@@ -1075,6 +1081,7 @@ struct llm_graph_params {
     bool candidates_only = false;
     bool candidates_first_nan = false;
     bool candidates_sample = false;
+    int32_t reject_width = 0;
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw = nullptr;
     // set with cparams.n_out_skip > 0: greedy rows give skip records (ggml_top_k_candidates_sample with skip_ids)
     const std::map<llama_seq_id, std::vector<llama_token>> * cand_skip = nullptr;
@@ -1156,7 +1163,7 @@ struct llm_graph_params {
                 cparams.n_out_skip != other.cparams.n_out_skip ||
                 candidates_only != other.candidates_only ||
                 candidates_first_nan != other.candidates_first_nan ||
-                candidates_sample != other.candidates_sample) {
+                candidates_sample != other.candidates_sample || reject_width != other.reject_width) {
             return reason::context_parameters;
         }
         if (layer_inp_dev != other.layer_inp_dev || binding_generation[0] != other.binding_generation[0]) { return reason::feature_dst; }
@@ -1387,10 +1394,11 @@ struct llm_graph_context {
     const llm_graph_nextn nextn;
     const bool candidates_first_nan;
     const bool candidates_sample;
+    const int32_t reject_width;
     const std::map<llama_seq_id, llm_cand_draw_entry> * cand_draw;
     const std::map<llama_seq_id, std::vector<llama_token>> * cand_skip;
 
-    ggml_tensor * build_inp_cand_draw() const;
+    llm_graph_input_cand_draw * build_inp_cand_draw() const;
     ggml_tensor * build_inp_cand_skip() const;
     // the candidates node of the head (llama_set_output_candidates), with skip records when the params ask for them
     ggml_tensor * build_cand_records(ggml_tensor * logits, int k, int n_vocab, bool first_nan) const;

@@ -582,6 +582,100 @@ static bool cumsum_reproducible(ggml_backend_t backend, int64_t n, std::mt19937 
     return n_differ == 0;
 }
 
+static ggml_backend_meta_split_state reject_split_four(const ggml_tensor * t, void *) {
+    if (strcmp(t->name, "mask") == 0) {
+        return {GGML_BACKEND_SPLIT_AXIS_0, {257, 0, t->ne[0] - 260, 3}, {1}, 1};
+    }
+    return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+}
+
+// A descriptor update must reach both ranks on replay. Only one of them owns the selected token.
+static bool compact_rejection(ggml_backend_t backend, ggml_backend_t cpu, int parts, bool softcap = false) {
+    constexpr int n = 769, stride = n + 3, rows = 5, w = 8, k = 3;
+    ggml_context * ctx = ggml_init({24*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true});
+    ggml_context * weights = ggml_init({ggml_tensor_overhead(), nullptr, true});
+    ggml_tensor * logits = ggml_new_tensor_2d(weights, GGML_TYPE_F32, stride, rows);
+    ggml_set_name(logits, "mask"); // split_by_name splits dimension 0 at n_lo
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(weights, backend);
+    GGML_ASSERT(buf);
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_tensor * draw = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, rows);
+    ggml_tensor * desc = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, w, rows);
+    ggml_set_input(draw);
+    ggml_set_input(desc);
+    ggml_tensor * scores = softcap ? ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, logits, 0.01f)), 100) : logits;
+    ggml_tensor * out = ggml_top_k_candidates_reject(ctx, scores, draw, desc, k, parts, n, false);
+    GGML_ASSERT(out->ne[0] == k && out->ne[1] == 1 && out->ne[2] == rows);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_t backends[] = {backend, cpu};
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, backend == cpu ? 1 : 2, 64, false, true);
+    ggml_backend_sched_set_tensor_backend(sched, draw, backend);
+    ggml_backend_sched_set_tensor_backend(sched, desc, backend);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(graph, i), backend);
+    }
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+
+    auto bits = [](float f) { int32_t i; memcpy(&i, &f, sizeof(i)); return i; };
+    std::vector<float> z(stride*rows, -INFINITY);
+    for (int r = 0; r < rows; ++r) { z[r*stride + n] = INFINITY; z[r*stride] = NAN; }
+    for (int id : {1, 128, 257, 650, 768}) { z[id] = 10000; }
+    z[stride + 12] = z[stride + 520] = INFINITY;
+    z[2*stride + 41] = 1;
+    z[2*stride + 420] = 2;
+    z[2*stride + 721] = 3;
+    z[3*stride + 551] = 0;
+    z[4*stride + 20] = 10000;
+    z[4*stride + 400] = 10001;
+    ggml_backend_tensor_set(logits, z.data(), 0, ggml_nbytes(logits));
+
+    int32_t d[2*rows] = {bits(1), 11, bits(1), 12, 0, 13, bits(1), 14, bits(2), 15};
+    int32_t h[w*rows] = {
+        1, 2, 0, 0, 1, bits(0.875f), 257, bits(0.125f),
+        12, 1, 0, bits(0.5f), 12, bits(1), -1, 0,
+        -1, 0, 0, 0, -1, 0, -1, 0,
+        -1, 0, 0, 0, -1, 0, -1, 0,
+        20, 1, bits(0.2f), 0, 20, bits(1), -1, 0,
+    };
+    bool ok = true;
+    // On row 0, residual masses in ID order are 0.2, 0.075, 0.2, 0.2.
+    const float u[] = {0, 0.35f, 0.5f, 1};
+    const int expected[] = {1, 257, 650, 768};
+    for (int e = 0; e < 4; ++e) {
+        // Reuse the graph while this row switches between a forced acceptance and ordinary top-k.
+        d[4] = e % 2 ? bits(1) : 0;
+        h[2*w] = e % 2 ? 41 : -1;
+        h[2*w + 1] = 1;
+        h[2*w + 4] = 41;
+        h[2*w + 5] = bits(1);
+        ggml_backend_tensor_set(draw, d, 0, sizeof(d));
+        h[2] = bits(e ? 0.9f : 0.1f);
+        h[3] = bits(u[e]);
+        h[w + 2] = bits(e % 2 ? 0.9f : 0.1f);
+        ggml_backend_tensor_set(desc, h, 0, sizeof(h));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+        uint64_t got[k*rows];
+        ggml_backend_tensor_get(out, got, 0, sizeof(got));
+        const int selected[] = {expected[e], e % 2 ? 520 : 12, e % 2 ? 41 : -1, 551, softcap ? 20 : 400};
+        for (int r = 0; r < rows; ++r) {
+            if (selected[r] >= 0) {
+                ok &= uint32_t(got[k*r]) == uint32_t(selected[r]) && got[k*r+1] == UINT32_MAX && got[k*r+2] == UINT32_MAX;
+            } else {
+                uint32_t ids[k] = {uint32_t(got[k*r]), uint32_t(got[k*r+1]), uint32_t(got[k*r+2])};
+                std::sort(ids, ids + k);
+                ok &= ids[0] == 41 && ids[1] == 420 && ids[2] == 721;
+            }
+        }
+    }
+    printf("%s compact rejection on %s, %d part(s)\n", ok ? "ok  " : "FAIL", ggml_backend_name(backend), parts);
+    ggml_backend_sched_free(sched);
+    ggml_backend_buffer_free(buf);
+    ggml_free(weights);
+    ggml_free(ctx);
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     const bool cpu_only = argc == 2 && strcmp(argv[1], "--cpu") == 0;
     const bool four = argc == 2 && strcmp(argv[1], "--four") == 0;
@@ -630,7 +724,23 @@ int main(int argc, char ** argv) {
         ggml_backend_cpu_set_n_threads(gpu_backend, 1);
     }
     bool ok = cumsum_reproducible(gpu_backend, 154880, rng);
-    int expected_captures = 0;
+    ok = compact_rejection(cpu, cpu, 1) && ok;
+    if (!cpu_only) { ok = compact_rejection(gpu_backend, cpu, 1, true) && ok; }
+    ok = compact_rejection(meta_backend, cpu, 2) && ok;
+    int expected_captures = 2;
+    {
+        // Exercise four logical shards even on one GPU. Rank 1 is empty and rank 3 owns only vocab padding.
+        ggml_backend_dev_t ranks[4];
+        for (size_t r = 0; r < 4; ++r) { ranks[r] = gpus[r % gpus.size()]; }
+        auto * device = ggml_backend_meta_device(ranks, 4, reject_split_four, nullptr);
+        auto * tp4 = ggml_backend_dev_init(device, nullptr);
+        if (cpu_only) {
+            for (int r = 0; r < 4; ++r) { ggml_backend_cpu_set_n_threads(ggml_backend_meta_simple_backend(tp4, r), 1); }
+        }
+        ok = compact_rejection(tp4, cpu, 4) && ok;
+        ggml_backend_free(tp4);
+        expected_captures += 4;
+    }
     for (const shape & s : shapes) {
         for (chain_kind kind : kinds) {
             if (cpu_only) { continue; }
