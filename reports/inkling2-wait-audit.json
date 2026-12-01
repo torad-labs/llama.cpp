@@ -225,8 +225,8 @@
     {
       "id": "context-nextn-host-rows",
       "file": "src/llama-context.cpp",
-      "line": 3365,
-      "line_end": 3189,
+      "line": 3393,
+      "line_end": 3410,
       "symbol": "llama_context::get_h_nextn_rows / set_h_nextn_rows",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_h_nextn_written.get())",
@@ -424,7 +424,7 @@
     {
       "id": "context-pipeline-parallel-guard",
       "file": "src/llama-context.cpp",
-      "line": 3777,
+      "line": 3805,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched_gf)",
@@ -435,8 +435,8 @@
     {
       "id": "context-graph-slot-evict-fallback",
       "file": "src/llama-context.cpp",
-      "line": 3952,
-      "line_end": 3766,
+      "line": 3980,
+      "line_end": 4072,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
@@ -447,8 +447,8 @@
     {
       "id": "context-draft-inject-handoff",
       "file": "src/llama-context.cpp",
-      "line": 4980,
-      "line_end": 4719,
+      "line": 5010,
+      "line_end": 5027,
       "symbol": "llama_context::decode",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get())",
@@ -459,7 +459,7 @@
     {
       "id": "context-nextn-copy-no-event-fallback",
       "file": "src/llama-context.cpp",
-      "line": 6355,
+      "line": 6402,
       "symbol": "llama_context::nextn_keep_rows",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(copy_backend)",
@@ -470,7 +470,7 @@
     {
       "id": "context-moe-ids-prefetch-callback",
       "file": "src/llama-context.cpp",
-      "line": 6532,
+      "line": 6579,
       "symbol": "llama_context::moe_prefetch_cb",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
@@ -504,8 +504,8 @@
     {
       "id": "context-step-compute-wait",
       "file": "src/llama-context.cpp",
-      "line": 2078,
-      "line_end": 1983,
+      "line": 2082,
+      "line_end": 2092,
       "symbol": "llama_context::step_settle",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_step_compute.get())",
@@ -517,8 +517,8 @@
     {
       "id": "context-step-readback-wait",
       "file": "src/llama-context.cpp",
-      "line": 2141,
-      "line_end": 2044,
+      "line": 2151,
+      "line_end": 2156,
       "symbol": "llama_context::step_settle",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(ev_step_readback.get())",
@@ -530,7 +530,7 @@
     {
       "id": "context-step-failed-drain",
       "file": "src/llama-context.cpp",
-      "line": 2088,
+      "line": 2288,
       "symbol": "llama_context::drain_failed_step",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched.get())",

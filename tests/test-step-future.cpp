@@ -948,8 +948,40 @@ static void test_repeated_steps_retire_without_a_consumer_queue() {
     CHECK(exec.state(held_step.value()) == LLAMA_STEP_STATE_EMPTY);
 }
 
+static void test_failed_step_drain_waits_for_device_reader() {
+    llama_step_executor exec;
+    llama_step_plan plan = make_decode_plan(LLAMA_STEP_OUTPUT_FULL_LOGITS);
+    plan.has_device_handoff = true;
+
+    auto s1 = exec.stage(plan);
+    CHECK(s1.ok());
+    auto f1 = exec.submit(s1.value());
+    CHECK(f1.ok());
+
+    auto dev_lease = exec.acquire_device_handoff(s1.value(), 0, 0, 2);
+    CHECK(dev_lease.ok());
+
+    CHECK(exec.fail_step(s1.value(), LLAMA_STEP_STAGE_COMPUTE, LLAMA_STEP_ERR_BACKEND_ERROR,
+            LLAMA_STEP_RECOVERY_RETRYABLE, -3) == LLAMA_STEP_ERR_NONE);
+    CHECK(exec.mark_drained(s1.value()) == LLAMA_STEP_ERR_LEASES_ACTIVE);
+    CHECK(exec.state(s1.value()) == LLAMA_STEP_STATE_FAILED);
+    CHECK(!exec.result_wanted(s1.value()));
+
+    auto busy = exec.stage(plan);
+    CHECK(!busy.ok() && busy.error() == LLAMA_STEP_ERR_OUTPUT_STORAGE_BUSY);
+
+    dev_lease.value().release();
+    CHECK(exec.mark_drained(s1.value()) == LLAMA_STEP_ERR_NONE);
+    CHECK(exec.state(s1.value()) == LLAMA_STEP_STATE_RETIRED);
+
+    auto s2 = exec.stage(plan);
+    CHECK(s2.ok());
+    CHECK(exec.cancel_step(s2.value()) == LLAMA_STEP_ERR_NONE);
+}
+
 int main() {
     test_repeated_steps_retire_without_a_consumer_queue();
+    test_failed_step_drain_waits_for_device_reader();
     test_transition_table();
     test_forbidden_transitions_and_invalid_plans();
     test_stale_completion_cannot_publish_a_new_result();

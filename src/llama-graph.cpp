@@ -6195,7 +6195,7 @@ void llm_graph_input_cand_draw::set_input(const llama_ubatch * ubatch) {
             if (it != cand_draw->end() && it->second.inv_temp > 0.0f) {
                 int32_t inv_bits = 0;
                 std::memcpy(&inv_bits, &it->second.inv_temp, sizeof(inv_bits));
-                const uint32_t occ = seq_occ[sid]++;
+                const uint32_t occ = it->second.row_off + seq_occ[sid]++;
                 data[2*row + 0] = inv_bits;
                 data[2*row + 1] = (int32_t) (it->second.seed + occ * 0x9e3779b9u);
             }

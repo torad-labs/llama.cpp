@@ -211,6 +211,7 @@ struct llama_context {
     uint64_t                    step_context_epoch() const noexcept { return step_exec.context_epoch(); }
     llama_step_id               last_step_id()       const noexcept { return last_submitted_step; }
     std::function<void(llama_step_id)> readback_hook_for_test;
+    void                        fail_step_for_test(llama_step_id id);
     bool                        has_active_host_output_readers() const noexcept { return step_exec.has_active_host_readers(); }
 
     llama_step_result<llama_step_future>          decode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key = 0);
@@ -812,11 +813,12 @@ private:
     llama_step_error release_legacy_step_handles(bool observe_compute);
     void settle_step_on_sync();
     bool step_settle(bool with_readback, bool already_drained = false);
+    void retire_drained_failed_steps();
     bool reconcile_output_slab();
     bool output_slab_busy() const noexcept;
     bool ensure_output_slab(size_t bytes, uint32_t rows, bool pinned);
     void ensure_step_bank();
-    void drain_failed_step(llama_step_id id);
+    llama_step_error drain_failed_step(llama_step_id id);
 
     // A step issued and not yet observed complete. The compute event is recorded after the latest one, so observing it
     // completes every earlier entry as well; each host-output step keeps its own readback event unless it shares compute.
@@ -828,6 +830,8 @@ private:
         bool            readback_evt    = false;
         bool            readback_shared = false;
         bool            readback_synced = false;
+        bool            failed_synced   = false;
+        bool            drain_pending   = false;
     };
 
     llama_step_executor                      step_exec{&lease_book};

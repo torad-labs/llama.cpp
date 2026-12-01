@@ -13,6 +13,7 @@
 #include <unistd.h>
 #endif
 #include <mutex>
+#include <set>
 #include <thread>
 
 // Drive the same queue handoff used while the server's submitted step is outstanding. While the fourth rank is pending the
@@ -533,11 +534,140 @@ static void test_cancel_does_not_retire_a_held_cache_copy(const char * model, bo
 }
 #endif
 
+static void test_failed_step_with_active_reader_releases_slab_on_sync(const char * model_path) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(model_path, mparams);
+    GGML_ASSERT(model != nullptr);
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = 64;
+    cparams.n_batch = 16;
+    cparams.n_ubatch = 16;
+    cparams.n_seq_max = 2;
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    GGML_ASSERT(ctx != nullptr);
+    llama_set_embeddings_layer_inp(ctx, 0, true);
+    llama_set_embeddings_layer_inp_dev(ctx, true);
+
+    auto make_step_batch = [&](llama_pos pos) {
+        common_batch b(ctx);
+        b.add(5, pos, 0, true);
+        return b;
+    };
+
+    // Mode 0: full logits + explicit llama_synchronize(); mode 1: full logits + implicit reconcile;
+    // mode 2: compact verify + implicit retire_drained_failed_steps().
+    for (int mode = 0; mode < 3; ++mode) {
+        llama_memory_clear(llama_get_memory(ctx), true);
+        if (mode == 2) {
+            llama_set_output_candidates(ctx, 1);
+            GGML_ASSERT(llama_set_seq_temp_sample(ctx, 0, 1.0f, 77u));
+            llama_set_seq_sample_seed(ctx, 0, 77u);
+        } else {
+            llama_set_output_candidates(ctx, 0);
+        }
+        llama_context_set_readback_hook_for_test(ctx, [ctx](llama_step_id id) {
+            llama_context_fail_step_for_test(ctx, id);
+        });
+
+        common_batch b1 = make_step_batch(0);
+        auto sub1 = llama_context_decode_async_step(ctx, *b1.get());
+        GGML_ASSERT(sub1.ok());
+        auto fut1 = std::move(sub1).value();
+
+        auto dev_lease = llama_context_acquire_device_handoff(ctx, 0, 0, 1);
+        GGML_ASSERT(dev_lease.ok());
+
+        auto ready1 = fut1.await_host();
+        GGML_ASSERT(!ready1.ok());
+        llama_context_set_readback_hook_for_test(ctx, {});
+
+        // Output slab stays busy while the device reader pins the failed step.
+        common_batch b2 = make_step_batch(1);
+        auto busy = llama_context_decode_async_step(ctx, *b2.get());
+        GGML_ASSERT(!busy.ok() && busy.error() == LLAMA_STEP_ERR_OUTPUT_STORAGE_BUSY);
+
+        // Once the reader drops, synchronize (mode 0) or next step submit (modes 1, 2) frees the slab.
+        dev_lease.value().release();
+        if (mode == 0) {
+            llama_synchronize(ctx);
+        }
+
+        auto sub3 = llama_context_decode_async_step(ctx, *b2.get());
+        GGML_ASSERT(sub3.ok());
+        auto ready3 = sub3.value().await_host();
+        GGML_ASSERT(ready3.ok());
+        if (mode == 2) {
+            llama_sampling_row row = {};
+            GGML_ASSERT(ready3.value().read_sampling_row(0, row) && row.token != LLAMA_TOKEN_NULL);
+        } else {
+            GGML_ASSERT(ready3.value().full_logits_row(0) != nullptr);
+        }
+        ready3.value().release();
+    }
+
+    llama_free(ctx);
+    llama_model_free(model);
+}
+
+static void test_multi_ubatch_temp_sample_independent_draws(const char * model_path) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    llama_model * model = llama_model_load_from_file(model_path, mparams);
+    GGML_ASSERT(model != nullptr);
+
+    auto run_eval = [&](uint32_t n_ubatch, uint32_t seed) {
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx = 64;
+        cparams.n_batch = 16;
+        cparams.n_ubatch = n_ubatch;
+        cparams.n_seq_max = 1;
+        llama_context * ctx = llama_init_from_model(model, cparams);
+        GGML_ASSERT(ctx != nullptr);
+        llama_set_output_candidates(ctx, 1);
+        GGML_ASSERT(llama_set_seq_temp_sample(ctx, 0, 1.0f, seed));
+        llama_set_seq_sample_seed(ctx, 0, seed);
+
+        common_batch b(ctx);
+        for (int i = 0; i < 8; ++i) {
+            b.add(5 + (i % 4), i, 0, true);
+        }
+        GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b.get()) == 0);
+
+        std::vector<llama_token> toks(8, LLAMA_TOKEN_NULL);
+        for (int i = 0; i < 8; ++i) {
+            GGML_ASSERT(llama_get_sampling_row_route_ith(ctx, i) == LLAMA_SAMPLING_ROW_SAMPLE);
+            const auto row = llama_get_sampling_row_ith(ctx, i);
+            GGML_ASSERT(row.token != LLAMA_TOKEN_NULL);
+            toks[i] = row.token;
+        }
+        llama_free(ctx);
+        return toks;
+    };
+
+    // 4 physical microbatches (n_ubatch=2) must match 1 microbatch (n_ubatch=8) row-for-row.
+    const auto single_a = run_eval(8, 12345u);
+    const auto split_a  = run_eval(2, 12345u);
+    const auto split_a2 = run_eval(2, 12345u);
+    const auto split_b  = run_eval(2, 54321u);
+    GGML_ASSERT(split_a == single_a);
+    GGML_ASSERT(split_a == split_a2);
+    GGML_ASSERT(split_a != split_b);
+    // Rows at ubatch offset 0 across microbatches (0, 2, 4, 6) must not collapse to one draw.
+    std::set<llama_token> ubatch_heads{ split_a[0], split_a[2], split_a[4], split_a[6] };
+    GGML_ASSERT(ubatch_heads.size() > 1);
+
+    llama_model_free(model);
+}
+
 int main(int argc, char ** argv) {
     test_queue_declines_during_pending_rank_and_prepares_after();
     if (argc > 1) {
         common_init();
         llama_backend_init();
+        test_failed_step_with_active_reader_releases_slab_on_sync(argv[1]);
+        test_multi_ubatch_temp_sample_independent_draws(argv[1]);
 #ifndef _WIN32
         GGML_ASSERT(setenv("LLAMA_STATE_SAVE_ASYNC", "1", 1) == 0);
         GGML_ASSERT(setenv("LLAMA_STATE_RESTORE_ASYNC", "1", 1) == 0);

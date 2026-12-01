@@ -642,3 +642,4 @@ LLAMA_API llama_step_result<llama_device_handoff_lease>
 LLAMA_API bool          llama_context_finish_step_events(struct llama_context * ctx);
 LLAMA_API bool          llama_context_has_active_host_readers(const struct llama_context * ctx);
 LLAMA_API void llama_context_set_readback_hook_for_test(struct llama_context * ctx, std::function<void(llama_step_id)> hook);
+LLAMA_API void llama_context_fail_step_for_test(struct llama_context * ctx, llama_step_id id);

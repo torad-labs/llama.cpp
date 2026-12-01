@@ -2018,20 +2018,24 @@ bool llama_context::step_settle(bool with_readback, bool already_drained) {
             step_exec.mark_compute_complete(e.id, e.n_ubatches);
         }
     };
-    const auto drain_if_failed = [&](const step_inflight & e) {
+    const auto drain_if_failed = [&](step_inflight & e) {
         const llama_step_state st = step_exec.state(e.id);
         if (st == LLAMA_STEP_STATE_FAILED || st == LLAMA_STEP_STATE_CANCELLED) {
             any_failed = true;
-            if (already_drained) {
-                step_exec.mark_drained(e.id);
+            llama_step_error err = LLAMA_STEP_ERR_NONE;
+            if (already_drained || e.failed_synced) {
+                err = step_exec.mark_drained(e.id);
             } else {
-                drain_failed_step(e.id);
+                err = drain_failed_step(e.id);
+                already_drained = true;
             }
+            e.failed_synced = true;
+            e.drain_pending = (err == LLAMA_STEP_ERR_LEASES_ACTIVE);
         }
     };
 
     // 0. a failed or cancelled step still has device work behind it: drain, then the storage it bound is free
-    for (const auto & e : step_inflight_q) {
+    for (auto & e : step_inflight_q) {
         drain_if_failed(e);
     }
 
@@ -2092,7 +2096,7 @@ bool llama_context::step_settle(bool with_readback, bool already_drained) {
                 complete_folded(e);
             }
         }
-        for (const auto & e : step_inflight_q) {
+        for (auto & e : step_inflight_q) {
             drain_if_failed(e);
         }
     }
@@ -2108,6 +2112,12 @@ bool llama_context::step_settle(bool with_readback, bool already_drained) {
             }
             if (readback_hook_for_test) {
                 readback_hook_for_test(e.id);
+            }
+            if (step_exec.state(e.id) != LLAMA_STEP_STATE_COMPUTE_COMPLETE) {
+                e.readback_evt = false;
+                e.readback_synced = false;
+                drain_if_failed(e);
+                continue;
             }
             if (e.readback_synced) {
                 if (compute_fold_valid && e.id == compute_fold_id) {
@@ -2156,16 +2166,17 @@ bool llama_context::step_settle(bool with_readback, bool already_drained) {
 
     for (auto it = step_inflight_q.begin(); it != step_inflight_q.end();) {
         const llama_step_state st = step_exec.state(it->id);
-        const bool done = st == LLAMA_STEP_STATE_READBACK_READY || st == LLAMA_STEP_STATE_CONSUMED ||
+        const bool done = !it->drain_pending && (
+                st == LLAMA_STEP_STATE_READBACK_READY || st == LLAMA_STEP_STATE_CONSUMED ||
                 st == LLAMA_STEP_STATE_RETIRED || st == LLAMA_STEP_STATE_FAILED || st == LLAMA_STEP_STATE_CANCELLED ||
                 st == LLAMA_STEP_STATE_EMPTY ||
-                (it->plan.output_kind == LLAMA_STEP_OUTPUT_NO_HOST && st == LLAMA_STEP_STATE_COMPUTE_COMPLETE);
+                (it->plan.output_kind == LLAMA_STEP_OUTPUT_NO_HOST && st == LLAMA_STEP_STATE_COMPUTE_COMPLETE));
         it = done ? step_inflight_q.erase(it) : std::next(it);
     }
 
     bool pending_host = false;
     for (const auto & e : step_inflight_q) {
-        pending_host |= e.plan.output_kind != LLAMA_STEP_OUTPUT_NO_HOST;
+        pending_host |= !e.drain_pending && e.plan.output_kind != LLAMA_STEP_OUTPUT_NO_HOST;
     }
     if (!pending_host && with_readback) {
         outputs_pending = false;
@@ -2204,10 +2215,21 @@ bool llama_context::finish_step_compute() {
     return step_settle(false);
 }
 
+void llama_context::retire_drained_failed_steps() {
+    for (auto it = step_inflight_q.begin(); it != step_inflight_q.end();) {
+        if (it->drain_pending && it->failed_synced && step_exec.mark_drained(it->id) == LLAMA_STEP_ERR_NONE) {
+            it = step_inflight_q.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 // The output storage is free for the next step that writes host results, or the step is refused before it is issued.
 // A result somebody still owns (a held reader, or a future that has not claimed or dropped it) is never waited for. One
 // that was dropped is finished on this (execution) side, then its storage is free.
 bool llama_context::reconcile_output_slab() {
+    retire_drained_failed_steps();
     if (!output_lease_init) {
         return true;
     }
@@ -2261,11 +2283,16 @@ void llama_context::ensure_step_bank() {
 }
 
 // The step failed after (part of) it reached the devices: drain them, then the storage it bound is free again.
-void llama_context::drain_failed_step(llama_step_id id) {
+llama_step_error llama_context::drain_failed_step(llama_step_id id) {
     if (sched) {
         ggml_backend_sched_synchronize(sched.get());
     }
-    step_exec.mark_drained(id);
+    return step_exec.mark_drained(id);
+}
+
+void llama_context::fail_step_for_test(llama_step_id id) {
+    step_exec.fail_step(id, LLAMA_STEP_STAGE_READBACK, LLAMA_STEP_ERR_BACKEND_ERROR,
+            LLAMA_STEP_RECOVERY_RETRYABLE, -3);
 }
 
 llama_step_result<llama_step_future> llama_context::decode_async_step(const llama_batch_ext & batch_inp, uint64_t trace_key) {
@@ -2876,7 +2903,7 @@ bool llama_context::set_seq_temp_sample(llama_seq_id seq_id, float temp, uint32_
         return false;
     }
     cand.seqs[seq_id] = candidates_info::SEQ_TEMP_SAMPLE;
-    cand.draw[seq_id] = { 1.0f / temp, seed };
+    cand.draw[seq_id] = { 1.0f / temp, seed, 0 };
     cand.skip.erase(seq_id);
     return true;
 }
@@ -2885,6 +2912,7 @@ void llama_context::set_seq_sample_seed(llama_seq_id seq_id, uint32_t seed) {
     const auto it = cand.draw.find(seq_id);
     if (it != cand.draw.end()) {
         it->second.seed = seed;
+        it->second.row_off = 0;
     }
 }
 
@@ -4252,6 +4280,7 @@ int llama_context::encode_impl(const llama_batch_ext & batch_inp, uint64_t trace
         plan.rows.push_back(rm);
     }
 
+    retire_drained_failed_steps();
     auto staged = step_exec.stage(plan);
     if (!staged.ok()) {
         return step_stage_refusal_code(staged.error());
@@ -4871,6 +4900,7 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
         ensure_step_bank();
     }
 
+    retire_drained_failed_steps();
     auto staged_step = step_exec.stage(step_plan);
     if (!staged_step.ok()) {
         return step_stage_refusal_code(staged_step.error());
@@ -5003,6 +5033,10 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    for (auto & entry : cand.draw) {
+        entry.second.row_off = 0;
     }
 
     do {
@@ -5345,6 +5379,18 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched_res, &sampling.candidates_count);
         }
 
+        if (!cand.draw.empty() && n_outputs > 0 && ubatch.seq_id && ubatch.n_seq_id) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if ((ubatch.output && !ubatch.output[i]) || ubatch.n_seq_id[i] != 1) {
+                    continue;
+                }
+                const auto it = cand.draw.find(ubatch.seq_id[i][0]);
+                if (it != cand.draw.end()) {
+                    ++it->second.row_off;
+                }
+            }
+        }
+
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
@@ -5497,7 +5543,8 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
     // compute are only known done once the compute event was observed.
     last_submitted_step = step_id;
     step_inflight_q.push_back({ step_id, std::move(step_plan), std::max<uint32_t>(1u, ubatch_count),
-            /*freeze_rows=*/ out_future != nullptr, readback_evt, readback_shared, /*readback_synced=*/ false });
+            /*freeze_rows=*/ out_future != nullptr, readback_evt, readback_shared, /*readback_synced=*/ false,
+            /*failed_synced=*/ false, /*drain_pending=*/ false });
     outputs_pending = preserve_active_host ? outputs_pending : has_host_output;
 
     if (out_future != nullptr) {
@@ -9010,4 +9057,8 @@ bool llama_context_has_active_host_readers(const struct llama_context * ctx) {
 
 void llama_context_set_readback_hook_for_test(struct llama_context * ctx, std::function<void(llama_step_id)> hook) {
     ctx->readback_hook_for_test = std::move(hook);
+}
+
+void llama_context_fail_step_for_test(struct llama_context * ctx, llama_step_id id) {
+    ctx->fail_step_for_test(id);
 }
