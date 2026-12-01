@@ -115,6 +115,10 @@ extern "C" {
     GGML_API bool ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
     GGML_API bool ggml_backend_buft_is_meta  (ggml_backend_buffer_type_t buft);
 
+    // Optional registry procedure "ggml_backend_ignores_src" for fully placed operations.
+    typedef bool (*ggml_backend_ignores_src_t)(ggml_backend_dev_t dev, const struct ggml_tensor * node, int src);
+    bool ggml_backend_ignores_src(ggml_backend_t backend, const struct ggml_tensor * node, int src);
+
     // Optional registry procedure "ggml_backend_supports_op_storage": inspect backend-owned storage separately from logical op geometry.
     // Entry 0 is the output, then its sources. An unresolved entry supplies the allocated view root instead of the not-yet-initialized tensor.
     typedef bool (*ggml_backend_supports_op_storage_t)(const struct ggml_tensor * op,

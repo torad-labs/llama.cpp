@@ -916,7 +916,65 @@ int test_hot_roundtrip(size_t seed, ggml_backend_dev_t dev, const feature & f) {
 
 } // namespace
 
+// Compare mask-based attention, runs with a populated mask, and runs without the upload.
+static int test_runs_mask_uploads(size_t seed, ggml_backend_dev_t dev) {
+    constexpr int n_seq = 23, prefix = 96;
+    const bool cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    served_heads(gguf.get());
+    kv_writer ms(LLM_ARCH_INKLING2, gguf.get());
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, 64u);
+    ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT, 1024u);
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f,
+            cpu ? std::vector<ggml_backend_dev_t>{} : std::vector<ggml_backend_dev_t>{dev});
+    std::vector<float> outputs[3];
+    bool ok = true;
+    for (int mode = 0; mode < 3; ++mode) {
+        set_env("LLAMA_INKLING2_KV_RUNS", mode ? "1" : "0");
+        set_env("LLAMA_KV_RUNS_SKIP_MASK_LEGACY", mode == 1 ? "1" : "0");
+        llama_context_params params = llama_context_default_params();
+        params.kv_unified = params.attn_mask_bits = true;
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        params.n_ctx = 8192;
+        params.n_seq_max = n_seq;
+        params.n_rs_seq = 8;
+        params.n_batch = params.n_ubatch = 256;
+        params.n_threads = params.n_threads_batch = 4;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+        if (!ctx) { return 1; }
+        auto * mem = dynamic_cast<llama_memory_hybrid_iswa *>(llama_get_memory(ctx.get()));
+        llama_kv_cache * caches[] = { mem->get_mem_attn()->get_base(), mem->get_mem_attn()->get_swa() };
+        decode(ctx.get(), span(get_tokens(prefix, 128, seed), 0, 0), outputs[mode], std::vector<size_t>{prefix - 1});
+        for (int s = 1; s < n_seq; ++s) { llama_memory_seq_cp(mem, 0, s, -1, -1); }
+        int pos = prefix;
+        for (int width : {1, 8, 1}) {
+            std::vector<std::array<int32_t, 3>> rows;
+            for (int s = 0; s < n_seq; ++s) {
+                auto r = span(get_tokens(width, 128, seed + pos + s), pos, s);
+                rows.insert(rows.end(), r.begin(), r.end());
+            }
+            for (auto * cache : caches) { cache->reset_delta_stats(); }
+            decode(ctx.get(), rows, outputs[mode]);
+            for (auto * cache : caches) {
+                auto stats = cache->get_delta_stats().kq_mask;
+                bool skip = mode == 2 && !cpu && !ggml_env_switch("GGML_CUDA_FATTN_REL_RUNS_LEGACY");
+                fprintf(stderr, "mask-uploads mode=%d rows=%zu %s calls=%llu bytes=%llu\n", mode, rows.size(),
+                        cache == caches[0] ? "global" : "swa", (unsigned long long) stats.calls, (unsigned long long) stats.bytes);
+                ok &= skip ? stats.calls == 0 && stats.bytes == 0 : stats.calls > 0 && stats.bytes > 0;
+            }
+            pos += width;
+        }
+    }
+    set_env("LLAMA_INKLING2_KV_RUNS", nullptr);
+    set_env("LLAMA_KV_RUNS_SKIP_MASK_LEGACY", nullptr);
+    const double error = nmse(outputs[0], outputs[2]);
+    fprintf(stderr, "mask-uploads: %zu logits, skip vs populated exact=%d, vs mask NMSE=%g\n",
+            outputs[2].size(), outputs[1] == outputs[2], error);
+    return ok && !outputs[2].empty() && outputs[1] == outputs[2] && error <= tolerance ? 0 : 1;
+}
+
 int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t dev) {
+    if (path == "mask-uploads") { return test_runs_mask_uploads(seed, dev); }
     if (path == "graph-ledger") {
         return test_graph_ledger(seed);
     }

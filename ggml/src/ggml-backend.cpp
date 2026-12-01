@@ -3046,6 +3046,50 @@ void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct gg
     sched->is_reset = false;
 }
 
+bool ggml_backend_sched_skip_unused_input(ggml_backend_sched_t sched, ggml_tensor * input) {
+    if (!sched->is_alloc || sched->callback_eval || sched->n_copies != 1 || (input->flags & GGML_TENSOR_FLAG_OUTPUT)) { return false; }
+    const size_t id = hash_id(input);
+    const auto * root = input->view_src ? input->view_src : input;
+    bool found = false;
+    for (int i = 0; i < sched->n_splits; ++i) {
+        const auto & split = sched->splits[i];
+        for (int j = 0; j < split.n_inputs; ++j) {
+            const auto * src = split.inputs[j];
+            if (src == input) {
+                // A device-to-device transfer can also carry a stream dependency.
+                if (!(input->flags & GGML_TENSOR_FLAG_INPUT) || !ggml_backend_buffer_is_host(input->buffer)) { return false; }
+            } else if (src == root || src->view_src == root) {
+                return false;
+            }
+        }
+        const auto * copy = tensor_id_copy(id, split.backend_id, 0);
+        for (int j = 0; j < split.graph.n_nodes; ++j) {
+            const auto * node = split.graph.nodes[j];
+            if (node == input) { continue; }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                const auto * src = node->src[k];
+                if (!src) { continue; }
+                if (src == input || src == copy) {
+                    if (!ggml_backend_ignores_src(sched->backends[split.backend_id], node, k)) { return false; }
+                    found = true;
+                } else if (src == root || src->view_src == root || (copy && src->view_src == copy)) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (found) {
+        // Remove the transfer from the placed split, including staging and the no-input ordering decision.
+        for (int i = 0; i < sched->n_splits; ++i) {
+            auto & split = sched->splits[i];
+            if (split.n_inputs) {
+                split.n_inputs = std::remove(split.inputs, split.inputs + split.n_inputs, input) - split.inputs;
+            }
+        }
+    }
+    return found;
+}
+
 ggml_backend_t ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node) {
     GGML_ASSERT(sched);
     int backend_index = tensor_backend_id(node);

@@ -435,6 +435,8 @@ extern "C" {
     GGML_API bool                       ggml_backend_sched_buffer_is_shared(ggml_backend_sched_t sched, ggml_backend_t backend);
 
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+    // After allocation, suppress copies when every placed consumer ignores the input. Valid for this graph only.
+    GGML_API bool                 ggml_backend_sched_skip_unused_input(ggml_backend_sched_t sched, struct ggml_tensor * input);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
     // Queue a device-bound input write into the scheduler's staging batch (falls back to sync copy when unsupported)
     GGML_API void                 ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);

@@ -14302,12 +14302,22 @@ static bool ggml_backend_cuda_copy_split_rows(ggml_backend_t backend, ggml_backe
     return true;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_backend_cuda_ignores_src(ggml_backend_dev_t dev, const ggml_tensor * node, int src) {
+    return src == 3 && node->op == GGML_OP_FLASH_ATTN_EXT &&
+            ggml_cuda_fattn_ignores_mask(static_cast<ggml_backend_cuda_device_context *>(dev->context)->device, node);
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_copy_split_rows") == 0) {
         return (void *) ggml_backend_cuda_copy_split_rows;
     }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_ignores_src") == 0) {
+        return (void *) ggml_backend_cuda_ignores_src;
+    }
     if (strcmp(name, "ggml_backend_tensor_copy_n_async") == 0) {
         return (void *) ggml_backend_cuda_tensor_copy_n_async;
     }

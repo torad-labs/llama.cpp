@@ -347,6 +347,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         # GPU and under a two-rank tensor split on it (GGML_CUDA_MMQ_FEW_GROUP_LEGACY)
         llama_test(test-llama-archs NAME test-inkling-stack-cuda0 ARGS --inkling-stack CUDA0 -s 1234)
         llama_test(test-llama-archs NAME test-inkling-stack-split-cuda0 ARGS --inkling-stack CUDA0,CUDA0 -s 1234)
+        llama_test(test-llama-archs NAME test-inkling-mask-uploads ARGS --inkling-path mask-uploads -s 1234)
+        llama_test(test-llama-archs NAME test-inkling-mask-uploads-legacy ARGS --inkling-path mask-uploads -s 1234)
+        set_tests_properties(test-inkling-mask-uploads-legacy PROPERTIES ENVIRONMENT "GGML_CUDA_FATTN_REL_RUNS_LEGACY=1")
         # Inkling 2 dirty-range delta uploads + batched small H2D inputs verified bit-for-bit against legacy full writes
         llama_test(test-llama-archs NAME test-inkling-delta-upload        ARGS --inkling-delta-upload CUDA0 -s 1234)
         llama_test(test-llama-archs NAME test-inkling-delta-upload-split2 ARGS --inkling-delta-upload CUDA0,CUDA0 -s 1234)
@@ -355,6 +358,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # Inkling 2's optimized paths against the paths they replaced, on the CPU and the GPU: the relative bias inside the
     # attention kernel (rel), the layer's fused ops (fuse), its short convolutions (conv), and its quantized KV caches
     # against F16 (kv)
+    llama_test(test-llama-archs NAME test-inkling-mask-uploads-cpu ARGS --inkling-path mask-uploads --inkling-path-device CPU -s 1234)
     set(inkling_path_devices CPU)
     if (GGML_CUDA)
         list(APPEND inkling_path_devices CUDA0)
