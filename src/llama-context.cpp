@@ -1422,6 +1422,7 @@ void llama_context::sched_reserve() {
     gf_res_prev_active = nullptr;
 
     graph_slots.clear();
+    graph_reserve_check_us = -1;
     sched_res = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -3641,8 +3642,8 @@ bool llama_context::set_adapter_cvec(
 }
 
 // whether a device the context computes on has less than graph_device_reserve free (each device of a meta backend is
-// asked: one full device is enough). The answer is cached for ~100 ms: the reserve check runs on every decode step,
-// and cudaMemGetInfo is a driver round trip
+// asked: one full device is enough). The answer is cached for ~100 ms across retained-slot builds/misses and
+// invalidated whenever slot allocations or evictions change device memory usage.
 bool llama_context::graph_devices_low() const {
     if (graph_device_reserve == 0) {
         return false;
@@ -3959,6 +3960,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     ggml_backend_sched_set_shared_buffers(graph_slots.back().sched.get(), graph_shared.get());
                 }
                 ggml_backend_sched_share_staging(graph_slots.back().sched.get(), sched.get());
+                graph_reserve_check_us = -1;
             }
         }
         if (take_slot && !graph_slots.empty()) {
@@ -4007,6 +4009,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             GGML_ASSERT(it != graph_slots.end());
             it->sched.reset();
             graph_slots.erase(it);
+            graph_reserve_check_us = -1;
             res = get_gf_res_prev();
             sched_gf = sched.get();
             t_used = nullptr;
@@ -4107,9 +4110,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // main scheduler, whose buffers were reserved for the largest batch when the context was made.
         llama_decode_phase_timer t_alloc(LLAMA_DECODE_PHASE_ALLOC_GRAPH);
         bool allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
+        graph_reserve_check_us = -1;
         while (!allocated && !variant_shape && evict("no_memory")) {
             if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
             allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
+            graph_reserve_check_us = -1;
         }
         if (!allocated && t_used) {
             if (variant_shape) {
@@ -4119,6 +4124,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             if (!build()) { ret = GGML_STATUS_FAILED; return build_error(); }
             allocated = ggml_backend_sched_alloc_graph(sched_gf, gf);
+            graph_reserve_check_us = -1;
         }
         // a kept prompt graph stays only in the shared buffers: with a buffer of its own a slot would hold a prompt
         // step's memory on every device, so one that got one all the same (its plan was measured to fit) goes back

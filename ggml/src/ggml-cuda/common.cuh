@@ -3002,6 +3002,7 @@ struct ggml_backend_cuda_context {
             GGML_ASSERT(it != cuda_graphs.end() && it->second.get() == lru);
             if (!give) {
                 inner_retire_exec(lru, /*detach_graph=*/ true);
+                cuda_mem_floor_invalidate();
             }
             cuda_graph_forget(lru);
             if (give) {
@@ -3068,9 +3069,9 @@ struct ggml_backend_cuda_context {
         }
     }
 
-    size_t cuda_mem_floor(int64_t max_age_us) {
+    size_t cuda_mem_floor(int64_t max_age_us, size_t min_cached_free) {
         const int64_t now = ggml_time_us();
-        if (cuda_mem_floor_us < 0 || now - cuda_mem_floor_us > max_age_us) {
+        if (cuda_mem_floor_us < 0 || now - cuda_mem_floor_us > max_age_us || cuda_mem_floor_free < min_cached_free) {
             size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             cuda_mem_floor_free = free_bytes;
@@ -3088,7 +3089,7 @@ struct ggml_backend_cuda_context {
         if (floor_bytes == 0) {
             return true;
         }
-        return cuda_mem_floor(mem_floor_max_age_us) >= floor_bytes + 512ULL * 1024 * 1024;
+        return cuda_mem_floor(mem_floor_max_age_us, floor_bytes + 2ULL * 1024 * 1024 * 1024) >= floor_bytes + 512ULL * 1024 * 1024;
     }
 
     bool cuda_graph_has_room() {
@@ -3096,7 +3097,7 @@ struct ggml_backend_cuda_context {
         if (floor_bytes == 0) {
             return true;
         }
-        size_t free_bytes = cuda_mem_floor(mem_floor_max_age_us);
+        size_t free_bytes = cuda_mem_floor(mem_floor_max_age_us, floor_bytes + 2ULL * 1024 * 1024 * 1024);
         if (free_bytes >= floor_bytes) {
             return true;
         }
@@ -3106,7 +3107,7 @@ struct ggml_backend_cuda_context {
             outer_reap_retired();
             inner_reap_retired();
             cuda_mem_floor_invalidate();
-            free_bytes = cuda_mem_floor(0);
+            free_bytes = cuda_mem_floor(0, SIZE_MAX);
             if (free_bytes >= floor_bytes) {
                 return true;
             }

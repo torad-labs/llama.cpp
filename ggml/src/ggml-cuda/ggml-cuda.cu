@@ -6297,6 +6297,7 @@ static void ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, gg
             const ggml_ledger_timer ledger_timer(ggml_ledger_on() ? ggml_cuda_ledger(cuda_ctx->device).instantiate : -1);
             CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
         }
+        cuda_ctx->cuda_mem_floor_invalidate();
         graph->transition_exec(ggml_cuda_graph_exec_state::Ready);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->clusters = ggml_cuda_graph_get_clusters(graph->graph, cuda_ctx->device);
@@ -12509,6 +12510,7 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
     if (!cuda_ctx->outer_donors.empty() && !cuda_ctx->cuda_graph_has_donor_room()) {
         cuda_ctx->outer_retire_all_donors(/*drain_immediately=*/ false);
         cuda_ctx->outer_reap_retired();
+        cuda_ctx->cuda_mem_floor_invalidate();
     }
     const bool mem_stats = cuda_ctx->graph_mem_stats_enabled();
     size_t free_before = 0, free_after = 0, total = 0;
@@ -12532,8 +12534,10 @@ static void * ggml_backend_cuda_capture_end_ranked(ggml_backend_t backend, int r
         (void) cudaGetLastError();
         cuda_ctx->outer_retire_all_donors(/*drain_immediately=*/ true);
         cuda_ctx->outer_drain_retired();
+        cuda_ctx->cuda_mem_floor_invalidate();
         inst_err = cudaGraphInstantiate(&oe->exec, graph, NULL, NULL, 0);
     }
+    cuda_ctx->cuda_mem_floor_invalidate();
     if (inst_err != cudaSuccess) {
         oe->transition(ggml_cuda_graph_exec_state::Retiring);
     }

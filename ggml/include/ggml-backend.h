@@ -431,6 +431,7 @@ extern "C" {
     // (ggml_backend_sched_buffer_is_shared).
     GGML_API void                       ggml_backend_sched_set_shared_buffers(ggml_backend_sched_t sched, ggml_gallocr_shared_t shared);
     // Share the owner's pinned staging buffers across schedulers that never run concurrently on the same backends.
+    // owner must outlive sched, and sched must not have staged inputs before sharing.
     GGML_API void                       ggml_backend_sched_share_staging(ggml_backend_sched_t sched, ggml_backend_sched_t owner);
     // Do not grow the arena or allocate a private compute buffer for this scheduler's next graph.
     GGML_API void                 ggml_backend_sched_set_shared_only(ggml_backend_sched_t sched, bool shared_only);
