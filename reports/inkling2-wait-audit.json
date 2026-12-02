@@ -52,8 +52,8 @@
     {
       "id": "cuda-graph-concurrent-fork-join",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 11565,
-      "line_end": 11732,
+      "line": 11616,
+      "line_end": 11783,
       "symbol": "ggml_cuda_graph_evaluate_and_capture",
       "api": "ggml_cuda_arrival_signal / ggml_cuda_arrival_wait",
       "anchor": "SLOT_FORK",
@@ -114,7 +114,7 @@
     {
       "id": "cuda-device-event-synchronize-impl",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 14100,
+      "line": 14151,
       "symbol": "ggml_backend_cuda_device_event_synchronize",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize((cudaEvent_t)event->context)",
@@ -910,7 +910,7 @@
     {
       "id": "cuda.graph.outer_instantiate",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 12531,
+      "line": 12582,
       "symbol": "ggml_backend_cuda_capture_end",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",
@@ -922,7 +922,7 @@
     {
       "id": "cuda.graph.outer_instantiate_oom_retry",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 12538,
+      "line": 12589,
       "symbol": "ggml_backend_cuda_capture_end",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",

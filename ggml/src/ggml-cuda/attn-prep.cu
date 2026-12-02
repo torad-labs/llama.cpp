@@ -792,17 +792,6 @@ bool ggml_cuda_op_attn_prep_kv_tail(ggml_backend_cuda_context & ctx, const ggml_
 // E1: the conv-state store. The layer's window parts are written straight into their sequences' cache rows, in the
 // state row's own order: element rem of a row is column cp = rem % n_cols of global channel C = rem / n_cols, whose
 // part and local channel the cumulative offsets name. (The parts list itself lives in attn-prep.cuh.)
-struct attn_prep_store_args {
-    const float * p[8];
-    int64_t s0[8], s1[8], s2[8]; // each part's strides in floats
-    int     cbeg[9];             // the first global channel of each part, one past the last
-    int     m = 0;
-    int     ncols = 0;
-    int     sum_ch = 0;
-    int64_t c0 = 0;              // the joined window's column where the copied columns start
-    int64_t total = 0;           // n_cols*channels*n_seqs elements
-};
-
 template <typename T>
 static __global__ void attn_prep_state_store_kernel(const attn_prep_store_args a, const int64_t * ids,
         T * dst, const int64_t row_stride_e) {
@@ -833,28 +822,30 @@ static __global__ void attn_prep_state_store_kernel(const attn_prep_store_args a
     }
 }
 
-#if defined(GGML_CUDA_USE_L2_WINDOW)
-bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const attn_prep_store_parts & parts,
+bool ggml_cuda_attn_prep_state_store_prepare(const attn_prep_store_parts & parts,
         const ggml_tensor * window, const ggml_tensor * snapshot, const ggml_tensor * set_rows,
-        cudaAccessPolicyWindow l2_window) {
-#else
-bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const attn_prep_store_parts & parts,
-        const ggml_tensor * window, const ggml_tensor * snapshot, const ggml_tensor * set_rows) {
-#endif
+        attn_prep_store_args & out) {
     if (!set_rows || set_rows->op != GGML_OP_SET_ROWS || parts.m < 2 || parts.m > 8 ||
+            !set_rows->data || set_rows->ne[0] <= 0 || set_rows->ne[1] <= 0 ||
+            set_rows->nb[1] % ggml_type_size(set_rows->type) != 0 ||
+            (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) ||
             !window || window->type != GGML_TYPE_F32 || !ggml_is_contiguous(window) ||
             window->ne[3] != 1 || !window->data) {
         return false;
     }
     const ggml_tensor * states = set_rows->src[0];
     const ggml_tensor * ids    = set_rows->src[1];
+    if (!states) {
+        return false;
+    }
     const int64_t sum_ch = window->ne[1];
     const int64_t cols   = window->ne[0];
     const int64_t ns     = window->ne[2];
-    if (states->type != GGML_TYPE_F32 && states->type != GGML_TYPE_F16) {
-        return false; // only whole f32 and f16 rows are written here; quantized states keep the chain
+    if (states->type != GGML_TYPE_F32) {
+        return false; // the cont is always f32 on the store path; anything else keeps the chain
     }
-    if (!ids || ids->type != GGML_TYPE_I64 || ids->ne[0] != ns) {
+    if (!ids || ids->type != GGML_TYPE_I64 || ids->ne[0] != ns || !ids->data ||
+            !ggml_is_contiguous(ids)) {
         return false;
     }
 
@@ -862,7 +853,9 @@ bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const a
     for (int g = 0; g < parts.m; ++g) {
         const ggml_tensor * part = parts.part[g];
         if (!part || part->type != GGML_TYPE_F32 || part->data == nullptr || part->ne[3] != 1 ||
-                part->ne[0] != cols || part->ne[1] > sum_ch || part->ne[2] != ns) {
+                part->ne[0] != cols || part->ne[1] > sum_ch || part->ne[2] != ns ||
+                part->nb[0] % sizeof(float) != 0 || part->nb[1] % sizeof(float) != 0 ||
+                part->nb[2] % sizeof(float) != 0) {
             return false;
         }
     }
@@ -888,7 +881,8 @@ bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const a
     if (ncols < 1 || ncols*sum_ch != states->ne[0] || ncols > cols) {
         return false;
     }
-    if (!snapshot || snapshot->view_src != window || snapshot->type != GGML_TYPE_F32 ||
+    if (!snapshot || snapshot->view_src != window || states->src[0] != snapshot ||
+            snapshot->type != GGML_TYPE_F32 ||
             snapshot->ne[0] != ncols || snapshot->ne[1] != sum_ch || snapshot->ne[2] != ns || snapshot->ne[3] != 1 ||
             snapshot->nb[0] != window->nb[0] || snapshot->nb[1] != window->nb[1] || snapshot->nb[2] != window->nb[2] ||
             snapshot->view_offs % window->nb[0] != 0) {
@@ -900,17 +894,27 @@ bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const a
         return false;
     }
     a.total = ncols*sum_ch*ns;
-    if (a.total/256 > INT32_MAX) {
+    if (a.total <= 0 || (a.total + 255)/256 > INT32_MAX) {
         return false;
     }
+    out = a;
+    return true;
+}
 
+#if defined(GGML_CUDA_USE_L2_WINDOW)
+void ggml_cuda_attn_prep_state_store_launch(ggml_backend_cuda_context & ctx, const attn_prep_store_args & a,
+        const ggml_tensor * set_rows, cudaAccessPolicyWindow l2_window) {
+#else
+void ggml_cuda_attn_prep_state_store_launch(ggml_backend_cuda_context & ctx, const attn_prep_store_args & a,
+        const ggml_tensor * set_rows) {
+#endif
     const dim3 block(256);
     const dim3 grid((unsigned) ((a.total + block.x - 1)/block.x));
     ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
 #if defined(GGML_CUDA_USE_L2_WINDOW)
     params.l2_window = l2_window;
 #endif
-    const int64_t * ids_d = (const int64_t *) ids->data;
+    const int64_t * ids_d = (const int64_t *) set_rows->src[1]->data;
     if (set_rows->type == GGML_TYPE_F16) {
         ggml_cuda_kernel_launch(attn_prep_state_store_kernel<half>, params, a, ids_d,
             (half *) set_rows->data, set_rows->nb[1]/sizeof(half));
@@ -918,5 +922,4 @@ bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const a
         ggml_cuda_kernel_launch(attn_prep_state_store_kernel<float>, params, a, ids_d,
             (float *) set_rows->data, set_rows->nb[1]/sizeof(float));
     }
-    return true;
 }
