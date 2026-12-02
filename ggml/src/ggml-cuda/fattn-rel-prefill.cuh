@@ -38,7 +38,7 @@ static __device__ unsigned fattn_rel_prefill_union(const uint16_t * mask, size_t
     return bits;
 }
 
-static __global__ void fattn_rel_prefill_spans(const uint16_t * mask, size_t stride, const int * positions, int nq, int nk, fattn_rel_prefill_ranges * spans) {
+static __global__ __launch_bounds__(1024) void fattn_rel_prefill_spans(const uint16_t * mask, size_t stride, const int * positions, int nq, int nk, fattn_rel_prefill_ranges * spans) {
     const int query = 16*blockIdx.x, rows = min(16, nq - query);
     mask += query*stride;
     __shared__ int first, last, n_start, n_end, starts[REL_PREFILL_RANGES], ends[REL_PREFILL_RANGES];
@@ -48,14 +48,15 @@ static __global__ void fattn_rel_prefill_spans(const uint16_t * mask, size_t str
         n_start = n_end = 0;
     }
     __syncthreads();
+    int local_first = nk, local_last = -1;
     for (int word = threadIdx.x; word < nk/16; word += blockDim.x) {
         const unsigned bits = fattn_rel_prefill_union(mask, stride, rows, word);
         if (bits == 0) {
             continue;
         }
         const int base = word*16, lo = __ffs(bits) - 1, hi = 31 - __clz(bits);
-        atomicMin(&first, base + lo);
-        atomicMax(&last, base + hi);
+        local_first = min(local_first, base + lo);
+        local_last = max(local_last, base + hi);
         const unsigned before = word > 0 ? fattn_rel_prefill_union(mask, stride, rows, word - 1) >> 15 : 0;
         const unsigned after = base + 16 < nk ? (fattn_rel_prefill_union(mask, stride, rows, word + 1) & 1) << 15 : 0;
         unsigned start = bits & ~((bits << 1) | before), end = bits & ~((bits >> 1) | after);
@@ -81,6 +82,10 @@ static __global__ void fattn_rel_prefill_spans(const uint16_t * mask, size_t str
             }
             end &= end - 1;
         }
+    }
+    if (local_first < nk) {
+        atomicMin(&first, local_first);
+        atomicMax(&last, local_last);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -756,7 +761,7 @@ static void ggml_cuda_flash_attn_ext_rel_prefill(ggml_backend_cuda_context & ctx
         : (float *) (data + fattn_rel_prefill_partial_offset(dst, ggml_nbytes(dst)));
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
-    fattn_rel_prefill_spans<<<tiles, 128, 0, ctx.stream()>>>((const uint16_t *) mask->data, mask->nb[1]/2, (const int *) dst->src[8]->data, q->ne[1], k->ne[1], spans);
+    fattn_rel_prefill_spans<<<tiles, 1024, 0, ctx.stream()>>>((const uint16_t *) mask->data, mask->nb[1]/2, (const int *) dst->src[8]->data, q->ne[1], k->ne[1], spans);
 
     const ggml_tensor * hot_kv = ggml_flash_attn_ext_get_hot_kv(dst);
     const char * hot_kv_d = hot_kv ? (const char *) hot_kv->data : nullptr;
