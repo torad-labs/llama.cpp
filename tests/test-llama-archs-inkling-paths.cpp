@@ -598,11 +598,14 @@ std::map<std::string, std::pair<shape, path_case>> cases(size_t seed) {
         for (int s = 0; s < 8; ++s) {
             decode(ctx, span(tokens(1030, 30 + s), 0, s), out, std::vector<size_t>{1029});
         }
+        std::vector<int32_t> pos(8, 1030);
         for (int32_t step = 0; step < 4; ++step) {
             std::vector<std::array<int32_t, 3>> rows;
             for (int s = 0; s < 8; ++s) {
-                const auto r = span(tokens(s + 1, 40 + 8*step + s), 1030 + step*8, s);
+                const int depth = s + 1;
+                const auto r = span(tokens(depth, 40 + 8*step + s), pos[s], s);
                 rows.insert(rows.end(), r.begin(), r.end());
+                pos[s] += depth;
             }
             decode(ctx, rows, out);
         }
