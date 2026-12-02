@@ -751,6 +751,9 @@ private:
     // recovered (ggml_backend_cuda_context::cuda_graph_has_room). A slot also gives its buffers back when an
     // allocation fails; n_graph_slots_no_memory counts both.
     const size_t graph_device_reserve = (size_t) ggml_env_int("LLAMA_GRAPH_DEVICE_RESERVE_MIB") * 1024 * 1024;
+    // cudaMemGetInfo is a driver round trip; the reserve check only needs a fresh enough answer
+    mutable int64_t graph_reserve_check_us = -1;
+    mutable bool    graph_reserve_low      = false;
     bool     graph_devices_low() const;
     uint64_t n_graph_slots_no_memory = 0;
 

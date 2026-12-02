@@ -52,7 +52,7 @@
     {
       "id": "cuda-graph-concurrent-fork-join",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 11560,
+      "line": 11565,
       "line_end": 11732,
       "symbol": "ggml_cuda_graph_evaluate_and_capture",
       "api": "ggml_cuda_arrival_signal / ggml_cuda_arrival_wait",
@@ -90,7 +90,7 @@
     {
       "id": "context-synchronize-outputs",
       "file": "src/llama-context.cpp",
-      "line": 1797,
+      "line": 1798,
       "symbol": "llama_context::synchronize / llama_context::synchronize_outputs",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched.get())",
@@ -114,7 +114,7 @@
     {
       "id": "cuda-device-event-synchronize-impl",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 14090,
+      "line": 14100,
       "symbol": "ggml_backend_cuda_device_event_synchronize",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize((cudaEvent_t)event->context)",
@@ -126,7 +126,7 @@
     {
       "id": "meta-backend-synchronize-impl",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 5108,
+      "line": 5110,
       "symbol": "ggml_backend_meta_synchronize",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i))",
@@ -201,7 +201,7 @@
     {
       "id": "meta-set-tensor-async-fallback",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 4852,
+      "line": 4854,
       "symbol": "ggml_backend_meta_set_tensor_async",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j))",
@@ -213,7 +213,7 @@
     {
       "id": "meta-get-tensor-async-fallback",
       "file": "ggml/src/ggml-backend-meta.cpp",
-      "line": 5044,
+      "line": 5046,
       "symbol": "ggml_backend_meta_get_tensor_async",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, j))",
@@ -225,7 +225,7 @@
     {
       "id": "context-nextn-host-rows",
       "file": "src/llama-context.cpp",
-      "line": 3442,
+      "line": 3443,
       "line_end": 3459,
       "symbol": "llama_context::get_h_nextn_rows / set_h_nextn_rows",
       "api": "ggml_backend_event_synchronize",
@@ -402,7 +402,7 @@
     {
       "id": "batch-copy-stage-release",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3184,
+      "line": 3201,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaEventSynchronize",
       "anchor": "cudaEventSynchronize(s.event)",
@@ -424,7 +424,7 @@
     {
       "id": "context-pipeline-parallel-guard",
       "file": "src/llama-context.cpp",
-      "line": 3854,
+      "line": 3867,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched_gf)",
@@ -435,7 +435,7 @@
     {
       "id": "context-graph-slot-evict-fallback",
       "file": "src/llama-context.cpp",
-      "line": 4029,
+      "line": 4045,
       "line_end": 4121,
       "symbol": "llama_context::process_ubatch",
       "api": "ggml_backend_synchronize",
@@ -447,7 +447,7 @@
     {
       "id": "context-draft-inject-handoff",
       "file": "src/llama-context.cpp",
-      "line": 5059,
+      "line": 5079,
       "line_end": 5076,
       "symbol": "llama_context::decode",
       "api": "ggml_backend_event_synchronize",
@@ -459,7 +459,7 @@
     {
       "id": "context-nextn-copy-no-event-fallback",
       "file": "src/llama-context.cpp",
-      "line": 6469,
+      "line": 6489,
       "symbol": "llama_context::nextn_keep_rows",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(copy_backend)",
@@ -470,7 +470,7 @@
     {
       "id": "context-moe-ids-prefetch-callback",
       "file": "src/llama-context.cpp",
-      "line": 6646,
+      "line": 6666,
       "symbol": "llama_context::moe_prefetch_cb",
       "api": "ggml_backend_synchronize",
       "anchor": "ggml_backend_synchronize(backend)",
@@ -504,7 +504,7 @@
     {
       "id": "context-step-compute-wait",
       "file": "src/llama-context.cpp",
-      "line": 2082,
+      "line": 2083,
       "line_end": 2092,
       "symbol": "llama_context::step_settle",
       "api": "ggml_backend_event_synchronize",
@@ -517,7 +517,7 @@
     {
       "id": "context-step-readback-wait",
       "file": "src/llama-context.cpp",
-      "line": 2151,
+      "line": 2152,
       "line_end": 2156,
       "symbol": "llama_context::step_settle",
       "api": "ggml_backend_event_synchronize",
@@ -530,7 +530,7 @@
     {
       "id": "context-step-failed-drain",
       "file": "src/llama-context.cpp",
-      "line": 2288,
+      "line": 2289,
       "symbol": "llama_context::drain_failed_step",
       "api": "ggml_backend_sched_synchronize",
       "anchor": "ggml_backend_sched_synchronize(sched.get())",
@@ -910,7 +910,7 @@
     {
       "id": "cuda.graph.outer_instantiate",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 12527,
+      "line": 12531,
       "symbol": "ggml_backend_cuda_capture_end",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",
@@ -922,7 +922,7 @@
     {
       "id": "cuda.graph.outer_instantiate_oom_retry",
       "file": "ggml/src/ggml-cuda/ggml-cuda.cu",
-      "line": 12533,
+      "line": 12538,
       "symbol": "ggml_backend_cuda_capture_end",
       "api": "cudaGraphInstantiate",
       "op": "graph_instantiate",
@@ -1467,7 +1467,7 @@
     {
       "id": "common.async_batch_stage.free_host",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3192,
+      "line": 3209,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaFreeHost",
       "op": "pin_free",
@@ -1479,7 +1479,7 @@
     {
       "id": "common.async_batch_stage.free_dev",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3198,
+      "line": 3215,
       "symbol": "ggml_cuda_async_batch_stage::release",
       "api": "cudaFree",
       "op": "dev_free",
@@ -1491,7 +1491,7 @@
     {
       "id": "common.cublas_ws.alloc",
       "file": "ggml/src/ggml-cuda/common.cuh",
-      "line": 3254,
+      "line": 3271,
       "symbol": "ggml_backend_cuda_context::cublas_handle",
       "api": "cudaMalloc",
       "op": "dev_alloc",

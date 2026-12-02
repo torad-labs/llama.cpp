@@ -21,12 +21,13 @@
 #include <stdexcept>
 #include <type_traits>
 
-// the override must exist: without it &llm_graph_input_kpool::can_reuse names the
+// the override must exist: without it &llm_graph_input_kpool::reuse_error names the
 // base member (pointer-to-member-of-base type) and this fails to compile; the base
-// returns false unconditionally, which is the 479/479-false serving leg
-using kpool_reuse_sig_t = bool (llm_graph_input_kpool::*)(const llm_graph_params &);
-static_assert(std::is_same_v<decltype(&llm_graph_input_kpool::can_reuse), kpool_reuse_sig_t>,
-        "kpool input does not override can_reuse");
+// returns std::nullopt only when can_reuse holds, which is false for this class, so
+// reuse used to report input_binding forever
+using kpool_reuse_sig_t = std::optional<graph_miss_reason> (llm_graph_input_kpool::*)(const llm_graph_params &);
+static_assert(std::is_same_v<decltype(&llm_graph_input_kpool::reuse_error), kpool_reuse_sig_t>,
+        "kpool input does not override reuse_error");
 
 static int n_fail = 0;
 

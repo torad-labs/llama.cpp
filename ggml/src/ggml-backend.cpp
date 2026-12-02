@@ -1271,13 +1271,17 @@ struct ggml_backend_sched {
     // after the work still reading the destination; the two slots alternate per compute, each waited on before its reuse
     bool async_inputs;
     bool batch_inputs;
-    bool staging_off[GGML_SCHED_MAX_BACKENDS]; // the backend has no host buffer type, events or async set in its compute's queue
-    struct {
-        ggml_backend_buffer_t buf;
-        ggml_backend_event_t  event;    // recorded after the copies out of buf
-        bool                  recorded;
-    } staging[GGML_SCHED_MAX_BACKENDS][2];
-    int staging_slot;
+    struct staging_state_t {
+        bool off[GGML_SCHED_MAX_BACKENDS]; // the backend has no host buffer type, events or async set in its compute's queue
+        struct {
+            ggml_backend_buffer_t buf;
+            ggml_backend_event_t  event;    // recorded after the copies out of buf
+            bool                  recorded;
+        } slots[GGML_SCHED_MAX_BACKENDS][2];
+        int slot;
+    };
+    staging_state_t   own_staging;
+    staging_state_t * staging;
 
     struct ggml_context * ctx;
 
@@ -2287,7 +2291,7 @@ static bool ggml_backend_sched_batch_inputs_legacy() {
 #define GGML_SCHED_STAGING_MAX_INPUT (1024*1024)
 
 static bool ggml_backend_sched_input_stageable(ggml_backend_sched_t sched, int backend_id, const struct ggml_tensor * input) {
-    return sched->async_inputs && !sched->staging_off[backend_id] &&
+    return sched->async_inputs && !sched->staging->off[backend_id] &&
         sched->backends[backend_id]->iface.set_tensor_async != NULL &&
         input->buffer != NULL && ggml_backend_buffer_is_host(input->buffer) &&
         ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
@@ -2317,7 +2321,7 @@ static bool ggml_backend_sched_set_async_in_order(ggml_backend_t backend) {
 
 // the staging slot of a backend for this compute, with room for size bytes; false when the backend cannot stage
 static bool ggml_backend_sched_staging_reserve(ggml_backend_sched_t sched, int backend_id, int slot, size_t size) {
-    auto & st = sched->staging[backend_id][slot];
+    auto & st = sched->staging->slots[backend_id][slot];
     ggml_backend_t backend = sched->backends[backend_id];
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : NULL;
@@ -2334,7 +2338,7 @@ static bool ggml_backend_sched_staging_reserve(ggml_backend_sched_t sched, int b
             } else {
                 GGML_LOG_DEBUG("%s: %s cannot stage its inputs: they are copied synchronously\n", __func__, ggml_backend_name(backend));
             }
-            sched->staging_off[backend_id] = true;
+            sched->staging->off[backend_id] = true;
             return false;
         }
     }
@@ -2349,7 +2353,7 @@ static bool ggml_backend_sched_staging_reserve(ggml_backend_sched_t sched, int b
         if (st.buf == NULL) {
             GGML_LOG_WARN("%s: no staging buffer of %zu bytes for %s: its inputs are copied synchronously from now on\n",
                 __func__, std::max<size_t>(2*size, 64*1024), ggml_backend_name(backend));
-            sched->staging_off[backend_id] = true;
+            sched->staging->off[backend_id] = true;
             return false;
         }
     }
@@ -2482,8 +2486,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     int prev_backend_id = -1;
 
     // the bytes each backend stages in this compute, and how far its slot is filled
-    const int staging_slot = sched->staging_slot;
-    sched->staging_slot ^= 1;
+    const int staging_slot = sched->staging->slot;
+    sched->staging->slot ^= 1;
     sched->staged_active_slot = staging_slot;
     memset(sched->staged_cross_sync, 0, sizeof(sched->staged_cross_sync));
     size_t staging_size[GGML_SCHED_MAX_BACKENDS] = { 0 };
@@ -2531,7 +2535,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 const uint8_t * src = sched->staged_bytes + w.data_off;
                 if (staging_size[b] > 0) {
-                    auto & st = sched->staging[b][staging_slot];
+                    auto & st = sched->staging->slots[b][staging_slot];
                     GGML_ASSERT(staging_used[b] + w.size <= ggml_backend_buffer_get_size(st.buf));
                     uint8_t * dst = (uint8_t *) ggml_backend_buffer_get_base(st.buf) + staging_used[b];
                     memcpy(dst, src, w.size);
@@ -2555,8 +2559,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
             flush_b();
             if (staged_b) {
-                ggml_backend_event_record(sched->staging[b][staging_slot].event, backend);
-                sched->staging[b][staging_slot].recorded = true;
+                ggml_backend_event_record(sched->staging->slots[b][staging_slot].event, backend);
+                sched->staging->slots[b][staging_slot].recorded = true;
                 sched->staged_cross_sync[b] = true;
             }
         }
@@ -2572,7 +2576,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // wait for staged uploads on any other backend before direct or copied cross-backend reads
         for (int b = 0; b < sched->n_backends; b++) {
             if (b != split_backend_id && sched->staged_cross_sync[b]) {
-                auto & st = sched->staging[b][sched->staged_active_slot];
+                auto & st = sched->staging->slots[b][sched->staged_active_slot];
                 if (st.event != NULL && st.recorded) {
                     ggml_backend_event_synchronize(st.event);
                 } else {
@@ -2613,7 +2617,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 if (staging_size[split_backend_id] > 0 && ggml_backend_sched_input_stageable(sched, split_backend_id, input)) {
                     // the slot keeps the data until the copy has run, so the host buffer may be written again before that
                     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
-                    auto & st = sched->staging[split_backend_id][staging_slot];
+                    auto & st = sched->staging->slots[split_backend_id][staging_slot];
                     const size_t nbytes = ggml_nbytes(input);
                     GGML_ASSERT(staging_used[split_backend_id] + nbytes <= ggml_backend_buffer_get_size(st.buf));
                     uint8_t * data = (uint8_t *) ggml_backend_buffer_get_base(st.buf) + staging_used[split_backend_id];
@@ -2653,8 +2657,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (staged) {
-            ggml_backend_event_record(sched->staging[split_backend_id][staging_slot].event, split_backend);
-            sched->staging[split_backend_id][staging_slot].recorded = true;
+            ggml_backend_event_record(sched->staging->slots[split_backend_id][staging_slot].event, split_backend);
+            sched->staging->slots[split_backend_id][staging_slot].recorded = true;
         }
 
         if (!sched->callback_eval) {
@@ -2776,6 +2780,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
+    sched->staging = &sched->own_staging;
 
     ggml_backend_sched_reset(sched);
 
@@ -2803,7 +2808,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
-        for (auto & st : sched->staging[b]) {
+        for (auto & st : sched->own_staging.slots[b]) {
             if (st.recorded) {
                 ggml_backend_event_synchronize(st.event);
             }
@@ -3024,6 +3029,18 @@ void ggml_backend_sched_set_shared_buffers(ggml_backend_sched_t sched, ggml_gall
     ggml_gallocr_set_shared(sched->galloc, shared);
 }
 
+void ggml_backend_sched_share_staging(ggml_backend_sched_t sched, ggml_backend_sched_t owner) {
+    GGML_ASSERT(sched && owner);
+    GGML_ASSERT(sched->n_backends == owner->n_backends);
+    for (int b = 0; b < sched->n_backends; b++) {
+        GGML_ASSERT(sched->backends[b] == owner->backends[b] && sched->bufts[b] == owner->bufts[b]);
+        for (auto & st : sched->own_staging.slots[b]) {
+            GGML_ASSERT(st.buf == NULL && st.event == NULL);
+        }
+    }
+    sched->staging = owner->staging;
+}
+
 void ggml_backend_sched_set_shared_only(ggml_backend_sched_t sched, bool shared_only) {
     GGML_ASSERT(sched);
     ggml_gallocr_set_shared_only(sched->galloc, shared_only);
@@ -3196,7 +3213,7 @@ void ggml_backend_sched_set_tensor_staged(ggml_backend_sched_t sched, struct ggm
         return;
     }
     const int backend_id = sched->hv_tensor_backend_ids[hash_pos];
-    if (backend_id < 0 || backend_id >= sched->n_backends || sched->staging_off[backend_id] ||
+    if (backend_id < 0 || backend_id >= sched->n_backends || sched->staging->off[backend_id] ||
             sched->backends[backend_id]->iface.set_tensor_async == NULL ||
             sched->bufts[backend_id] != ggml_backend_buffer_get_type(tensor->buffer)) {
         ggml_backend_sched_flush_staged_tensor_sync(sched, tensor, offset, size);

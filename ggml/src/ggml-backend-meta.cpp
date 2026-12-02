@@ -5812,7 +5812,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
-    auto compute_steps = [&]() -> ggml_status {
+    auto compute_steps = [&](bool skip_inner_capture) -> ggml_status {
         // each device's subgraph of step i goes through device_run, which can queue it from the device's own thread; a
         // step of a few nodes stays with the calling thread, where handing it over costs more than queuing it
         const size_t step_threads_min_nodes = 8;
@@ -5826,6 +5826,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             static const int ledger_subgraph = ggml_ledger_slot("meta.subgraph_us");
             const ggml_ledger_timer ledger_timer(ledger_subgraph);
+            // Skip inner CUDA graph capture on unretained graphs and on the warmup step before outer capture.
+            bcj.cgraphs[i].cgraph_main->no_capture = skip_inner_capture;
             step_status[j] = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
         };
         for (i = 0; i < backend_ctx->n_subgraphs; i++) {
@@ -5959,7 +5961,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t j = 0; j < n_backends; j++) {
                 cap.begin(backend_ctx->backend_configs[j].backend);
             }
-            const ggml_status status = compute_steps();
+            const ggml_status status = compute_steps(/*skip_inner_capture=*/ true);
             // each device ends its capture and makes its executable, on its own thread where device_run has them: in
             // turn, four devices' executables of a target decode took 40 ms of host (Nov 10, 2026 box trace)
             std::vector<void *> execs(n_backends);
@@ -5991,10 +5993,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             if (epoch_changed) {
                 // capture_sync_epochs cleared capture.graphs, so cg is invalid; run uncaptured.
+                cg = nullptr;
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
-                return compute_steps();
+                return compute_steps(/*skip_inner_capture=*/ cgraph->no_capture);
             }
             cg->refused = true;
             ggml_ledger_add(ggml_ledger_slot("meta.capture.refuse.capture_end"), 1);
@@ -6008,7 +6011,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
     }
 
-    return compute_steps();
+    return compute_steps(/*skip_inner_capture=*/ cgraph->no_capture || (cg != nullptr && !cg->refused));
 }
 
 static void ggml_backend_meta_event_record(ggml_backend_t backend, ggml_backend_event_t event) {

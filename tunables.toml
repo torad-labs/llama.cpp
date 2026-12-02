@@ -479,7 +479,7 @@ param = [
   { name = "GGML_CUDA_COUNT_INFLIGHT", available = true, set = "env", type = "bool", default = false, kind = "diag", scope = "shared", layer = "cuda" },
   { name = "GGML_CUDA_DP_EXPERT_STATS", available = true, set = "env", type = "bool", default = false, kind = "diag", scope = "shared", layer = "cuda" },
   { name = "GGML_CUDA_GRAPH_DEBUG", available = true, set = "env", type = "bool", default = false, kind = "diag", scope = "shared", layer = "cuda" },
-  { name = "GGML_CUDA_GRAPH_MEM_STATS", available = true, set = "env", type = "bool", default = true, kind = "diag", scope = "shared", layer = "cuda" },
+  { name = "GGML_CUDA_GRAPH_MEM_STATS", available = true, set = "env", type = "bool", default = false, kind = "diag", scope = "shared", layer = "cuda" },
   { name = "GGML_CUDA_L2_PERSIST_CHECK", available = true, set = "env", type = "bool", default = false, kind = "diag", scope = "shared", layer = "cuda" },
   { name = "GGML_CUDA_MMQ_ROUTE_HIST", available = true, set = "env", type = "bool", default = false, kind = "diag", scope = "shared", layer = "cuda", about = "with GGML_CUDA_MMQ_ROUTE_LOG on, each routed MMQ site also keeps a per-expert hit histogram, written as MMQ_ROUTE_HIST lines (route_histogram.py reads them)" },
   { name = "GGML_CUDA_MMQ_ROUTE_LOG", available = false, set = "env", type = "int", kind = "diag", scope = "shared", layer = "cuda" },

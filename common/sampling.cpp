@@ -1332,14 +1332,9 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
 
     std::vector<uint64_t> in_q; // a bit a token of q, so the residual looks q up only for the tokens it holds
 
-    // decided before any draw: the candidates path draws on its own, so a row's two uniforms are drawn only for a chain
-    // the vector pass takes
+    // decided per row: a row with a rejection decided on the device takes neither path, so which of the two
+    // the chain takes is logged only once a row actually takes one, not before rows are looked at
     const bool chain_one_pass = llama_sampler_chain_takes_row(gsmpl->chain);
-    if (gsmpl->reject_one_pass != (int8_t) chain_one_pass) {
-        gsmpl->reject_one_pass = chain_one_pass;
-        LOG_INF("%s: drafts are verified by rejection %s\n", __func__, chain_one_pass ? "in one vector pass a row" :
-                "through each row's candidates (the vector pass takes a chain of a logit bias, a temperature and dist on a CPU with AVX2 and FMA)");
-    }
 
     auto emit = [&](size_t i, llama_token id) {
         common_sampler_accept(gsmpl, id, true);
@@ -1364,6 +1359,10 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
             continue;
         }
         if (!on_sample && chain_one_pass && !q.empty() && one_pass(r)) {
+            if (gsmpl->reject_one_pass != 1) {
+                gsmpl->reject_one_pass = 1;
+                LOG_INF("%s: drafts are verified by rejection in one vector pass a row\n", __func__);
+            }
             const double u_accept   = uni(gsmpl->rng);
             const double u_residual = uni(gsmpl->rng);
             const llama_token id = llama_sampler_chain_reject_row(gsmpl->chain, r.logits, n_vocab, draft[i], q.data(), q.size(),
@@ -1378,6 +1377,10 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
         }
 
         // leaves the target distribution in the candidate array
+        if (!on_sample && gsmpl->reject_one_pass != 0) {
+            gsmpl->reject_one_pass = 0;
+            LOG_INF("%s: drafts are verified by rejection through each row's candidates\n", __func__);
+        }
         const llama_token id_tgt = common_sampler_sample(gsmpl, vocab, r, grammar_first);
 
         const auto * cur_p = common_sampler_get_candidates(gsmpl, true);

@@ -637,7 +637,7 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
             st.recorded = false;
         }
         if (st.cap < total_bytes) {
-            const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(st.cap * 2, 64 * 1024)));
+            const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(st.cap * 2, 256 * 1024)));
             unsigned char * new_host = nullptr;
             if (cudaMallocHost((void **) &new_host, new_cap) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -652,7 +652,7 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
             st.cap = new_cap;
         }
         if (stage.dev_cap < total_bytes) {
-            const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(stage.dev_cap * 2, 64 * 1024)));
+            const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(stage.dev_cap * 2, 256 * 1024)));
             unsigned char * new_dev = nullptr;
             if (cudaMalloc((void **) &new_dev, new_cap) != cudaSuccess) {
                 (void) cudaGetLastError();
