@@ -2794,6 +2794,11 @@ struct ggml_backend_cuda_context {
     size_t cuda_graph_bytes_max      = 0; // the most device memory one took to instantiate here (cudaMemGetInfo around it)
     size_t cuda_graph_bytes          = 0; // and all of them
 
+    // cudaMemGetInfo is a ~50 us driver round trip; the graph-memory floor only needs a fresh enough answer
+    static constexpr int64_t mem_floor_max_age_us = 100000;
+    int64_t cuda_mem_floor_us   = -1;
+    size_t  cuda_mem_floor_free = 0;
+
     struct cuda_graphs_held {
         size_t graphs;
         size_t nodes;
@@ -3063,15 +3068,27 @@ struct ggml_backend_cuda_context {
         }
     }
 
+    size_t cuda_mem_floor(int64_t max_age_us) {
+        const int64_t now = ggml_time_us();
+        if (cuda_mem_floor_us < 0 || now - cuda_mem_floor_us > max_age_us) {
+            size_t free_bytes = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+            cuda_mem_floor_free = free_bytes;
+            cuda_mem_floor_us   = now;
+        }
+        return cuda_mem_floor_free;
+    }
+
+    void cuda_mem_floor_invalidate() {
+        cuda_mem_floor_us = -1;
+    }
+
     bool cuda_graph_has_donor_room() {
         static const size_t floor_bytes = (size_t) ggml_env_int("GGML_CUDA_GRAPH_MEM_FLOOR_MIB") * 1024 * 1024;
         if (floor_bytes == 0) {
             return true;
         }
-        size_t free_bytes = 0;
-        size_t total      = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-        return free_bytes >= floor_bytes + 512ULL * 1024 * 1024;
+        return cuda_mem_floor(mem_floor_max_age_us) >= floor_bytes + 512ULL * 1024 * 1024;
     }
 
     bool cuda_graph_has_room() {
@@ -3079,9 +3096,7 @@ struct ggml_backend_cuda_context {
         if (floor_bytes == 0) {
             return true;
         }
-        size_t free_bytes = 0;
-        size_t total      = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+        size_t free_bytes = cuda_mem_floor(mem_floor_max_age_us);
         if (free_bytes >= floor_bytes) {
             return true;
         }
@@ -3090,7 +3105,8 @@ struct ggml_backend_cuda_context {
             outer_retire_all_donors(/*drain_immediately=*/ false);
             outer_reap_retired();
             inner_reap_retired();
-            CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
+            cuda_mem_floor_invalidate();
+            free_bytes = cuda_mem_floor(0);
             if (free_bytes >= floor_bytes) {
                 return true;
             }

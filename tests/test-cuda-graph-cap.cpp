@@ -349,7 +349,7 @@ int main(int argc, char ** argv) {
     const std::string cap_nodes_env = std::to_string(cap_nodes);
     set_env("GGML_CUDA_GRAPH_MAX", nodes ? nullptr : cap_env.c_str());
     set_env("GGML_CUDA_GRAPH_NODES", nodes ? cap_nodes_env.c_str() : nullptr);
-    set_env("GGML_CUDA_GRAPH_MEM_STATS", no_mem_stats ? "0" : nullptr);
+    set_env("GGML_CUDA_GRAPH_MEM_STATS", no_mem_stats ? nullptr : "1");
     set_env("GGML_CUDA_GRAPH_RECYCLE_LEGACY", nodes_legacy ? "1" : nullptr);
 
     ggml_backend_load_all();

@@ -3641,12 +3641,17 @@ bool llama_context::set_adapter_cvec(
 }
 
 // whether a device the context computes on has less than graph_device_reserve free (each device of a meta backend is
-// asked: one full device is enough)
+// asked: one full device is enough). The answer is cached for ~100 ms: the reserve check runs on every decode step,
+// and cudaMemGetInfo is a driver round trip
 bool llama_context::graph_devices_low() const {
     if (graph_device_reserve == 0) {
         return false;
     }
-    const auto low = [this](ggml_backend_t backend) {
+    const int64_t now = ggml_time_us();
+    if (graph_reserve_check_us >= 0 && now - graph_reserve_check_us < 100000) {
+        return graph_reserve_low;
+    }
+    const auto dev_low = [this](ggml_backend_t backend) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             return false;
@@ -3656,18 +3661,25 @@ bool llama_context::graph_devices_low() const {
         ggml_backend_dev_memory(dev, &free, &total);
         return total > 0 && free < graph_device_reserve;
     };
+    bool low = false;
     for (ggml_backend_t backend : backend_ptrs) {
         if (ggml_backend_is_meta(backend)) {
             for (size_t j = 0; j < ggml_backend_meta_n_backends(backend); ++j) {
-                if (low(ggml_backend_meta_simple_backend(backend, j))) {
-                    return true;
+                if (dev_low(ggml_backend_meta_simple_backend(backend, j))) {
+                    low = true;
+                    break;
                 }
             }
-        } else if (low(backend)) {
-            return true;
+        } else if (dev_low(backend)) {
+            low = true;
+        }
+        if (low) {
+            break;
         }
     }
-    return false;
+    graph_reserve_low = low;
+    graph_reserve_check_us = now;
+    return low;
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
@@ -3946,6 +3958,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 if (graph_shared) {
                     ggml_backend_sched_set_shared_buffers(graph_slots.back().sched.get(), graph_shared.get());
                 }
+                ggml_backend_sched_share_staging(graph_slots.back().sched.get(), sched.get());
             }
         }
         if (take_slot && !graph_slots.empty()) {
@@ -4033,6 +4046,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             lru->sched.reset();
             graph_slots.erase(lru);
+            graph_reserve_check_us = -1;
             if (t_used) {
                 t_used = &std::find_if(graph_slots.begin(), graph_slots.end(),
                         [&](const graph_slot & slot) { return slot.res.get() == res; })->t_used;

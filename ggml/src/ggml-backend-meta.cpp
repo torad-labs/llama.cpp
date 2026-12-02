@@ -5826,6 +5826,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             static const int ledger_subgraph = ggml_ledger_slot("meta.subgraph_us");
             const ggml_ledger_timer ledger_timer(ledger_subgraph);
+            // Skip inner CUDA graph capture on unretained graphs and on the warmup step before outer capture.
+            bcj.cgraphs[i].cgraph_main->no_capture = cgraph->no_capture || (cg != nullptr && !cg->refused);
             step_status[j] = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
         };
         for (i = 0; i < backend_ctx->n_subgraphs; i++) {
