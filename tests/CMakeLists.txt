@@ -508,6 +508,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
             set_tests_properties(test-backend-swa-ring PROPERTIES SKIP_RETURN_CODE 77)
             llama_test(test-llama-archs NAME test-inkling-fixed-swa-ring
                 ARGS --inkling-path fixed-ring/ring-churn --inkling-path-device CUDA0 -s 1234)
+            llama_test(test-llama-archs NAME test-inkling-ring-immediate
+                ARGS --inkling-path ring-immediate --inkling-path-device CUDA0 -s 1234)
         endif()
         # sliding-window direct ring runs on q8_0 SWA cache against mask legacy (including drafted verify groups)
         foreach(inkling_case runs served drafted)

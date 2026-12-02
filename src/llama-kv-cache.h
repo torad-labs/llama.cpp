@@ -347,6 +347,8 @@ public:
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
+    void ring_fork_copy(llama_context * lctx);
+    bool has_pending_ring_fork() const { return !ring_fork.empty(); }
 
     // find a slot of kv cells that can hold the ubatch
     // if cont == true, then the slot must be continuous
@@ -583,6 +585,15 @@ private:
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
+
+    // cells a forked ring sequence shares: a copy of the K/V rows is queued at seq_cp and drained during the next
+    // update; the cells are re-checked then because either sequence may be removed before the update runs
+    struct ring_fork_entry {
+        uint32_t src, dst;
+        llama_pos pos;
+        llama_seq_id src_seq, dst_seq;
+    };
+    std::vector<ring_fork_entry> ring_fork;
 
     std::vector<kv_layer> layers;
 

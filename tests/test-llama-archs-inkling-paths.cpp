@@ -1066,8 +1066,123 @@ static int test_runs_mask_uploads(size_t seed, ggml_backend_dev_t dev) {
     return ok && !outputs[2].empty() && outputs[1] == outputs[2] && error <= tolerance ? 0 : 1;
 }
 
+// A forked or restored sequence keeps the ring on the very next decode: the copies run in the cache update
+// before the graph reads the cache, so the sequence is not locked out of the ring.
+static int test_swa_ring_immediate(size_t seed, ggml_backend_dev_t dev) {
+    const bool cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    auto gguf = get_gguf_ctx(LLM_ARCH_INKLING2, true);
+    served_heads(gguf.get());
+    kv_writer ms(LLM_ARCH_INKLING2, gguf.get());
+    ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW, 1024u);
+    ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT, 1024u);
+    auto model = get_model(gguf.get(), nullptr, seed, 0.1f,
+            cpu ? std::vector<ggml_backend_dev_t>{} : std::vector<ggml_backend_dev_t>{dev});
+
+    // count the SWA ring attention nodes (op_params[8] == 2), not the runs path the SWA layers take without the ring
+    const feature ring{nullptr, {"swa ring"}, [](const ggml_tensor * t) {
+        return t->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_is_swa_ring(t) ? "swa ring" : "";
+    }};
+    nodes_seen seen;
+    seen.f = &ring;
+    seen.on_host = cpu;
+
+    llama_context_params params = llama_context_default_params();
+    params.kv_unified = params.attn_mask_bits = true;
+    params.swa_full = false; // as served: the sliding layers keep a window a session
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    params.n_ctx = 4096;
+    params.n_batch = 2048;
+    params.n_ubatch = 256; // the ring stride is n_swa + n_ubatch, so 1400 tokens wraps it
+    params.n_seq_max = 3;
+    params.n_threads = params.n_threads_batch = 4;
+    params.cb_eval = observe;
+    params.cb_eval_user_data = &seen;
+    swa_ring_on(params, false);
+    llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+    if (!ctx) {
+        throw std::runtime_error("inkling2: the context was not created");
+    }
+    auto * mem = llama_get_memory(ctx.get());
+    std::vector<float> logits;
+    std::array<llama_pos, 3> pos = {0, 0, 0};
+    const auto step = [&](int seq) {
+        seen.ran.clear();
+        const auto t = get_tokens(1, 128, seed + 7000 + size_t(pos[seq]));
+        decode(ctx.get(), {{t[0], pos[seq], seq}}, logits);
+        pos[seq] += 1;
+        return seen.ran["swa ring"];
+    };
+
+    bool ok = true;
+    const auto check = [&](const char * what, int rings) {
+        fprintf(stderr, "inkling2 ring-immediate: %s: %d ring nodes\n", what, rings);
+        ok = ok && rings > 0;
+    };
+
+    decode(ctx.get(), span(get_tokens(1400, 128, seed), 0, 0), logits, std::vector<size_t>{1399});
+    pos[0] = 1400;
+
+    check("decode after the prompt", step(0));
+    const size_t size = llama_state_seq_get_size(ctx.get(), 0);
+    std::vector<uint8_t> saved(size);
+    if (llama_state_seq_get_data(ctx.get(), saved.data(), size, 0) != size ||
+            !llama_memory_seq_rm(mem, 0, -1, -1) ||
+            llama_state_seq_set_data(ctx.get(), saved.data(), size, 0) != size) {
+        fprintf(stderr, "inkling2: could not save and restore sequence 0\n");
+        return 1;
+    }
+    check("decode after restore", step(0));
+    pos[1] = pos[0];
+    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+    pos[2] = pos[1];
+    llama_memory_seq_cp(mem, 1, 2, -1, -1); // chained fork, before any decode drains the fork queue
+    // the fork sees exactly what the source sees: same token, same position -> bitwise same logits
+    {
+        const auto t = get_tokens(1, 128, seed);
+        std::vector<float> a, b, c;
+        decode(ctx.get(), {{t[0], pos[0], 0}}, a);
+        decode(ctx.get(), {{t[0], pos[1], 1}}, b);
+        decode(ctx.get(), {{t[0], pos[2], 2}}, c);
+        pos[0] += 1;
+        pos[1] += 1;
+        pos[2] += 1;
+        // the decodes run the same weights on the same data; the only differences are reduction order
+        // in the kernels, so allow fp noise (the MoE expert accumulation is not bitwise deterministic)
+        const double n01 = nmse(a, b), n02 = nmse(a, c);
+        fprintf(stderr, "inkling2 ring-immediate: NMSE fork vs source: %g (seq1 vs seq0) %g (seq2 vs seq0), seq2 vs seq1 %g\n",
+                n01, n02, nmse(b, c));
+        ok = ok && n01 < 1e-9 && n02 < 1e-9;
+    }
+    check("decode after fork", step(1));
+    check("fork source still decodes", step(0));
+    check("decode after chained fork", step(2));
+
+    // downward chain: fork 0->2 then 2->1 with no decode between, so both copies drain in queue order;
+    // seq 2's cells must hold the rows copied from seq 0 before the 2->1 fork reads them
+    llama_memory_seq_rm(mem, 1, -1, -1);
+    llama_memory_seq_rm(mem, 2, -1, -1);
+    llama_memory_seq_cp(mem, 0, 2, -1, -1);
+    llama_memory_seq_cp(mem, 2, 1, -1, -1);
+    {
+        const auto t = get_tokens(1, 128, seed);
+        std::vector<float> a, b;
+        decode(ctx.get(), {{t[0], pos[0], 0}}, a);
+        decode(ctx.get(), {{t[0], pos[0], 1}}, b);
+        pos[0] += 1;
+        pos[1] = pos[0];
+        pos[2] = pos[0];
+        const double nd = nmse(a, b);
+        fprintf(stderr, "inkling2 ring-immediate: NMSE fork vs source (downward chain): %g\n", nd);
+        ok = ok && nd < 1e-9;
+    }
+    check("decode after downward chained fork", step(1));
+    fprintf(stderr, "%s inkling2 ring-immediate\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_inkling_path(const std::string & path, size_t seed, ggml_backend_dev_t dev) {
     if (path == "mask-uploads") { return test_runs_mask_uploads(seed, dev); }
+    if (path == "ring-immediate") { return test_swa_ring_immediate(seed, dev); }
     if (path == "graph-ledger") {
         return test_graph_ledger(seed);
     }

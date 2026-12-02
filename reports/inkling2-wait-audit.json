@@ -150,8 +150,8 @@
     {
       "id": "kv-delta-upload-stage-reuse",
       "file": "src/llama-kv-cache.cpp",
-      "line": 3544,
-      "line_end": 3544,
+      "line": 3679,
+      "line_end": 3679,
       "symbol": "llama_kv_delta_buf::begin_upload / end_upload",
       "api": "ggml_backend_event_synchronize",
       "anchor": "ggml_backend_event_synchronize(sl.uploaded)",
