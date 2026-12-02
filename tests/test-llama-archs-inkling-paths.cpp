@@ -592,6 +592,21 @@ std::map<std::string, std::pair<shape, path_case>> cases(size_t seed) {
         }
     };
     ret["served"] = {{23, true}, [=](llama_context * ctx, std::vector<float> & out) { served(ctx, out, false); }};
+    // 8 sequences with different draft depths: the verify batch is ragged (1 to 8 rows per sequence), so the
+    // sequences' rows no longer tile evenly; the ring reads each row's own descriptor
+    ret["ragged"] = {{8, true}, [=](llama_context * ctx, std::vector<float> & out) {
+        for (int s = 0; s < 8; ++s) {
+            decode(ctx, span(tokens(1030, 30 + s), 0, s), out, std::vector<size_t>{1029});
+        }
+        for (int32_t step = 0; step < 4; ++step) {
+            std::vector<std::array<int32_t, 3>> rows;
+            for (int s = 0; s < 8; ++s) {
+                const auto r = span(tokens(s + 1, 40 + 8*step + s), 1030 + step*8, s);
+                rows.insert(rows.end(), r.begin(), r.end());
+            }
+            decode(ctx, rows, out);
+        }
+    }};
     // 23 sequences that share a prompt of 1,500 tokens (a prefix copy), then read 300 tokens each in chunks of 64 taken in
     // turn, sequence 22 only 40 (its 1,024 near cells reach into the prompt), then 6 steps of a token a sequence (one cell
     // a sequence in turn), sequence 5 cleared and read again alone with 200 tokens of its own, and 3 more steps
