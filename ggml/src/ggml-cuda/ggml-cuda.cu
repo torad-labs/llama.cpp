@@ -9796,7 +9796,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
         // E1: the conv-state store as build_conv_state_store emits it for the rs-by-row caches: a dim-1 CONCAT chain
         // joining the layer's window parts into their snapshot view and cont, which one SET_ROWS writes into the
-        // recurrent cache. One launch reads every part and writes the rows.
+        // recurrent cache. One launch reads every part and writes the rows. A verify pass keeps min(n_tokens, 1 +
+        // n_rs_seq) snapshots of the same window, one view -> cont -> set_rows each, back to back in the graph; the
+        // chain is matched whole and each snapshot folds into its own launch. The store rows are distinct per
+        // snapshot, so the launches run in graph order with no intervening reads of the cache rows.
         if (!attn_prep_store_legacy && node->op == GGML_OP_CONCAT && ggml_get_op_params_i32(node, 0) == 1 &&
                 i + 2 < cgraph->n_nodes) {
             attn_prep_store_parts parts;
@@ -9813,52 +9816,87 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 ++end;
             }
 
-            bool ok = parts.m >= 1;
-            const ggml_tensor * window  = prev;
-            const ggml_tensor * view    = nullptr;
-            const ggml_tensor * cont    = nullptr;
-            const ggml_tensor * set     = nullptr;
-            int                 k       = end + 1;
-            // the snapshot view of this window, then its cont: only views and no-ops in between. The cont copies the
-            // snapshot's own elements, not the whole joined window.
-            for (; ok && k < cgraph->n_nodes; ++k) {
-                const ggml_tensor * n = cgraph->nodes[k];
-                if (ggml_cuda_is_view_or_noop(n)) {
-                    if (!view && n->op == GGML_OP_VIEW && n->view_src == window) {
-                        view = n;
-                    }
-                    continue;
-                }
-                if (!view || n->op != GGML_OP_CONT || n->type != GGML_TYPE_F32 || !ggml_is_contiguous(n) ||
-                        ggml_nelements(n) != ggml_nelements(view) || n->ne[1] != view->ne[2]) {
-                    ok = false;
-                }
-                cont = n;
-                break;
-            }
-            for (++k; ok && k < cgraph->n_nodes; ++k) {
-                const ggml_tensor * n = cgraph->nodes[k];
-                if (ggml_cuda_is_view_or_noop(n)) {
-                    continue;
-                }
-                if (n->op != GGML_OP_SET_ROWS || n->src[0] != cont) {
-                    ok = false;
-                    break;
-                }
-                set = n;
-                // one written slot per window: a further snapshot of THIS window keeps the chain whole (a second
-                // store's own windows are views of their own joins, not of this one)
-                for (int q2 = k + 1; ok && q2 < cgraph->n_nodes && q2 <= k + 16; ++q2) {
-                    const ggml_tensor * n2 = cgraph->nodes[q2];
-                    if (n2->op == GGML_OP_VIEW && n2->view_src == window) {
-                        ok = false;
+            const ggml_tensor * window = prev;
+            struct attn_prep_store_snapshot {
+                const ggml_tensor * view;
+                const ggml_tensor * set;
+                int set_idx;
+            };
+            attn_prep_store_snapshot snaps[16];
+            int n_snap = 0;
+            int k = end + 1;
+            bool span_ok = true;
+            while (span_ok && n_snap < (int) (sizeof(snaps)/sizeof(snaps[0]))) {
+                // the snapshot view of this window, then its cont: only views and no-ops in between. The cont copies the
+                // snapshot's own elements, not the whole joined window.
+                const ggml_tensor * view = nullptr;
+                const ggml_tensor * cont = nullptr;
+                for (; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * n = cgraph->nodes[k];
+                    if (view == nullptr) {
+                        // only a view of this window starts the next snapshot; anything else ends the chain
+                        if (n->op == GGML_OP_VIEW && n->view_src == window) {
+                            view = n;
+                            continue;
+                        }
                         break;
                     }
+                    if (ggml_cuda_is_view_or_noop(n)) {
+                        if (n->op == GGML_OP_VIEW) { break; } // one view per snapshot; no second view may sneak in
+                        continue;
+                    }
+                    if (n->op != GGML_OP_CONT || n->src[0] != view || n->type != GGML_TYPE_F32 ||
+                            !ggml_is_contiguous(n) ||
+                            ggml_nelements(n) != ggml_nelements(view) || n->ne[1] != view->ne[2]) {
+                        span_ok = false;
+                    } else {
+                        cont = n;
+                    }
+                    ++k;
+                    break;
                 }
-                break;
+                if (!span_ok) { break; }
+                // a clean chain end is the first node that is not a view of this window; a view with
+                // no cont after it is a partial snapshot: the fold declines the whole chain
+                if (cont == nullptr) {
+                    if (view != nullptr) {
+                        span_ok = false;
+                    }
+                    break;
+                }
+                const ggml_tensor * set = nullptr;
+                for (; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * n = cgraph->nodes[k];
+                    if (ggml_cuda_is_view_or_noop(n)) {
+                        continue;
+                    }
+                    if (n->op == GGML_OP_SET_ROWS && n->src[0] == cont) {
+                        set = n;
+                    } else {
+                        span_ok = false;
+                    }
+                    ++k;
+                    break;
+                }
+                if (set == nullptr) {
+                    span_ok = false; // the cont was not consumed by a SET_ROWS: the chain is not a store
+                }
+                if (!span_ok) { break; }
+                snaps[n_snap].view    = view;
+                snaps[n_snap].set     = set;
+                snaps[n_snap].set_idx = k - 1;
+                ++n_snap;
             }
-            const bool dst_ok = ok && set && (set->type == GGML_TYPE_F32 || set->type == GGML_TYPE_F16);
+            if (n_snap == 0) {
+                span_ok = false;
+            }
+            bool dst_ok = span_ok;
+            for (int s = 0; dst_ok && s < n_snap; ++s) {
+                dst_ok = snaps[s].set->type == GGML_TYPE_F32 || snaps[s].set->type == GGML_TYPE_F16;
+            }
             if (dst_ok && base && parts.m >= 1) {
+                // the span is exactly the first n_snap snapshots, whatever k walked past
+                const int span_len = snaps[n_snap - 1].set_idx + 1 - i;
                 attn_prep_store_parts full;
                 full.part[0] = base;
                 for (int g = 0; g < parts.m; ++g) {
@@ -9866,27 +9904,40 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 }
                 full.m = parts.m + 1;
 
-                int      span_idx[32];
-                ggml_op  span_ops[32];
-                bool     span_ok = k - i + 1 <= 32;
-                for (int j2 = 0; span_ok && j2 <= k - i; ++j2) {
+                int      span_idx[64];
+                ggml_op  span_ops[64];
+                bool     span_in = span_len <= 64;
+                for (int j2 = 0; span_in && j2 < span_len; ++j2) {
                     span_idx[j2] = i + j2;
                     span_ops[j2] = cgraph->nodes[i + j2]->op;
                 }
-                const int outs[] = { k };
-                if (span_ok &&
-                        ggml_can_fuse_subgraph_ext(cgraph, span_idx, k - i + 1, span_ops, outs, 1) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, k - i + 1, outs, 1)) {
+                int outs[16];
+                for (int s = 0; s < n_snap; ++s) {
+                    outs[s] = snaps[s].set_idx;
+                }
+                if (span_in &&
+                        ggml_can_fuse_subgraph_ext(cgraph, span_idx, span_len, span_ops, outs, n_snap) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, span_len, outs, n_snap)) {
+                    // validate the whole chain before launching anything: a fold that can only fold
+                    // some snapshots must not leave earlier ones written and the rest to run standalone
+                    attn_prep_store_args prepared[16];
+                    bool all_ok = true;
+                    for (int s = 0; s < n_snap && all_ok; ++s) {
+                        all_ok = ggml_cuda_attn_prep_state_store_prepare(full, window, snaps[s].view, snaps[s].set, prepared[s]);
+                    }
+                    if (all_ok) {
+                        for (int s = 0; s < n_snap; ++s) {
 #if defined(GGML_CUDA_USE_L2_WINDOW)
-                    const cudaAccessPolicyWindow l2w = ggml_cuda_l2_persist_window(*cuda_ctx, set, /*inkling=*/true);
-                    if (ggml_cuda_op_attn_prep_state_store(*cuda_ctx, full, window, view, set, l2w)) {
-                        return k - i;
-                    }
+                            const cudaAccessPolicyWindow l2w = ggml_cuda_l2_persist_window(*cuda_ctx, snaps[s].set, /*inkling=*/true);
+                            ggml_cuda_attn_prep_state_store_launch(*cuda_ctx, prepared[s], snaps[s].set, l2w);
 #else
-                    if (ggml_cuda_op_attn_prep_state_store(*cuda_ctx, full, window, view, set)) {
-                        return k - i;
-                    }
+                            ggml_cuda_attn_prep_state_store_launch(*cuda_ctx, prepared[s], snaps[s].set);
 #endif
+                        }
+                        // try_fuse returns how many nodes after this one the fold consumed (the loop adds one more)
+                        return span_len - 1;
+                    }
+                    // at least one snapshot failed validation: nothing was launched, the graph runs the span as-is
                 }
             }
         }

@@ -6066,9 +6066,12 @@ struct test_attn_prep_state_store : public test_case {
     const int ns;       // sequences
     const bool strided; // a part read through its own view, as a prefill tail is
     const bool f16;     // an f16 state
+    const int count;    // snapshots of the same window, as when n_rs_seq > 0
+    std::vector<ggml_tensor *> ids_tensors; // one id tensor per snapshot, each row index distinct
+    std::vector<ggml_tensor *> set_rows;    // one per snapshot; the last is returned from build_graph
 
-    test_attn_prep_state_store(int ncols, std::vector<int> chg, int ns, bool strided, bool f16)
-        : ncols(ncols), chg(std::move(chg)), ns(ns), strided(strided), f16(f16) {}
+    test_attn_prep_state_store(int ncols, std::vector<int> chg, int ns, bool strided, bool f16, int count = 1)
+        : ncols(ncols), chg(std::move(chg)), ns(ns), strided(strided), f16(f16), count(count) {}
 
         std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6080,15 +6083,24 @@ struct test_attn_prep_state_store : public test_case {
         for (size_t i = 0; i < chg.size(); ++i) {
             v += std::to_string(chg[i]) + (i + 1 < chg.size() ? "," : "");
         }
-        return v + "],ns=" + std::to_string(ns) + ",strided=" + (strided ? "1" : "0") + ",f16=" + (f16 ? "1" : "0");
+        return v + "],ns=" + std::to_string(ns) + ",strided=" + (strided ? "1" : "0") + ",f16=" + (f16 ? "1" : "0") +
+            ",count=" + std::to_string(count);
     }
 
     bool run_whole_graph() override { return true; }
 
+    // every set_rows but the last enters the graph here, in order; the last one is returned by build_graph
+    std::vector<ggml_tensor *> forward_first() override {
+        if (set_rows.size() < 2) {
+            return {};
+        }
+        return std::vector<ggml_tensor *>(set_rows.begin(), set_rows.end() - 1);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         int sum_ch = 0;
         for (int c : chg) { sum_ch += c; }
-        const int cols = ncols + 1;
+        const int cols = ncols + count;
 
         ggml_tensor * win = nullptr;
         int g = 0;
@@ -6104,15 +6116,24 @@ struct test_attn_prep_state_store : public test_case {
             }
             ++g;
         }
-        // the newest columns replace the state's oldest: here one column in (one element along dim 0, not one channel row)
-        ggml_tensor * snapshot = ggml_view_3d(ctx, win, ncols, sum_ch, ns, win->nb[1], win->nb[2], ggml_element_size(win));
-        ggml_tensor * states   = ggml_cont_2d(ctx, snapshot, ncols*sum_ch, ns);
-        ggml_tensor * cache    = ggml_new_tensor_2d(ctx, f16 ? GGML_TYPE_F16 : GGML_TYPE_F32,
-                ncols*sum_ch, ns + 3);
+        // repeat the snapshot: count windows slide over the joined one, each view->cont->set_rows writing its own
+        // rows, the way spec decode's n_rs_seq rollback snapshots do. Distinct rows per snapshot, so a snapshot
+        // whose store never ran is visible in the cache instead of being overwritten by the next one.
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, f16 ? GGML_TYPE_F16 : GGML_TYPE_F32,
+                ncols*sum_ch, count*ns + 3);
         ggml_set_name(cache, "cache");
-        ggml_tensor * ids      = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ns);
-        ggml_set_name(ids, "ids");
-        return ggml_set_rows(ctx, cache, states, ids);
+        set_rows.clear();
+        ids_tensors.clear();
+        for (int c = 0; c < count; ++c) {
+            ggml_tensor * snap = ggml_view_3d(ctx, win, ncols, sum_ch, ns, win->nb[1], win->nb[2],
+                    (size_t) c*ggml_element_size(win));
+            ggml_tensor * states = ggml_cont_2d(ctx, snap, ncols*sum_ch, ns);
+            ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ns);
+            ggml_set_name(ids, ("ids" + std::to_string(c)).c_str());
+            ids_tensors.push_back(ids);
+            set_rows.push_back(ggml_set_rows(ctx, cache, states, ids));
+        }
+        return set_rows.back();
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -6120,11 +6141,25 @@ struct test_attn_prep_state_store : public test_case {
             if (ggml_is_view_op(t->op)) {
                 continue;
             }
-            if (strcmp(t->name, "ids") == 0) {
-                init_set_rows_row_ids(t, ns + 3);
-            } else {
-                init_tensor_uniform(t);
+            if (t->op == GGML_OP_SET_ROWS) {
+                continue; // a view of the cache; each snapshot's rows are checked through the cache comparison
             }
+            if (ids_tensors.size() > 0 && t->op == GGML_OP_NONE && t->type == GGML_TYPE_I64) {
+                // each snapshot's ids cover that snapshot's own rows: snapshot c writes rows [c*ns, (c+1)*ns)
+                for (int c = 0; c < (int) ids_tensors.size(); ++c) {
+                    if (t != ids_tensors[c]) {
+                        continue;
+                    }
+                    std::vector<int64_t> rows(ns);
+                    for (int i = 0; i < ns; ++i) {
+                        rows[i] = (int64_t) c*ns + i;
+                    }
+                    ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int64_t));
+                    break;
+                }
+                continue;
+            }
+            init_tensor_uniform(t);
         }
     }
 };
@@ -16627,8 +16662,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     const bool mf_skip_prep = getenv("MF_SKIP_ATTN_PREP") != nullptr;
     for (bool f16 : {false, true}) {
       if (!mf_skip_prep) {
-        test_cases.emplace_back(new test_attn_prep_state_store(3, {1024, 1024}, 1, false, f16));
-        test_cases.emplace_back(new test_attn_prep_state_store(3, {2048, 2304, 2304}, 2, true, f16));
+        test_cases.emplace_back(new test_attn_prep_state_store(3, {1024, 1024}, 1, false, f16, 4));
+        test_cases.emplace_back(new test_attn_prep_state_store(3, {2048, 2304, 2304}, 2, true, f16, 4));
+        test_cases.emplace_back(new test_attn_prep_state_store(63, {1, 1}, 3, false, f16, 8));
         test_cases.emplace_back(new test_attn_prep_state_store(63, {1, 1}, 3, false, f16));
       }
     }
@@ -19650,7 +19686,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 128,  4, 1, 1, false, false, /*K=*/4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,   4, 2, 1, false, true,  /*K=*/4));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 8, 32,   4, 2, 2, false, true,  /*K=*/4));
-    // overflow: n_tokens > K — only the last K snapshots kept, and all K of them written (this fork's contract: a
+    // overflow: n_tokens > K - only the last K snapshots kept, and all K of them written (this fork's contract: a
     // rollback reads them after a ubatch of any length)
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 32,   8, 1, 1, false, false, /*K=*/3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 64,  16, 2, 1, false, false, /*K=*/4));
@@ -21410,11 +21446,11 @@ static void show_test_coverage() {
 
     printf("Operations covered by tests (%zu):\n", covered_ops.size());
     for (const auto & op : covered_ops) {
-        printf("  ✓ %s\n", op.c_str());
+        printf("  [x] %s\n", op.c_str());
     }
     printf("\nOperations without tests (%zu):\n", uncovered_ops.size());
     for (const auto & op : uncovered_ops) {
-        printf("  ✗ %s\n", op.c_str());
+        printf("  [ ] %s\n", op.c_str());
     }
 
     printf("\nCoverage Summary:\n");

@@ -16,7 +16,7 @@ bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op);
 //   rel tail (D1)  ggml_cuda_op_attn_prep_rel_table: NORM_CLIP -> MUL(tau)? -> MUL_MAT(rel bias)
 //   k/v tails      ggml_cuda_op_attn_prep_kv_tail:   SHORT_CONV -> reshapes -> NORM_CLIP(null)/RMS_NORM ->
 //                                                                    (reshape -> MUL_MAT(hadamard hint))? -> SET_ROWS?
-//   state store    ggml_cuda_op_attn_prep_state_store: CONCAT(dim 1) chain -> snapshot view/cont -> SET_ROWS
+//   state store    ggml_cuda_attn_prep_state_store_prepare + _launch: CONCAT(dim 1) chain -> snapshot view/cont -> SET_ROWS
 
 // C1: clip (and the tau mul it feeds) with optional Hadamard rotation, per head row of n elements.
 bool ggml_cuda_op_attn_prep_clip_fwht(ggml_backend_cuda_context & ctx, const ggml_tensor * norm,
@@ -32,6 +32,19 @@ bool ggml_cuda_op_attn_prep_kv_tail(ggml_backend_cuda_context & ctx, const ggml_
         bool do_fwht = true, const ggml_tensor * set_rows = nullptr,
         const ggml_tensor * hot_set_rows = nullptr, bool write_f32_dst = true);
 
+// E1: the state store's kernel arguments, filled by the prepare step and consumed by the launch. Prepared
+// args are plain host data, so a whole snapshot chain can be validated before anything is enqueued.
+struct attn_prep_store_args {
+    const float * p[8];
+    int64_t s0[8], s1[8], s2[8]; // each part's strides in floats
+    int     cbeg[9];             // the first global channel of each part, one past the last
+    int     m = 0;
+    int     ncols = 0;
+    int     sum_ch = 0;
+    int64_t c0 = 0;              // the joined window's column where the copied columns start
+    int64_t total = 0;           // n_cols*channels*n_seqs elements
+};
+
 // E1: the state store. parts are the layer's window pieces in channel order (base first), window their dim-1 join,
 // snapshot the view of it whose columns replace the cache rows, and set_rows the SET_ROWS into the recurrent cache
 // this kernel takes over.
@@ -40,11 +53,15 @@ struct attn_prep_store_parts {
     int                 m = 0;
 };
 
-#if defined(GGML_CUDA_USE_L2_WINDOW)
-bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const attn_prep_store_parts & parts,
+// E1: prepare (validate only, nothing enqueued) and launch, so a whole snapshot chain can be checked before
+// the first launch. `prepare` returns false where the graph walk should leave the chain to its own kernels.
+bool ggml_cuda_attn_prep_state_store_prepare(const attn_prep_store_parts & parts,
         const ggml_tensor * window, const ggml_tensor * snapshot, const ggml_tensor * set_rows,
-        cudaAccessPolicyWindow l2_window = {});
+        attn_prep_store_args & out);
+#if defined(GGML_CUDA_USE_L2_WINDOW)
+void ggml_cuda_attn_prep_state_store_launch(ggml_backend_cuda_context & ctx, const attn_prep_store_args & a,
+        const ggml_tensor * set_rows, cudaAccessPolicyWindow l2_window = {});
 #else
-bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const attn_prep_store_parts & parts,
-        const ggml_tensor * window, const ggml_tensor * snapshot, const ggml_tensor * set_rows);
+void ggml_cuda_attn_prep_state_store_launch(ggml_backend_cuda_context & ctx, const attn_prep_store_args & a,
+        const ggml_tensor * set_rows);
 #endif
