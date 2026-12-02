@@ -401,12 +401,20 @@ static __device__ __forceinline__ ggml_cuda_mma::tile<8, 8, half2> fattn_rel_run
     const int tile_max_pos = __reduce_max_sync(0xffffffff, p_slot);
     if constexpr (ring) {
 #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const int p = l%2, slot = slots[l/2];
-            use[l] = slot < n && use_head[p];
-            const float b = use[l] ? bias_row[p][pos_q_min - slot] : 0.0f;
-            const float effective = shift ? __half2float(__float2half(b - sink[p])) : b;
-            bias[l] = use_log2 ? effective*LOG2E : effective;
+        for (int p = 0; p < 2; ++p) {
+            const fattn_rel_bias_row row = bias_row[p];
+            float4 rv[4];
+            if (row.weights && use_head[p]) {
+                row.load_features(rv);
+            }
+#pragma unroll
+            for (int l = p; l < 4; l += 2) {
+                const int slot = slots[l/2];
+                use[l] = slot < n && use_head[p];
+                const float b = use[l] ? row.at(pos_q_min - slot, rv) : 0.0f;
+                const float effective = shift ? __half2float(__float2half(b - sink[p])) : b;
+                bias[l] = use_log2 ? effective*LOG2E : effective;
+            }
         }
     } else if (!swa_mask && (pos_q_min == INT_MAX || int64_t(pos_q_min) - int64_t(tile_max_pos) >= n_dist)) {
 #pragma unroll

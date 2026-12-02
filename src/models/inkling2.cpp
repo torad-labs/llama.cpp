@@ -353,18 +353,17 @@ public:
 
     bool classify_ring(const llm_graph_params & params) const {
         const auto & u = params.ubatch;
-        if (!ring_ok || !params.cparams.causal_attn || cache[1]->is_full() || !u.n_seqs_unq || u.n_tokens % u.n_seqs_unq) {
+        if (!ring_ok || !params.cparams.causal_attn || cache[1]->is_full() || !u.n_tokens) {
             return false;
         }
         const auto & c = cache[1]->get_kv()->get_cells(0);
         if (!c.ring_capacity()) { return false; }
-        const uint32_t group = u.n_tokens/u.n_seqs_unq;
+        // each row carries its own ring descriptor, so ragged batches (sequences with different draft depths, or
+        // 1-row and verify rows mixed in one ubatch) are fine; only the sequence's ring state decides
         for (uint32_t i = 0; i < u.n_tokens; ++i) {
             const auto s = u.seq_id[i][0];
             if (u.n_seq_id[i] != 1) { return false; }
-            if (i%group) {
-                if (s != u.seq_id[i - 1][0] || u.pos[i] < u.pos[i - 1]) { return false; }
-            } else if (!c.ring_dense(s, std::max<llama_pos>(0, u.pos[i] - int32_t(extent[1]) + 1))) {
+            if (!c.ring_dense(s, std::max<llama_pos>(0, u.pos[i] - int32_t(extent[1]) + 1))) {
                 return false;
             }
         }
@@ -550,7 +549,7 @@ public:
             if (i == 1) {
                 if (ring != classify_ring(params)) { return graph_miss_reason::inkling_mask_kind; }
                 if (ring) {
-                    if (pos[i]->ne[1] != params.ubatch.n_seqs_unq) { return graph_miss_reason::position_layout; }
+                    if (pos[i]->ne[1] != params.ubatch.n_tokens) { return graph_miss_reason::position_layout; }
                     continue;
                 }
             }
@@ -589,16 +588,16 @@ public:
             }
             if (i == 1 && ring) {
                 const auto & c = cache[i]->get_kv()->get_cells(0);
-                int32_t data[4*LLAMA_MAX_SEQ];
-                auto * desc = data;
-                for (uint32_t j = 0; j < ubatch->n_seqs_unq; ++j) {
-                    const auto seq = ubatch->seq_id[j*(ubatch->n_tokens/ubatch->n_seqs_unq)][0];
+                std::vector<int32_t> data(4*ubatch->n_tokens);
+                int32_t * desc = data.data();
+                for (uint32_t j = 0; j < ubatch->n_tokens; ++j) {
+                    const auto seq = ubatch->seq_id[j][0];
                     *desc++ = seq*c.ring_capacity();
                     *desc++ = c.ring_capacity();
                     *desc++ = c.seq_pos_min(seq);
                     *desc++ = c.seq_pos_max(seq);
                 }
-                ggml_backend_sched_set_tensor_staged(sched, pos[i], data, 0, ggml_nbytes(pos[i]));
+                ggml_backend_sched_set_tensor_staged(sched, pos[i], data.data(), 0, ggml_nbytes(pos[i]));
             } else if (resident_pos[i]) {
                 cache[i]->get_kv()->sync_resident_cell_pos(pos[i], sched, pos[i]->ne[0]);
             } else if (cells) {
@@ -867,7 +866,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     const int64_t n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
     for (int i = 0; i < 2; ++i) {
         if (i == 1 && rel->ring) {
-            rel_idx[i] = rel->pos[i] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, ubatch.n_seqs_unq);
+            rel_idx[i] = rel->pos[i] = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 4, ubatch.n_tokens);
             ggml_set_input(rel_idx[i]);
             ggml_set_name(rel_idx[i], "swa_ring");
             continue;

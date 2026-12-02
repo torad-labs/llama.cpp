@@ -728,6 +728,60 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
+        if (const uint32_t stride = cells.ring_capacity()) {
+            // the SWA ring reads a sequence's cells only at its ring slots, so a shared prefix
+            // cell (found at the owner's slots) is invisible to a forked sequence; give the child
+            // its own cells for the window instead of sharing, so the ring works for the fork too.
+            // the K/V rows are copied during the next update, before the next graph runs.
+            // visit positions newest-first: when a cell's ring slot is contended (a stale cell left
+            // behind by a fallback placement and the live one), the live row must claim it
+            std::vector<std::pair<llama_pos, uint32_t>> cand;
+            cand.reserve(cells.size());
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.pos_in(i, p0, p1)) {
+                    continue;
+                }
+                if (!cells.seq_has(i, seq_id_src)) {
+                    continue;
+                }
+                cand.emplace_back(cells.pos_get(i), i);
+            }
+            std::sort(cand.begin(), cand.end(), [](const auto & a, const auto & b) {
+                return a.first > b.first;
+            });
+            // cells already masked for the child's first query are dead weight for the fork (it copies the
+            // window it will decode from, nothing older); masking happens at child_tip + 1, the first query
+            // after the fork, and is monotone, so skipped cells are skipped for every later query too
+            const llama_pos child_tip = cand.empty() ? 0 : cand.front().first;
+            std::vector<ring_fork_entry> moved;
+            for (const auto & [pos, i] : cand) {
+                if (llama_hparams::is_masked_swa(n_swa, swa_type, pos, child_tip + 1)) {
+                    continue;
+                }
+                const uint32_t j = uint32_t(seq_id_dst)*stride + uint32_t(pos) % stride;
+                if (!cells.is_empty(j)) {
+                    // the child's slot is taken (a foreign cell in the child's region, or a newer
+                    // row): share the source cell instead of dropping the row - the child falls back
+                    // to the non-ring path for it, as before the ring existed
+                    cells.seq_add(i, seq_id_dst);
+                    continue;
+                }
+                cells.pos_set(j, pos);
+                cells.seq_add(j, seq_id_dst);
+                cells.ext_set(j, cells.ext_get(i));
+                moved.push_back({ i, j, pos, seq_id_src, seq_id_dst });
+            }
+            // keep the fork's own entries sorted by source cell so the copy can merge contiguous runs;
+            // queue order between forks must be preserved (a later fork may read cells an earlier fork wrote)
+            std::sort(moved.begin(), moved.end(), [](const ring_fork_entry & a, const ring_fork_entry & b) {
+                return a.src < b.src;
+            });
+            if (!moved.empty()) {
+                ring_fork.insert(ring_fork.end(), moved.begin(), moved.end());
+            }
+            return;
+        }
+
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
@@ -1304,6 +1358,10 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
         }
     }
 
+    if (!ring_fork.empty()) {
+        ring_fork_copy(lctx);
+    }
+
     if (do_shift) {
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
@@ -1346,6 +1404,58 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     return updated;
+}
+
+// copy the rows a forked ring sequence shares. either sequence may be gone by now (a state restore or slot release
+// between the fork and this update puts cells back in the free pool), so each pair is checked before it is copied.
+void llama_kv_cache::ring_fork_copy(llama_context * lctx) {
+    struct run { uint32_t src, dst, count; llama_seq_id src_seq, dst_seq; };
+
+    llama_synchronize(lctx);
+
+    // forks enqueue their own entries sorted by source cell; queue order here is drain order
+    // (a chained fork must see the cells its source fork copied), and the same-pair run merge
+    // below keeps one fork's entries from overlapping another's
+    auto & cells = v_cells[0];
+    std::vector<run> runs;
+    for (const auto & entry : ring_fork) {
+        const uint32_t i = entry.src;
+        if (cells.pos_get(i) != entry.pos || !cells.seq_has(i, entry.src_seq)) {
+            continue;
+        }
+        const uint32_t j = entry.dst;
+        if (cells.pos_get(j) != entry.pos || !cells.seq_has(j, entry.dst_seq)) {
+            continue;
+        }
+        if (!runs.empty() && runs.back().src_seq == entry.src_seq && runs.back().dst_seq == entry.dst_seq &&
+                runs.back().dst == j - runs.back().count && runs.back().src + runs.back().count == i) {
+            runs.back().count += 1;
+        } else {
+            runs.push_back({ i, j, 1, entry.src_seq, entry.dst_seq });
+        }
+    }
+
+    // no_alloc context: the size only bounds the object table, views carry no data of their own
+    const size_t n_views = 4 * layers.size() * runs.size(); // k and v, each with a src and a dst view
+    ggml_init_params params = { n_views*ggml_tensor_overhead() + 4096, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    for (const auto & layer : layers) {
+        for (ggml_tensor * t : { layer.k, layer.v }) {
+            if (t == nullptr) {
+                continue;
+            }
+            const int64_t n_embd = t->ne[0];
+            for (const auto & run : runs) {
+                ggml_tensor * s = ggml_view_2d(ctx, t, n_embd, run.count, t->nb[1], (size_t) run.src * t->nb[1]);
+                ggml_tensor * d = ggml_view_2d(ctx, t, n_embd, run.count, t->nb[1], (size_t) run.dst * t->nb[1]);
+                GGML_ASSERT(ggml_backend_view_init(s) == GGML_STATUS_SUCCESS);
+                GGML_ASSERT(ggml_backend_view_init(d) == GGML_STATUS_SUCCESS);
+                ggml_backend_tensor_copy(s, d);
+            }
+        }
+    }
+    ggml_free(ctx);
+    ring_fork.clear();
 }
 
 llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
@@ -1466,24 +1576,51 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
         const uint32_t cap = cells.ring_capacity();
         if (cap && !cont) {
             auto & idxs = res.idxs[s];
+
+            // the range of positions each sequence has in this ubatch: a saved wrapped ring is restored in physical
+            // cell order, so a sequence's positions are in any order as long as they span less than one revolution
+            std::array<llama_pos, LLAMA_MAX_SEQ> ub_min{}, ub_max{};
+            std::array<uint8_t, LLAMA_MAX_SEQ> ub_seen{};
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const auto id = ubatch.seq_id[i][0];
+                const auto p  = ubatch.pos[i];
+                if (ubatch.n_seq_id[i] != 1 || uint32_t(id) >= n_seq_max || p < 0) { continue; }
+                if (!ub_seen[id]) {
+                    ub_seen[id] = 1;
+                    ub_min[id] = ub_max[id] = p;
+                } else {
+                    ub_min[id] = std::min(ub_min[id], p);
+                    ub_max[id] = std::max(ub_max[id], p);
+                }
+            }
+
             std::bitset<LLAMA_MAX_SEQ> groups;
             llama_seq_id seq = -1;
-            llama_pos first = -1, prev = -1;
+            std::vector<uint32_t> residues;
+            residues.reserve(n_tokens);
             for (uint32_t i = 0; i < n_tokens; ++i) {
                 const auto id = ubatch.seq_id[i][0];
                 const auto p = ubatch.pos[i];
                 if (ubatch.n_seq_id[i] != 1 || uint32_t(id) >= n_seq_max || p < 0) { break; }
-                // Sequence groups in any ID order, each with strictly increasing positions in one revolution.
+                // Sequence groups in any ID order, each within one revolution of the ring
                 if (seq != id) {
                     if (groups.test(id)) { break; }
                     groups.set(id);
                     seq = id;
-                    first = p;
-                } else if (p <= prev || uint32_t(p - first) >= cap) { break; }
-                prev = p;
-                const uint32_t idx = uint32_t(id)*cap + uint32_t(p)%cap;
+                    residues.clear();
+                }
+                const llama_pos pmin = ub_min[id];
+                if (uint32_t(ub_max[id] - pmin) >= cap) { break; }
+                const uint32_t res = uint32_t(p) % cap;
+                bool dup = false;
+                for (const uint32_t r : residues) {
+                    if (r == res) { dup = true; break; }
+                }
+                if (dup) { break; }
+                residues.push_back(res);
+                const uint32_t idx = uint32_t(id)*cap + res;
                 if (!cells.is_empty(idx) && (cells.seq_count(idx) != 1 || !cells.seq_has(idx, id) ||
-                        !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(idx), std::min<int64_t>(first, int64_t(cells.seq_pos_max(id)) + 1)) ||
+                        !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(idx), std::min<int64_t>(int64_t(pmin), int64_t(cells.seq_pos_max(id)) + 1)) ||
                         !can_reclaim(id) || (snapshot_pins && snapshot_pins->is_cell_pinned(0, idx)))) { break; }
                 idxs.push_back(idx);
             }
@@ -6161,7 +6298,7 @@ llama_kv_cache_context::llama_kv_cache_context(
         llama_context * lctx,
         bool do_shift,
         stream_copy_info sc_info) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), lctx(lctx), do_shift(do_shift), sc_info(std::move(sc_info)) {
-    if (!do_shift && this->sc_info.empty()) {
+    if (!do_shift && this->sc_info.empty() && !kv->has_pending_ring_fork()) {
         status = LLAMA_MEMORY_STATUS_NO_UPDATE;
     }
 }
