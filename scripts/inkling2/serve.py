@@ -48,13 +48,16 @@ SINGLE_DEVICE_DRAFT_CONTEXT = {"q8_0": 2097152, "f16": 1310720}
 #     (reports/inkling2-tensor4-capture).
 #   --expert-row-limit 32: +1.9% in one 2026-11-19 trial, -0.3% in the 2026-11-22 arms - not adopted.
 #   GGML_CUDA_AR_GATHER_BLOCKS 4: -1.4% (default 8 stands; 16 pending).
+#   greedy DSpark drafts: probabilistic drafting with rejection, lossless at temperature 1.0, read 463.35 against
+#     406.02 tok/s at 23x64k (+14.1%, median stream 35.0 vs 26.2), +11.1% at 1x4k and +10.2% at 23x4k (4x RTX PRO 6000,
+#     35fa1d883). The engine drafts this way for an Inkling 2 DSpark draft by default; --draft-sampling greedy restores it.
 #   Former profiles, removed 2026-11-22 (restore from git history if a test needs them):
 #     tensor-4-draft    context 1572864, the DSpark drafter's reduced-pool layout; draft measured -23% at 23 clients.
 #     tensor-4-capacity {SOURCE}-IQ3_XXS-imatrix.gguf, q8_0 KV, context SLOTS*SLOT_CONTEXT - the capacity tier.
 #     tensor-4-quality  {SOURCE}-Q4_K_M-imatrix.gguf, f16 KV, context 2*SLOT_CONTEXT - a two-session quality box.
 PROFILES = {
     "tensor-4": {"pack": f"{SOURCE}-Q3_K_M-imatrix.gguf", "mmproj": "mmproj-F16.gguf",
-                 "draft": True, "draft_sampling": "greedy", "draft_depth": 7, "draft_adaptive": False,
+                 "draft": True, "draft_sampling": "probabilistic", "draft_depth": 7, "draft_adaptive": False,
                  "context": 6029312, "slot_context": CODING_SLOT_CONTEXT, "kv": "q4_0", "kv_mixed": True, "swa_kv": "q8_0",
                  "cache_ram": 262144, "keep_graphs": 64, "keep_prompt_graphs": True, "prompt_shapes": 32,
                  # v11 sweep (reports/inkling2-v11-host-and-ubatch): target ub2048 beat ub256 300.48 vs 217.59 tok/s warm23 e2e,
@@ -107,7 +110,7 @@ def arguments(argv=None):
                         help="Adapt DSpark batch draft depth from live acceptance and round time (default: off)")
     parser.add_argument("--draft-sampling", choices=["probabilistic", "greedy"],
                         help="probabilistic samples the draft at the request's temperature and verifies by rejection; "
-                             "greedy proposes the draft's first choice and verifies by matching (tensor-4 default: greedy)")
+                             "greedy proposes the draft's first choice and verifies by matching (default: probabilistic)")
     parser.add_argument("--draft-device", type=draft_devices, default=",".join(DEVICES),
                         help="Devices for the draft model: all, a comma list of CUDA0..CUDA3, or one card, which "
                              "shrinks the pool to leave it headroom (default: CUDA0,CUDA1,CUDA2,CUDA3)")
@@ -261,7 +264,7 @@ def arguments(argv=None):
     args.keep_graphs, args.meta_graphs = graph_count(cli_args.keep_graphs, tuned, profile)
     for key, fallback in (("cache_ram", 32768), ("prefix_copy", False), ("save_async", True), ("restore_async", True),
                           ("mean_mask_decode", True), ("reduction_route", "host"),
-                          ("reduction_wire", "q8"), ("draft_sampling", "greedy"), ("draft_depth", 3), ("draft_adaptive", False), ("dspark_trim_block", True),
+                          ("reduction_wire", "q8"), ("draft_sampling", "probabilistic"), ("draft_depth", 3), ("draft_adaptive", False), ("dspark_trim_block", True),
                           ("checkpoint_every", None), ("checkpoint_rows", 0), ("checkpoint_ram", 0),
                           ("keep_prompt_graphs", False), ("prompt_shapes", None),
                           ("expert_row_limit", None), ("expert_layout", "rotated"), ("bucket_prefill_kv", True),
@@ -290,7 +293,7 @@ def arguments(argv=None):
 
 GRAPH_OPTIONS = ("--keep-graphs", "--kept-graphs")
 GRAPH_ENV = ("LLAMA_GRAPH_SLOTS", "GGML_META_CAPTURE_GRAPHS")
-ENGINE_GRAPHS, ENGINE_META_GRAPHS = 32, 46  # the engine's defaults when neither variable is set
+ENGINE_GRAPHS, ENGINE_META_GRAPHS = 64, 78  # the engine's Inkling 2 defaults (common/common.cpp) when neither variable is set
 MAX_GRAPHS = 1024  # the engine's cap for LLAMA_GRAPH_SLOTS and GGML_META_CAPTURE_GRAPHS (tunables.toml)
 
 
@@ -526,8 +529,9 @@ def make_plan(args):
     if args.keep_graphs > 0:
         prompt_headroom = 12 if args.keep_prompt_graphs else 4
         meta_graphs = min(args.meta_graphs or args.keep_graphs + prompt_headroom + args.checkpoint_rows, MAX_GRAPHS)
-        env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
-        env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
+        if (args.keep_graphs, meta_graphs) != (ENGINE_GRAPHS, ENGINE_META_GRAPHS):
+            env["LLAMA_GRAPH_SLOTS"] = str(args.keep_graphs)
+            env["GGML_META_CAPTURE_GRAPHS"] = str(meta_graphs)
         set_default_on("LLAMA_GRAPH_PROMPT_KEPT", args.keep_prompt_graphs, "keep_prompt_graphs")
     else:
         env.update({"LLAMA_GRAPH_SLOTS": "3", "GGML_META_CAPTURE_GRAPHS": "4",
@@ -541,8 +545,9 @@ def make_plan(args):
         env["LLAMA_CHECKPOINT_RAM_MIB"] = str(args.checkpoint_ram)
     elif "checkpoint_ram" in args.explicit:
         env.pop("LLAMA_CHECKPOINT_RAM_MIB", None)
+    # The engine reads prompt shapes and the q8 reduction wire for Inkling 2 by default, so only "off" is written
     if args.prompt_shapes:
-        env["LLAMA_PROMPT_SHAPES"] = "1"
+        env.pop("LLAMA_PROMPT_SHAPES", None)
         if args.prompt_shapes != 32:
             env["LLAMA_PROMPT_SHAPE_SMALL"] = str(args.prompt_shapes)
         elif "prompt_shapes" in args.explicit:
@@ -590,8 +595,8 @@ def make_plan(args):
     elif args.reduction_route == "host":
         env["GGML_CUDA_AR_GATHER_HOST_SLICES"] = "0"
     if args.reduction_wire == "q8":
-        env["GGML_CUDA_AR_WIRE_Q8"] = "1"
-        env["GGML_CUDA_AR_GATHER_Q8"] = "1"
+        env.pop("GGML_CUDA_AR_WIRE_Q8", None)
+        env.pop("GGML_CUDA_AR_GATHER_Q8", None)
     else:
         env["GGML_CUDA_AR_WIRE_Q8"] = "0"
         env["GGML_CUDA_AR_GATHER_Q8"] = "0"

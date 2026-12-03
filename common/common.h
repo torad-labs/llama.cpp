@@ -386,6 +386,7 @@ struct common_params_speculative_draft {
     bool dspark_adaptive = false;
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+    bool probabilistic_explicit = false;
 
     common_params_model mparams;
 

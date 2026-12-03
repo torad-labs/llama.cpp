@@ -1314,7 +1314,7 @@ class CcTurnsBenchTest(unittest.TestCase):
             base_tuned = Path(tmp) / "base_tuned.json"
             base_tuned.write_text(json.dumps({
                 "tensor-4": {
-                    "--keep-graphs": 64,
+                    "--keep-graphs": 48,
                     "GGML_CUDA_AR_GATHER_BLOCKS": "8",
                     "GGML_CUDA_MMQ_FIXUP_WARPS": "4",
                 }
@@ -1341,7 +1341,8 @@ class CcTurnsBenchTest(unittest.TestCase):
                     _, merged_env = serve.make_plan(serve.arguments(merged_cmd[2:]))
                     self.assertEqual(merged_env["GGML_CUDA_AR_GATHER_BLOCKS"], "16")
                     self.assertEqual(merged_env["GGML_CUDA_MMQ_FIXUP_WARPS"], "4")
-                    self.assertEqual(merged_env["LLAMA_GRAPH_SLOTS"], "64")
+                    # 64 is the engine's own count, which the plan leaves unwritten
+                    self.assertEqual(merged_env["LLAMA_GRAPH_SLOTS"], "48")
                 finally:
                     merged_path.unlink(missing_ok=True)
 

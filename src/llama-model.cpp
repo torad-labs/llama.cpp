@@ -2451,8 +2451,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         std::vector<ggml_tensor *> packed_order;
         if (arch == LLM_ARCH_INKLING2 && is_default_buft && !ctx_key.lazy &&
                 (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META) &&
-                !buffer_from_host_ptr_supported && split_mode != LLAMA_SPLIT_MODE_ROW && split_mode != LLAMA_SPLIT_MODE_DATA &&
-                !ggml_env_switch("LLAMA_INKLING2_STACK_PROJ_LEGACY")) {
+                !buffer_from_host_ptr_supported && split_mode != LLAMA_SPLIT_MODE_ROW && split_mode != LLAMA_SPLIT_MODE_DATA) {
             packed_order = static_cast<llama_model_inkling2 *>(this)->pack_projections(ml, ctx);
         }
 
