@@ -7422,6 +7422,11 @@ private:
                                     if (!do_reset) {
                                         const auto & cur = *checkpoint;
 
+                                        // one restored from a slot file has loaded, so it is no longer the unverified kind
+                                        if (cur.id_task == -1) {
+                                            const_cast<common_prompt_checkpoint &>(cur).id_task = slot.task->id;
+                                        }
+
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
@@ -7726,6 +7731,18 @@ private:
                         }
                     }
 
+                    // a checkpoint fewer than n_ckpt_near tokens past another saves at most that many tokens of re-reading,
+                    // less than its copy and the extra step its split costs (--checkpoint-min-step 0 keeps every one)
+                    const int32_t n_ckpt_near   = std::min(n_ubatch / 8, params_base.checkpoint_min_step);
+                    const int32_t n_batch_start = slot.prompt.n_tokens();
+
+                    // split the batch for a checkpoint only n_ckpt_near or more past its start: a nearer one is taken at
+                    // the batch start in its place (at token 0, or after a media chunk, the start takes none)
+                    const auto split_for_checkpoint = [&](int32_t pos) {
+                        return n_batch_start == 0 || has_mtmd || pos - n_batch_start >= n_ckpt_near;
+                    };
+                    bool user_start_in_batch = false;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < prompt_end && batch.size() < n_fill) {
                         if ((size_t) slot.prompt.n_tokens() == prefix_end) {
@@ -7777,7 +7794,10 @@ private:
                             const auto & checkpoints = slot.prompt.checkpoints;
 
                             if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
+                                if (split_for_checkpoint(pos)) {
+                                    break;
+                                }
+                                user_start_in_batch = true;
                             }
                         }
 
@@ -7797,7 +7817,7 @@ private:
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last && split_for_checkpoint(slot.prompt.n_tokens())) {
                                     should_break = true;
                                     break;
                                 }
@@ -7836,7 +7856,8 @@ private:
                     const bool near_prompt_end = near_end_any && (!slot.checkpoint_near_end ||
                             slot.prompt.n_tokens() == slot.task->n_tokens());
 
-                    const bool is_user_start = spans.is_user_start(n_tokens_start);
+                    // a user message that starts in this batch near its start has its checkpoint at the batch start
+                    const bool is_user_start = spans.is_user_start(n_tokens_start) || user_start_in_batch;
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
                     const bool is_requested = is_requested_checkpoint(n_tokens_start);
 
@@ -7881,14 +7902,18 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end || is_requested ||
+                            is_last_user_message || user_start_in_batch || near_prompt_end || is_requested ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
 
-                    // none where one already is (the first batch after a resume starts at the checkpoint it resumed from): the task
-                    // takes that one as its own, as it would a new one there, so the min-step thinning keeps it for the next tasks
+                    // none where one already is (the first batch after a resume starts at the checkpoint it resumed from), nor
+                    // fewer than n_ckpt_near tokens past one unless requested: the task takes that one as its own, as it would
+                    // a new one there, so the min-step thinning keeps it for the next tasks. The nearest one is taken, and
+                    // never one from a slot file that has not loaded (id_task -1): it may be damaged, so a new one is made
                     if (do_checkpoint) {
-                        for (auto & cur : slot.prompt.checkpoints) {
-                            if (cur->n_tokens == n_tokens_start) {
+                        for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                            const auto & cur = *it;
+                            if (cur->id_task != -1 && (cur->n_tokens == n_tokens_start || (!is_requested &&
+                                        cur->n_tokens < n_tokens_start && n_tokens_start < cur->n_tokens + n_ckpt_near))) {
                                 // id_task is the slot's mark on a checkpoint, not part of the state the prompt cache shares
                                 const_cast<common_prompt_checkpoint &>(*cur).id_task = slot.task->id;
                                 do_checkpoint = false;
