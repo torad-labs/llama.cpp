@@ -180,7 +180,7 @@ class TestWorkload(unittest.TestCase):
 
     def test_fleet_plan_mixes_sizes_clusters_repos_and_staggers_arrivals(self):
         tiers = ab.parse_sizes("32k,64k,128k,200k")
-        agents = ab.plan_level(23, tiers, 3, 1.0, 42, "fleet-c23")
+        agents = ab.plan_level(23, tiers, 3, 1.0, 42, "fleet-c23", "run1")
         self.assertEqual({a["ctx_tokens"] for a in agents}, set(tiers))
         repos = {}
         for a in agents:
@@ -191,7 +191,20 @@ class TestWorkload(unittest.TestCase):
         self.assertEqual(delays[0], 0.0)
         self.assertEqual(delays, sorted(delays))
         self.assertGreater(delays[-1], 22 * 0.5 - 1e-6)
-        self.assertEqual(agents, ab.plan_level(23, tiers, 3, 1.0, 42, "fleet-c23"))
+        self.assertEqual(agents, ab.plan_level(23, tiers, 3, 1.0, 42, "fleet-c23", "run1"))
+
+    def test_runs_get_their_own_repositories_and_the_same_run_id_repeats_them(self):
+        tiers = ab.parse_sizes("32k,64k")
+        a = ab.plan_level(4, tiers, 2, 1.0, 42, "fleet-c4", "aaaa")
+        b = ab.plan_level(4, tiers, 2, 1.0, 42, "fleet-c4", "bbbb")
+        self.assertTrue({x["repo_id"] for x in a}.isdisjoint({x["repo_id"] for x in b}))
+        self.assertEqual([x["start_delay_s"] for x in a], [x["start_delay_s"] for x in b])
+        self.assertEqual(a, ab.plan_level(4, tiers, 2, 1.0, 42, "fleet-c4", "aaaa"))
+        # the repository text comes from repo_id, so a new run sends a prompt the server has not cached
+        self.assertNotEqual(ab.make_repo(a[0]["repo_id"], 2000, 2.5), ab.make_repo(b[0]["repo_id"], 2000, 2.5))
+        r1, r2 = ab.parse_args([]), ab.parse_args([])
+        self.assertNotEqual(r1.run_id, r2.run_id)
+        self.assertEqual(ab.parse_args(["--run-id", "x1"]).run_id, "x1")
 
     def test_tier_plan_gives_every_agent_its_own_repo_by_default(self):
         args = ab.parse_args(["--mode", "tier", "--levels", "8", "--tiers", "64k"])
@@ -215,6 +228,7 @@ class TestWorkload(unittest.TestCase):
         out = ab.tool_results(calls, "s", 3000, 2.5, 1)
         self.assertEqual([m["role"] for m in out], ["tool", "tool"])
         self.assertEqual([m["tool_call_id"] for m in out], ["c1", "call_1"])
+        self.assertEqual([m["name"] for m in out], ["read_file", "run_tests"])
         self.assertIn("\t", out[0]["content"])              # read_file returns a numbered file slice
         self.assertIn("AssertionError", out[1]["content"])  # run_tests returns a test failure
         # an unparsable call goes back as text, its output as a user message
@@ -365,6 +379,15 @@ class TestRun(unittest.TestCase):
         for bad in (["--levels", "0"], ["--tool-tokens", "5,1"], ["--cluster-size", "0"], ["--tiers", "0"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 ab.parse_args(bad)
+
+    def test_aggregate_prefill_counts_overlapping_prompt_reads_once(self):
+        turn = lambda a, b, n: {"prefill_start": a, "prefill_end": b, "prompt_n": n}
+        # 1000 tokens each over [0, 2] and [1, 3], 100 inside them, 500 over [5, 6]: 2600 tokens in 4 s, not 5.3
+        turns = [turn(0.0, 2.0, 1000), turn(1.0, 3.0, 1000), turn(5.0, 6.0, 500), turn(1.5, 1.8, 100)]
+        self.assertEqual(ab.aggregate_prefill(turns), round(2600 / 4.0, 1))
+        self.assertEqual(ab.aggregate_prefill([turn(0.0, 2.0, 1000)]), 500.0)
+        self.assertIsNone(ab.aggregate_prefill([]))
+        self.assertIsNone(ab.aggregate_prefill([{"prefill_start": None, "prefill_end": None, "prompt_n": 0}]))
 
     def test_ledger_diff(self):
         before = {"stage.ckpt_create": {"n": 10, "sum": 1000, "max": 50}}

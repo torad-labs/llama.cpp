@@ -7422,6 +7422,11 @@ private:
                                     if (!do_reset) {
                                         const auto & cur = *checkpoint;
 
+                                        // one restored from a slot file has loaded, so it is no longer the unverified kind
+                                        if (cur.id_task == -1) {
+                                            const_cast<common_prompt_checkpoint &>(cur).id_task = slot.task->id;
+                                        }
+
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
@@ -7732,9 +7737,9 @@ private:
                     const int32_t n_batch_start = slot.prompt.n_tokens();
 
                     // split the batch for a checkpoint only n_ckpt_near or more past its start: a nearer one is taken at
-                    // the batch start in its place (at token 0 there is no state to take)
+                    // the batch start in its place (at token 0, or after a media chunk, the start takes none)
                     const auto split_for_checkpoint = [&](int32_t pos) {
-                        return n_batch_start == 0 || pos - n_batch_start >= n_ckpt_near;
+                        return n_batch_start == 0 || has_mtmd || pos - n_batch_start >= n_ckpt_near;
                     };
                     bool user_start_in_batch = false;
 
@@ -7902,11 +7907,13 @@ private:
 
                     // none where one already is (the first batch after a resume starts at the checkpoint it resumed from), nor
                     // fewer than n_ckpt_near tokens past one unless requested: the task takes that one as its own, as it would
-                    // a new one there, so the min-step thinning keeps it for the next tasks
+                    // a new one there, so the min-step thinning keeps it for the next tasks. The nearest one is taken, and
+                    // never one from a slot file that has not loaded (id_task -1): it may be damaged, so a new one is made
                     if (do_checkpoint) {
-                        for (auto & cur : slot.prompt.checkpoints) {
-                            if (cur->n_tokens == n_tokens_start || (!is_requested && cur->n_tokens < n_tokens_start &&
-                                        n_tokens_start < cur->n_tokens + n_ckpt_near)) {
+                        for (auto it = slot.prompt.checkpoints.rbegin(); it != slot.prompt.checkpoints.rend(); ++it) {
+                            const auto & cur = *it;
+                            if (cur->id_task != -1 && (cur->n_tokens == n_tokens_start || (!is_requested &&
+                                        cur->n_tokens < n_tokens_start && n_tokens_start < cur->n_tokens + n_ckpt_near))) {
                                 // id_task is the slot's mark on a checkpoint, not part of the state the prompt cache shares
                                 const_cast<common_prompt_checkpoint &>(*cur).id_task = slot.task->id;
                                 do_checkpoint = false;

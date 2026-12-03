@@ -25,6 +25,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from cc_turns_bench import (
     _check_accounting_fields,
@@ -465,11 +466,12 @@ def count_code_blocks(text):
     return fences // 2, fences % 2 == 1
 
 
-def plan_level(concurrency, tiers, cluster_size, stagger_s, seed, label):
+def plan_level(concurrency, tiers, cluster_size, stagger_s, seed, label, run_id):
     """Agents of one point: their repository, its size, their task and their arrival time.
 
     Agent i gets tier i % len(tiers) (tier mode passes one size); agents of one tier share a repository snapshot in
-    clusters of cluster_size. Arrivals are spaced by stagger_s on average, each gap jittered by +-50%.
+    clusters of cluster_size. Arrivals are spaced by stagger_s on average, each gap jittered by +-50%. run_id makes the
+    repositories new to a server that served an earlier run, so turn 0 stays cold; the arrivals do not depend on it.
     """
     rng = random.Random(f"plan:{label}:{seed}")
     agents = []
@@ -479,7 +481,7 @@ def plan_level(concurrency, tiers, cluster_size, stagger_s, seed, label):
         ctx = tiers[i % len(tiers)]
         k = per_tier.get(ctx, 0)
         per_tier[ctx] = k + 1
-        repo_id = f"{label}-{size_label(ctx)}-r{k // max(1, cluster_size)}"
+        repo_id = f"{run_id}-{label}-{size_label(ctx)}-r{k // max(1, cluster_size)}"
         if i > 0:
             delay += stagger_s * rng.uniform(0.5, 1.5)
         agents.append({
@@ -584,7 +586,11 @@ def stream_turn(url, model, messages, max_tokens, seed, sampling, ignore_eos=Fal
                         got = True
                 if error:
                     break
-                for tc in delta.get("tool_calls") or []:
+                raw_calls = delta.get("tool_calls") or []
+                if not isinstance(raw_calls, list):
+                    error = _bad("delta.tool_calls", raw_calls)
+                    break
+                for tc in raw_calls:
                     if not isinstance(tc, dict):
                         error = _bad("tool_call", tc)
                         break
@@ -612,7 +618,9 @@ def stream_turn(url, model, messages, max_tokens, seed, sampling, ignore_eos=Fal
         error = f"transport error: {type(exc).__name__}: {exc}"
     t1 = time.monotonic()
 
-    raw_pred = timings.get("predicted_n", usage.get("completion_tokens"))
+    raw_pred = timings.get("predicted_n")
+    if raw_pred is None:
+        raw_pred = usage.get("completion_tokens")
     pred_n = _parse_int_field(raw_pred)
     if error is None and not (saw_done or finish_reason is not None):
         error = "truncated stream: EOF before terminal completion"
@@ -627,6 +635,9 @@ def stream_turn(url, model, messages, max_tokens, seed, sampling, ignore_eos=Fal
     prompt_ms = _parse_float_field(timings.get("prompt_ms")) or 0.0
     stream_tok_s, decode_s = server_decode_rate(timings, pred_n) if completed else (None, 0.0)
     anchor = chunk_ts[-1] if chunk_ts else t1
+    # the prompt is read just before the first token: an empty reply has none, so its decode time is taken off the end
+    prefill_end = chunk_ts[0] if chunk_ts else t1 - (_parse_float_field(timings.get("predicted_ms")) or 0.0) / 1000.0
+    has_prefill = completed and bool(prompt_n) and prompt_ms > 0
     icl = [(chunk_ts[i] - chunk_ts[i - 1]) * 1000.0 for i in range(1, len(chunk_ts))]
     content = "".join(text)
     blocks, unbalanced = count_code_blocks(content)
@@ -642,7 +653,9 @@ def stream_turn(url, model, messages, max_tokens, seed, sampling, ignore_eos=Fal
         "cache_n": cache_n,
         "prompt_tokens_total": prompt_total,
         "prompt_ms": prompt_ms,
-        "prefill_tok_s": (prompt_n / prompt_ms * 1000.0) if (prompt_n and prompt_ms > 0) else None,
+        "prefill_tok_s": (prompt_n / prompt_ms * 1000.0) if has_prefill else None,
+        "prefill_start": (prefill_end - prompt_ms / 1000.0) if has_prefill else None,
+        "prefill_end": prefill_end if has_prefill else None,
         "predicted_n": pred_n,
         "predicted_per_s": stream_tok_s,
         "decode_start": (anchor - decode_s) if (completed and decode_s > 0 and pred_n > 1) else None,
@@ -685,7 +698,7 @@ def tool_results(calls, turn_seed, out_tokens, chars_per_token, turn):
     """The messages a client appends after a reply: one tool result per call, or a user message with the output."""
     if calls:
         share = max(1, out_tokens // len(calls))
-        return [{"role": "tool", "tool_call_id": c["id"],
+        return [{"role": "tool", "tool_call_id": c["id"], "name": c["function"]["name"],
                  "content": make_tool_output(TOOL_OUTPUT_KIND.get(c["function"]["name"], OUTPUT_KINDS[(turn + i) % len(OUTPUT_KINDS)]),
                                              f"{turn_seed}:{i}", share, chars_per_token)}
                 for i, c in enumerate(calls)]
@@ -780,6 +793,23 @@ def _med(vals, nd=2):
     return round(statistics.median(vals), nd) if vals else None
 
 
+def aggregate_prefill(turns):
+    """Prompt tokens read per second while any turn read its prompt: the union of [first token - prompt_ms, first token]."""
+    spans = [(r["prefill_start"], r["prefill_end"], r["prompt_n"]) for r in turns if r.get("prefill_start") is not None]
+    if not spans:
+        return None
+    union = 0.0
+    end = None
+    for a, b, _ in sorted(spans):
+        if end is None or a > end:
+            union += b - a
+            end = b
+        elif b > end:
+            union += b - end
+            end = b
+    return round(sum(n for _, _, n in spans) / union, 1) if union > 0 else None
+
+
 def summarize(rows, wall_s, spec=None, ledger=None):
     ok = [r for r in rows if r["completed"]]
     cold = [r for r in ok if r["turn"] == 0]
@@ -813,7 +843,7 @@ def summarize(rows, wall_s, spec=None, ledger=None):
         "ttft_cached_p95_ms": _p([r["ttft_ms"] for r in cached], 95),
         "prefill_cold_tok_s_p50": prefill(cold),
         "prefill_cached_tok_s_p50": prefill(cached),
-        "prefill_agg_tok_s": round(sum(r["prompt_n"] or 0 for r in ok) / max(1e-9, sum(r["prompt_ms"] for r in ok) / 1000.0), 1) if ok else None,
+        "prefill_agg_tok_s": aggregate_prefill(ok),
         "cache_hit_pct_turn0": hit(cold),
         "cache_hit_pct_cached_turns": hit(cached),
         "cache_hit_pct_all": hit(ok),
@@ -832,7 +862,7 @@ def summarize(rows, wall_s, spec=None, ledger=None):
         "checkpoints": ledger,
         "tool_calls": calls,
         "tool_calls_valid": sum(r["valid_tools"] for r in ok),
-        "tool_calls_invalid": sum(r["invalid_tools"] for r in rows),
+        "tool_calls_invalid": sum(r["invalid_tools"] for r in ok),
         "turns_with_tool_calls": sum(1 for r in ok if r["tool_calls"]),
         "code_blocks": sum(r["code_blocks"] for r in ok),
         "unbalanced_fences": sum(1 for r in ok if r["unbalanced_fence"]),
@@ -873,12 +903,12 @@ def points(args):
     if args.mode == "fleet":
         for c in args.levels:
             label = f"fleet-c{c}"
-            out.append((label, plan_level(c, tiers, args.cluster_size, args.stagger_s, args.seed, label)))
+            out.append((label, plan_level(c, tiers, args.cluster_size, args.stagger_s, args.seed, label, args.run_id)))
     else:
         for t in tiers:
             for c in args.levels:
                 label = f"tier{size_label(t)}-c{c}"
-                out.append((label, plan_level(c, [t], args.cluster_size, args.stagger_s, args.seed, label)))
+                out.append((label, plan_level(c, [t], args.cluster_size, args.stagger_s, args.seed, label, args.run_id)))
     return out
 
 
@@ -934,6 +964,8 @@ def parse_args(argv=None):
     ap.add_argument("--top-k", type=int, default=0)
     ap.add_argument("--min-p", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--run-id", help="Tag of this run's repositories: a repeat run with the same id meets a warm cache "
+                    "(default: a new random id)")
     ap.add_argument("--timeout", type=float, default=3600.0, help="Seconds per request")
     ap.add_argument("--chars-per-token", type=float, help="Skip calibration on /tokenize and use this ratio")
     ap.add_argument("--out", help="Write the JSON report here")
@@ -953,6 +985,7 @@ def parse_args(argv=None):
         ap.error("--turns and --max-tokens must be positive, --min-gen-tokens nonnegative")
     if args.cluster_size is None:
         args.cluster_size = MODE_CLUSTER[args.mode]
+    args.run_id = args.run_id or uuid.uuid4().hex[:8]
     if args.cluster_size < 1:
         ap.error("--cluster-size must be positive")
     return args
@@ -974,7 +1007,7 @@ def main(argv=None):
     if isinstance(n_ctx, int) and need > n_ctx:
         print(f"warning: sessions may reach {need} tokens, over the slot context {n_ctx}", file=sys.stderr)
     print(f"agentic bench: mode {args.mode}, {len(plan)} points, chars/token {cpt:.3f}, slot context {n_ctx}", file=sys.stderr)
-    report = {"bench": "agentic", "mode": args.mode, "config": config, "chars_per_token": round(cpt, 4),
+    report = {"bench": "agentic", "mode": args.mode, "run_id": args.run_id, "config": config, "chars_per_token": round(cpt, 4),
               "server": {"n_ctx_slot": n_ctx, "model": props.get("model_alias") or props.get("model_path")},
               "points": []}
     rc = 0
