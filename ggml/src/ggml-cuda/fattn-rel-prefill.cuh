@@ -6,6 +6,8 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include <cub/block/block_radix_sort.cuh>
+#include <mma.h>
 #endif
 
 static int fattn_rel_prefill_parts(const ggml_tensor * dst) {
@@ -17,18 +19,34 @@ static int fattn_rel_prefill_parts(const ggml_tensor * dst) {
     return q->ne[1] <= 32 ? 128 : 8;
 }
 
-static constexpr int REL_PREFILL_RANGES = 32;
+static constexpr int REL_PREFILL_RANGES = 256;
 static constexpr int REL_PREFILL_MAX_HEADS = 64;
-
-#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-#include <mma.h>
 
 struct fattn_rel_prefill_ranges {
     int first, last, count;
     int3 runs[REL_PREFILL_RANGES]; // First logical position, last logical position, first physical cell.
 };
 
-static_assert(sizeof(fattn_rel_prefill_ranges) == (3 + REL_PREFILL_RANGES*3)*sizeof(int32_t), "range scratch layout");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static constexpr int REL_PREFILL_SPAN_THREADS = 1024;
+
+static __device__ int fattn_rel_prefill_mapped_cell(const fattn_rel_prefill_ranges & span, int count, int pos) {
+    int lo = 0, hi = count - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1)/2;
+        if (span.runs[mid].x <= pos) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    const int3 run = span.runs[lo];
+    return pos >= run.x && pos <= run.y ? run.z + (pos - run.x) : -1;
+}
+
+static __device__ bool fattn_rel_prefill_tile_active(const uint16_t * mask, size_t stride, int rows, int lane, int cell) {
+    return __any_sync(0xffffffff, lane < rows && mask[lane*stride + (cell >> 4)] != 0);
+}
 
 static __device__ unsigned fattn_rel_prefill_union(const uint16_t * mask, size_t stride, int rows, int word) {
     unsigned bits = 0;
@@ -38,7 +56,7 @@ static __device__ unsigned fattn_rel_prefill_union(const uint16_t * mask, size_t
     return bits;
 }
 
-static __global__ __launch_bounds__(1024) void fattn_rel_prefill_spans(const uint16_t * mask, size_t stride, const int * positions, int nq, int nk, fattn_rel_prefill_ranges * spans) {
+static __global__ __launch_bounds__(REL_PREFILL_SPAN_THREADS) void fattn_rel_prefill_spans(const uint16_t * mask, size_t stride, const int * positions, int nq, int nk, fattn_rel_prefill_ranges * spans) {
     const int query = 16*blockIdx.x, rows = min(16, nq - query);
     mask += query*stride;
     __shared__ int first, last, n_start, n_end, starts[REL_PREFILL_RANGES], ends[REL_PREFILL_RANGES];
@@ -88,48 +106,65 @@ static __global__ __launch_bounds__(1024) void fattn_rel_prefill_spans(const uin
         atomicMax(&last, local_last);
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        fattn_rel_prefill_ranges & span = spans[blockIdx.x];
-        span.first = first;
+    fattn_rel_prefill_ranges & span = spans[blockIdx.x];
+    const int tid = threadIdx.x, count = n_start;
+    if (tid == 0) {
+        span.first = first < nk ? first & ~15 : first;
         span.last = last;
         span.count = 0;
-        if (n_start == 0 || n_start > REL_PREFILL_RANGES || n_start != n_end) {
-            return;
+    }
+    if (count == 0 || count > REL_PREFILL_RANGES || count != n_end) {
+        return;
+    }
+    if (count == 1) {
+        if (tid == 0) {
+            const int lo = positions[starts[0]], hi = positions[ends[0]];
+            if (lo >= 0 && hi >= lo && hi <= INT_MAX - 4096 && int64_t(hi) - lo + 1 <= nk) {
+                span.runs[0] = make_int3(lo, hi, starts[0]);
+                span.first = lo;
+                span.last = hi;
+                span.count = 1;
+            }
         }
-        int lo = INT_MAX, hi = INT_MIN;
-        for (int i = 0; i < n_start; ++i) {
-            int stop = last;
-            for (int j = 0; j < n_end; ++j) {
-                if (ends[j] >= starts[i]) {
-                    stop = min(stop, ends[j]);
-                }
-            }
-            const int3 run = make_int3(positions[starts[i]], positions[stop], starts[i]);
-            if (run.x < 0 || run.y < run.x) {
-                return;
-            }
-            for (int j = 0; j < i; ++j) {
-                if (!(run.y < span.runs[j].x || span.runs[j].y < run.x)) {
-                    return;
-                }
-            }
-            span.runs[i] = run;
-            lo = min(lo, run.x);
-            hi = max(hi, run.y);
-        }
-        if (int64_t(hi) - lo + 1 <= nk && hi <= INT_MAX - 4096) {
-            for (int i = 1; i < n_start; ++i) {
-                const int3 cur = span.runs[i];
-                int j = i;
-                while (j > 0 && span.runs[j - 1].x > cur.x) {
-                    span.runs[j] = span.runs[j - 1];
-                    --j;
-                }
-                span.runs[j] = cur;
-            }
-            span.first = lo;
-            span.last = hi;
-            span.count = n_start;
+        return;
+    }
+
+    using sort_cell = cub::BlockRadixSort<unsigned, REL_PREFILL_SPAN_THREADS, 1>;
+    using sort_pos = cub::BlockRadixSort<unsigned, REL_PREFILL_SPAN_THREADS, 1, int2>;
+    __shared__ union {
+        sort_cell::TempStorage cell;
+        sort_pos::TempStorage pos;
+    } sort;
+
+    // In physical order a start is followed by its end, including runs of one cell.
+    const unsigned end = tid & 1;
+    const int i = tid/2;
+    unsigned key[1] = {i < count ? (unsigned(end ? ends[i] : starts[i]) << 1) | end : UINT_MAX};
+    sort_cell(sort.cell).Sort(key, 0, 33 - __clz(unsigned(nk)));
+    const unsigned mate = __shfl_xor_sync(0xffffffff, key[0], 1);
+
+    const bool paired = !end && i < count;
+    const int cell = paired ? key[0] >> 1 : 0;
+    const int lo = paired ? positions[cell] : INT_MAX;
+    const int hi = paired ? positions[mate >> 1] : INT_MAX;
+    if (!__syncthreads_and(!paired || (lo >= 0 && hi >= lo && hi <= INT_MAX - 4096))) {
+        return;
+    }
+
+    key[0] = lo;
+    int2 value[1] = {make_int2(hi, cell)};
+    sort_pos(sort.pos).Sort(key, value, 0, 31);
+    if (tid < count) {
+        starts[tid] = key[0];
+        ends[tid] = value[0].x;
+        span.runs[tid] = make_int3(key[0], value[0].x, value[0].y);
+    }
+    __syncthreads();
+    if (__syncthreads_and(tid >= count - 1 || value[0].x < starts[tid + 1]) && tid == 0) {
+        if (int64_t(ends[count - 1]) - starts[0] + 1 <= nk) {
+            span.first = starts[0];
+            span.last = ends[count - 1];
+            span.count = count;
         }
     }
 }
@@ -178,23 +213,16 @@ static __global__ void fattn_rel_prefill_tiles(
     const int first = span.first, last = span.last, count = span.count;
     __shared__ int cells[16];
 
-    // Anchor tiles and split-K ordering to visible cells so a leading allocation offset leaves the arithmetic unchanged.
     for (int logical = first + 16*blockIdx.z; logical <= last; logical += 16*parts) {
+        if (!count && !fattn_rel_prefill_tile_active(mask + query*mask_stride, mask_stride, rows, lane, logical)) {
+            continue;
+        }
         int cell = logical, mapped = lane < 16 && logical + lane <= last ? logical + lane : -1;
         bool pad = logical + 15 > last;
         if (count) {
-            mapped = -1;
-            cell = -1;
-            for (int i = 0; i < count; ++i) {
-                const int3 run = span.runs[i];
-                if (logical + lane >= run.x && logical + lane <= run.y) {
-                    mapped = run.z + (logical + lane - run.x);
-                }
-                if (logical >= run.x && logical + 15 <= run.y) {
-                    cell = run.z + (logical - run.x);
-                }
-            }
-            pad = cell < 0;
+            mapped = lane < 16 ? fattn_rel_prefill_mapped_cell(span, count, logical + lane) : -1;
+            cell = __shfl_sync(0xffffffff, mapped, 0);
+            pad = cell < 0 || !__all_sync(0xffffffff, lane >= 16 || mapped == cell + lane);
         }
         if (hot_map) {
             pad = true;
@@ -393,20 +421,6 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
     const fattn_rel_prefill_ranges & span = spans[blockIdx.x];
     const int first = span.first, last = span.last, count = span.count;
 
-    auto mapped_cell = [&](int logical, int r) {
-        const int pos = logical + r;
-        if (!count) {
-            return pos <= last ? pos : -1;
-        }
-        for (int i = 0; i < count; ++i) {
-            const int3 run = span.runs[i];
-            if (pos <= run.y) {
-                return pos >= run.x ? run.z + (pos - run.x) : -1;
-            }
-        }
-        return -1;
-    };
-
     __shared__ __align__(16) int cells_sh[3][16];
     __shared__ __align__(16) int kpos_sh[3][16];
     __shared__ int  kpos_max_sh[3];
@@ -417,7 +431,8 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
     int4 * kv_buf = (int4 *) smem_dyn;
 
     auto fill_meta = [&](int mslot, int logical) {
-        const int cell = lane < 16 ? mapped_cell(logical, lane) : -1;
+        const int pos = logical + lane;
+        const int cell = lane >= 16 ? -1 : count ? fattn_rel_prefill_mapped_cell(span, count, pos) : pos <= last ? pos : -1;
         const int kpos = cell >= 0 ? k_pos[cell] : INT_MIN;
         if (lane < 16) {
             cells_sh[mslot][lane] = cell;
@@ -522,9 +537,20 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
         }
     };
 
-    const int logical0 = first + 16*blockIdx.z;
     const int step = 16*parts;
+    // Each warp sees the same mask rows, so the stage cursors and barriers stay CTA-uniform.
+    auto next_active_logical = [&](int logical) {
+        if (!count) {
+            while (logical <= last && !fattn_rel_prefill_tile_active(mask + query*mask_stride, mask_stride, rows, lane, logical)) {
+                logical += step;
+            }
+        }
+        return logical;
+    };
+
+    const int logical0 = next_active_logical(first + 16*blockIdx.z);
     if (logical0 <= last) {
+        const int logical1 = next_active_logical(logical0 + step);
         if (warp == 0) {
             const int q_r = lane < rows ? q_pos[query + lane] : 0;
             int qmin = lane < rows ? q_r : INT_MAX;
@@ -539,8 +565,8 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
                 qp_bounds_sh[1] = qmax;
             }
             fill_meta(0, logical0);
-        } else if (warp == 1 && logical0 + step <= last) {
-            fill_meta(1, logical0 + step);
+        } else if (warp == 1 && logical1 <= last) {
+            fill_meta(1, logical1);
         }
         __syncthreads();
 
@@ -553,17 +579,18 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
         const int qp_max = qp_bounds_sh[1];
         GGML_UNUSED(qp_max);
 
-        int it = 0;
-        for (int logical = logical0; logical <= last; logical += step, ++it) {
-            const bool has_next = logical + step <= last;
+        int next_logical = logical1;
+        for (int it = 0; ; ++it) {
+            const bool has_next = next_logical <= last;
             const int cur = it & 1, nxt = (it + 1) & 1;
             const int m0 = it % 3, m1 = (it + 1) % 3, m2 = (it + 2) % 3;
 
             if (has_next) {
                 stage_issue(nxt, m1, pend);
             }
-            if (warp == 0 && last - logical >= 2*step) {
-                fill_meta(m2, logical + 2*step);
+            const int after_next = has_next ? next_active_logical(next_logical + step) : next_logical;
+            if (warp == 0 && after_next <= last) {
+                fill_meta(m2, after_next);
             }
 
             const int4 * kt = kv_buf + size_t(cur)*32*row_i4;
@@ -677,10 +704,12 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
                 mma(O[c], P_A, V_B);
             }
 
-            if (has_next) {
-                stage_commit(nxt, m1, pend);
-                __syncthreads();
+            if (!has_next) {
+                break;
             }
+            stage_commit(nxt, m1, pend);
+            __syncthreads();
+            next_logical = after_next;
         }
     }
 
@@ -733,7 +762,7 @@ static __global__ void fattn_rel_prefill_gqa_packed_tiles(
 
 static size_t fattn_rel_prefill_partial_offset(const ggml_tensor * dst, size_t output_bytes) {
     const size_t tiles = (dst->src[0]->ne[1] + 15)/16;
-    return GGML_PAD(output_bytes, 128) + GGML_PAD(tiles*(3 + REL_PREFILL_RANGES*3)*sizeof(int32_t), 128);
+    return GGML_PAD(output_bytes, 128) + GGML_PAD(tiles*sizeof(fattn_rel_prefill_ranges), 128);
 }
 
 static size_t fattn_rel_prefill_alloc_size(const ggml_tensor * dst) {
@@ -761,7 +790,7 @@ static void ggml_cuda_flash_attn_ext_rel_prefill(ggml_backend_cuda_context & ctx
         : (float *) (data + fattn_rel_prefill_partial_offset(dst, ggml_nbytes(dst)));
     float scale;
     memcpy(&scale, dst->op_params, sizeof(scale));
-    fattn_rel_prefill_spans<<<tiles, 1024, 0, ctx.stream()>>>((const uint16_t *) mask->data, mask->nb[1]/2, (const int *) dst->src[8]->data, q->ne[1], k->ne[1], spans);
+    fattn_rel_prefill_spans<<<tiles, REL_PREFILL_SPAN_THREADS, 0, ctx.stream()>>>((const uint16_t *) mask->data, mask->nb[1]/2, (const int *) dst->src[8]->data, q->ne[1], k->ne[1], spans);
 
     const ggml_tensor * hot_kv = ggml_flash_attn_ext_get_hot_kv(dst);
     const char * hot_kv_d = hot_kv ? (const char *) hot_kv->data : nullptr;
