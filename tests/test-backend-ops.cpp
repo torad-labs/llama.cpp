@@ -6067,13 +6067,17 @@ struct test_attn_prep_state_store : public test_case {
     const bool strided; // a part read through its own view, as a prefill tail is
     const bool f16;     // an f16 state
     const int count;    // snapshots of the same window, as when n_rs_seq > 0
-    std::vector<ggml_tensor *> ids_tensors; // one id tensor per snapshot, each row index distinct
-    std::vector<ggml_tensor *> set_rows;    // one per snapshot; the last is returned from build_graph
+    const bool overlap; // consecutive stores share a row, with different source sequences
+    std::vector<ggml_tensor *> ids_tensors;
+    std::vector<ggml_tensor *> set_rows;
 
-    test_attn_prep_state_store(int ncols, std::vector<int> chg, int ns, bool strided, bool f16, int count = 1)
-        : ncols(ncols), chg(std::move(chg)), ns(ns), strided(strided), f16(f16), count(count) {}
+    test_attn_prep_state_store(int ncols, std::vector<int> chg, int ns, bool strided, bool f16, int count = 1,
+            bool overlap = false)
+        : ncols(ncols), chg(std::move(chg)), ns(ns), strided(strided), f16(f16), count(count), overlap(overlap) {}
 
-        std::string op_desc(ggml_tensor * t) override {
+    double max_nmse_err() override { return 0.0; }
+
+    std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "ATTN_PREP_STATE_STORE";
     }
@@ -6084,7 +6088,7 @@ struct test_attn_prep_state_store : public test_case {
             v += std::to_string(chg[i]) + (i + 1 < chg.size() ? "," : "");
         }
         return v + "],ns=" + std::to_string(ns) + ",strided=" + (strided ? "1" : "0") + ",f16=" + (f16 ? "1" : "0") +
-            ",count=" + std::to_string(count);
+            ",count=" + std::to_string(count) + ",overlap=" + (overlap ? "1" : "0");
     }
 
     bool run_whole_graph() override { return true; }
@@ -6116,9 +6120,7 @@ struct test_attn_prep_state_store : public test_case {
             }
             ++g;
         }
-        // repeat the snapshot: count windows slide over the joined one, each view->cont->set_rows writing its own
-        // rows, the way spec decode's n_rs_seq rollback snapshots do. Distinct rows per snapshot, so a snapshot
-        // whose store never ran is visible in the cache instead of being overwritten by the next one.
+        // Keep untouched cache rows and compare the whole cache, including rows owned by earlier snapshots.
         ggml_tensor * cache = ggml_new_tensor_2d(ctx, f16 ? GGML_TYPE_F16 : GGML_TYPE_F32,
                 ncols*sum_ch, count*ns + 3);
         ggml_set_name(cache, "cache");
@@ -6126,7 +6128,7 @@ struct test_attn_prep_state_store : public test_case {
         ids_tensors.clear();
         for (int c = 0; c < count; ++c) {
             ggml_tensor * snap = ggml_view_3d(ctx, win, ncols, sum_ch, ns, win->nb[1], win->nb[2],
-                    (size_t) c*ggml_element_size(win));
+                    (size_t) (count - c)*ggml_element_size(win));
             ggml_tensor * states = ggml_cont_2d(ctx, snap, ncols*sum_ch, ns);
             ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, ns);
             ggml_set_name(ids, ("ids" + std::to_string(c)).c_str());
@@ -6145,14 +6147,13 @@ struct test_attn_prep_state_store : public test_case {
                 continue; // a view of the cache; each snapshot's rows are checked through the cache comparison
             }
             if (ids_tensors.size() > 0 && t->op == GGML_OP_NONE && t->type == GGML_TYPE_I64) {
-                // each snapshot's ids cover that snapshot's own rows: snapshot c writes rows [c*ns, (c+1)*ns)
                 for (int c = 0; c < (int) ids_tensors.size(); ++c) {
                     if (t != ids_tensors[c]) {
                         continue;
                     }
                     std::vector<int64_t> rows(ns);
                     for (int i = 0; i < ns; ++i) {
-                        rows[i] = (int64_t) c*ns + i;
+                        rows[i] = 1 + (int64_t) c*(ns - overlap) + (ns - 1 - i);
                     }
                     ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int64_t));
                     break;
@@ -16664,7 +16665,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
       if (!mf_skip_prep) {
         test_cases.emplace_back(new test_attn_prep_state_store(3, {1024, 1024}, 1, false, f16, 4));
         test_cases.emplace_back(new test_attn_prep_state_store(3, {2048, 2304, 2304}, 2, true, f16, 4));
-        test_cases.emplace_back(new test_attn_prep_state_store(63, {1, 1}, 3, false, f16, 8));
+        test_cases.emplace_back(new test_attn_prep_state_store(63, {3, 2}, 3, false, f16, 8));
+        test_cases.emplace_back(new test_attn_prep_state_store(63, {3, 2}, 3, false, f16, 8, true));
+        test_cases.emplace_back(new test_attn_prep_state_store(7, {16, 32}, 2, true, f16, 16));
         test_cases.emplace_back(new test_attn_prep_state_store(63, {1, 1}, 3, false, f16));
       }
     }
