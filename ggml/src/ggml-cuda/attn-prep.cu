@@ -789,9 +789,44 @@ bool ggml_cuda_op_attn_prep_kv_tail(ggml_backend_cuda_context & ctx, const ggml_
     return true;
 }
 
-// E1: the conv-state store. The layer's window parts are written straight into their sequences' cache rows, in the
-// state row's own order: element rem of a row is column cp = rem % n_cols of global channel C = rem / n_cols, whose
-// part and local channel the cumulative offsets name. (The parts list itself lives in attn-prep.cuh.)
+struct attn_prep_store_args {
+    const float * p[8];
+    int64_t s0[8], s1[8], s2[8]; // part strides in floats
+    int     cbeg[8];             // first channel of each part
+    int     m;
+    int     ncols;
+    int     sum_ch;
+    int64_t c0;
+    int64_t total;
+};
+
+struct attn_prep_store_batch {
+    struct {
+        const int64_t * ids;
+        int64_t c0;
+    } snap[ATTN_PREP_STORE_MAX_SNAPSHOTS];
+};
+
+template <typename T>
+static __device__ __forceinline__ void attn_prep_state_store_element(const attn_prep_store_args & a,
+        int64_t c0, int s, int64_t rem, const int64_t * row_id, T * dst, int64_t row_stride_e) {
+    const int cp = rem % a.ncols;
+    const int C  = rem/a.ncols;
+    int g = 0;
+    while (g < a.m - 1 && C >= a.cbeg[g + 1]) {
+        ++g;
+    }
+    const int cloc = C - a.cbeg[g];
+    const float v  = a.p[g][(c0 + cp)*a.s0[g] + cloc*a.s1[g] + s*a.s2[g]];
+
+    const int64_t row = *row_id;
+    if constexpr (std::is_same_v<T, half>) {
+        dst[row*row_stride_e + rem] = __float2half(v);
+    } else {
+        dst[row*row_stride_e + rem] = v;
+    }
+}
+
 template <typename T>
 static __global__ void attn_prep_state_store_kernel(const attn_prep_store_args a, const int64_t * ids,
         T * dst, const int64_t row_stride_e) {
@@ -803,65 +838,78 @@ static __global__ void attn_prep_state_store_kernel(const attn_prep_store_args a
     }
     const int64_t per_seq = int64_t(a.ncols)*a.sum_ch;
     const int     s       = idx/per_seq;
-    const int64_t rem     = idx % per_seq;
-    const int     cp      = rem % a.ncols;
-    const int     C       = rem/a.ncols;
+    attn_prep_state_store_element(a, a.c0, s, idx % per_seq, ids + s, dst, row_stride_e);
+}
 
-    int g = 0;
-    while (g < a.m - 1 && C >= a.cbeg[g + 1]) {
-        ++g;
+template <typename T>
+static __global__ void attn_prep_state_store_kernel_batch(const attn_prep_store_args a, const attn_prep_store_batch batch,
+        T * dst, const int64_t row_stride_e) {
+    ggml_cuda_pdl_sync();
+
+    const int snapshot = blockIdx.z;
+    const int s = blockIdx.y;
+    const int ns = gridDim.y;
+    const auto & snap = batch.snap[snapshot];
+    if (blockIdx.z + 1 < gridDim.z) {
+        // Snapshot slots are disjoint in Inkling. Other SET_ROWS chains can reuse a row: the last store wins.
+        const int64_t row = snap.ids[s];
+        const int later_ids = (gridDim.z - snapshot - 1)*ns;
+        bool overwritten = false;
+        for (int j = threadIdx.x; j < later_ids; j += blockDim.x) {
+            overwritten |= batch.snap[snapshot + 1 + j/ns].ids[j % ns] == row;
+        }
+        if (__syncthreads_or(overwritten)) {
+            return;
+        }
     }
-    const int cloc = C - a.cbeg[g];
-    const float v  = a.p[g][(a.c0 + cp)*a.s0[g] + cloc*a.s1[g] + s*a.s2[g]];
-
-    const int64_t row = ids[s];
-    if constexpr (std::is_same_v<T, half>) {
-        dst[row*row_stride_e + rem] = __float2half(v);
-    } else {
-        dst[row*row_stride_e + rem] = v;
+    const int64_t rem = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (rem < int64_t(a.ncols)*a.sum_ch) {
+        attn_prep_state_store_element(a, snap.c0, s, rem, snap.ids + s, dst, row_stride_e);
     }
 }
 
-bool ggml_cuda_attn_prep_state_store_prepare(const attn_prep_store_parts & parts,
-        const ggml_tensor * window, const ggml_tensor * snapshot, const ggml_tensor * set_rows,
-        attn_prep_store_args & out) {
-    if (!set_rows || set_rows->op != GGML_OP_SET_ROWS || parts.m < 2 || parts.m > 8 ||
-            !set_rows->data || set_rows->ne[0] <= 0 || set_rows->ne[1] <= 0 ||
-            set_rows->nb[1] % ggml_type_size(set_rows->type) != 0 ||
-            (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) ||
+bool ggml_cuda_op_attn_prep_state_store(ggml_backend_cuda_context & ctx, const attn_prep_store_parts & parts,
+        const ggml_tensor * window, const attn_prep_store_snapshot * snaps, int count
+#if defined(GGML_CUDA_USE_L2_WINDOW)
+        , cudaAccessPolicyWindow l2_window
+#endif
+        ) {
+    if (count < 1 || count > ATTN_PREP_STORE_MAX_SNAPSHOTS || parts.m < 2 || parts.m > 8 ||
             !window || window->type != GGML_TYPE_F32 || !ggml_is_contiguous(window) ||
             window->ne[3] != 1 || !window->data) {
         return false;
     }
-    const ggml_tensor * states = set_rows->src[0];
-    const ggml_tensor * ids    = set_rows->src[1];
-    if (!states) {
-        return false;
-    }
-    const int64_t sum_ch = window->ne[1];
-    const int64_t cols   = window->ne[0];
-    const int64_t ns     = window->ne[2];
-    if (states->type != GGML_TYPE_F32) {
-        return false; // the cont is always f32 on the store path; anything else keeps the chain
-    }
-    if (!ids || ids->type != GGML_TYPE_I64 || ids->ne[0] != ns || !ids->data ||
-            !ggml_is_contiguous(ids)) {
+    const ggml_tensor * dst = snaps[0].set_rows;
+    if (!dst || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) || !dst->data ||
+            dst->ne[0] <= 0 || dst->ne[1] <= 0 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            dst->nb[1] % ggml_type_size(dst->type) != 0) {
         return false;
     }
 
-    attn_prep_store_args a;
+    constexpr int threads = 256;
+    const int64_t per_seq = dst->ne[0];
+    const int64_t sum_ch = window->ne[1];
+    const int64_t cols   = window->ne[0];
+    const int64_t ns     = window->ne[2];
+    if (sum_ch < 1 || sum_ch > INT32_MAX || ns < 1 || ns > (count == 1 ? INT32_MAX : UINT16_MAX)) {
+        return false;
+    }
+    const int64_t ncols = per_seq/sum_ch;
+    if (ncols < 1 || ncols > INT32_MAX || ncols > cols || per_seq % sum_ch != 0 ||
+            per_seq > int64_t(INT32_MAX)*threads/(count == 1 ? ns : 1)) {
+        return false;
+    }
+
+    attn_prep_store_args a{};
+    int64_t cum = 0;
     for (int g = 0; g < parts.m; ++g) {
         const ggml_tensor * part = parts.part[g];
         if (!part || part->type != GGML_TYPE_F32 || part->data == nullptr || part->ne[3] != 1 ||
-                part->ne[0] != cols || part->ne[1] > sum_ch || part->ne[2] != ns ||
+                part->ne[0] != cols || part->ne[1] < 1 || part->ne[1] > sum_ch - cum || part->ne[2] != ns ||
                 part->nb[0] % sizeof(float) != 0 || part->nb[1] % sizeof(float) != 0 ||
                 part->nb[2] % sizeof(float) != 0) {
             return false;
         }
-    }
-    int64_t cum = 0;
-    for (int g = 0; g < parts.m; ++g) {
-        const ggml_tensor * part = parts.part[g];
         a.p[g]      = (const float *) part->data;
         a.s0[g]     = part->nb[0]/sizeof(float);
         a.s1[g]     = part->nb[1]/sizeof(float);
@@ -872,54 +920,60 @@ bool ggml_cuda_attn_prep_state_store_prepare(const attn_prep_store_parts & parts
     if (cum != sum_ch) {
         return false;
     }
-    a.cbeg[parts.m] = (int) cum;
     a.m      = parts.m;
     a.sum_ch = (int) sum_ch;
+    a.ncols  = (int) ncols;
+    a.total  = count == 1 ? per_seq*ns : 0;
 
-    // the snapshot view names the joined window's columns this store copies: one row of channels in
-    const int64_t ncols = states->ne[0]/sum_ch;
-    if (ncols < 1 || ncols*sum_ch != states->ne[0] || ncols > cols) {
-        return false;
+    attn_prep_store_batch batch;
+    for (int s = 0; s < count; ++s) {
+        const ggml_tensor * set_rows = snaps[s].set_rows;
+        if (!set_rows || set_rows->op != GGML_OP_SET_ROWS ||
+                set_rows->src[2] != dst->src[2] || set_rows->data != dst->data) {
+            return false;
+        }
+        const ggml_tensor * states = set_rows->src[0];
+        const ggml_tensor * ids    = set_rows->src[1];
+        const ggml_tensor * view   = snaps[s].view;
+        if (!states || states->type != GGML_TYPE_F32 || states->ne[0] != per_seq || states->ne[1] != ns ||
+                !ids || ids->type != GGML_TYPE_I64 || ids->ne[0] != ns || !ids->data || !ggml_is_contiguous(ids) ||
+                !view || view->view_src != window || states->src[0] != view || view->type != GGML_TYPE_F32 ||
+                view->ne[0] != ncols || view->ne[1] != sum_ch || view->ne[2] != ns || view->ne[3] != 1 ||
+                view->nb[0] != window->nb[0] || view->nb[1] != window->nb[1] || view->nb[2] != window->nb[2] ||
+                view->view_offs % window->nb[0] != 0 || view->view_offs/window->nb[0] > (size_t) (cols - ncols)) {
+            return false;
+        }
+        batch.snap[s] = {(const int64_t *) ids->data, (int64_t) (view->view_offs/window->nb[0])};
     }
-    if (!snapshot || snapshot->view_src != window || states->src[0] != snapshot ||
-            snapshot->type != GGML_TYPE_F32 ||
-            snapshot->ne[0] != ncols || snapshot->ne[1] != sum_ch || snapshot->ne[2] != ns || snapshot->ne[3] != 1 ||
-            snapshot->nb[0] != window->nb[0] || snapshot->nb[1] != window->nb[1] || snapshot->nb[2] != window->nb[2] ||
-            snapshot->view_offs % window->nb[0] != 0) {
-        return false;
-    }
-    a.ncols = (int) ncols;
-    a.c0    = snapshot->view_offs/window->nb[0];
-    if (a.c0 + ncols > cols) {
-        return false;
-    }
-    a.total = ncols*sum_ch*ns;
-    if (a.total <= 0 || (a.total + 255)/256 > INT32_MAX) {
-        return false;
-    }
-    out = a;
-    return true;
-}
 
-#if defined(GGML_CUDA_USE_L2_WINDOW)
-void ggml_cuda_attn_prep_state_store_launch(ggml_backend_cuda_context & ctx, const attn_prep_store_args & a,
-        const ggml_tensor * set_rows, cudaAccessPolicyWindow l2_window) {
-#else
-void ggml_cuda_attn_prep_state_store_launch(ggml_backend_cuda_context & ctx, const attn_prep_store_args & a,
-        const ggml_tensor * set_rows) {
-#endif
-    const dim3 block(256);
-    const dim3 grid((unsigned) ((a.total + block.x - 1)/block.x));
+    const dim3 block(threads);
+    const dim3 grid = count == 1 ? dim3((a.total + threads - 1)/threads) :
+                                   dim3((per_seq + threads - 1)/threads, ns, count);
     ggml_cuda_kernel_launch_params params(grid, block, 0, ctx.stream());
 #if defined(GGML_CUDA_USE_L2_WINDOW)
     params.l2_window = l2_window;
 #endif
-    const int64_t * ids_d = (const int64_t *) set_rows->src[1]->data;
-    if (set_rows->type == GGML_TYPE_F16) {
-        ggml_cuda_kernel_launch(attn_prep_state_store_kernel<half>, params, a, ids_d,
-            (half *) set_rows->data, set_rows->nb[1]/sizeof(half));
+    const int64_t row_stride_e = dst->nb[1]/ggml_type_size(dst->type);
+    if (count == 1) {
+        a.c0 = batch.snap[0].c0;
+        if (dst->type == GGML_TYPE_F16) {
+            ggml_cuda_kernel_launch(attn_prep_state_store_kernel<half>, params, a, batch.snap[0].ids,
+                (half *) dst->data, row_stride_e);
+        } else {
+            ggml_cuda_kernel_launch(attn_prep_state_store_kernel<float>, params, a, batch.snap[0].ids,
+                (float *) dst->data, row_stride_e);
+        }
     } else {
-        ggml_cuda_kernel_launch(attn_prep_state_store_kernel<float>, params, a, ids_d,
-            (float *) set_rows->data, set_rows->nb[1]/sizeof(float));
+        for (int s = count; s < ATTN_PREP_STORE_MAX_SNAPSHOTS; ++s) {
+            batch.snap[s] = {};
+        }
+        if (dst->type == GGML_TYPE_F16) {
+            ggml_cuda_kernel_launch(attn_prep_state_store_kernel_batch<half>, params, a, batch,
+                (half *) dst->data, row_stride_e);
+        } else {
+            ggml_cuda_kernel_launch(attn_prep_state_store_kernel_batch<float>, params, a, batch,
+                (float *) dst->data, row_stride_e);
+        }
     }
+    return true;
 }
