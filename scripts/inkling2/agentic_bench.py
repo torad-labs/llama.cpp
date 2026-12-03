@@ -2,13 +2,13 @@
 """Real-world agentic coding benchmark against a running llama-server (Inkling 2).
 
 Models Claude Code / Antigravity style coding sessions instead of short bursts: a rich coding system prompt, 25
-developer tool schemas, a repository snapshot of 32k to 200k tokens, and follow-up turns that each inject 1,000 to
+developer tool schemas, a repository snapshot of 200k or 240k tokens by default, and follow-up turns that each inject 1,000 to
 4,000 tokens of tool output (file slices, compiler errors, test failures, diffs, grep hits, build logs) and ask for
 512 to 1,024 generated tokens.
 
   --mode fleet (default)  agents of mixed repository sizes arrive staggered, share repository prefixes in clusters,
                           think between turns and run together at each level (default c=1,8,23)
-  --mode tier             every agent at one context tier (default 64k,128k,200k) at each level
+  --mode tier             every agent at one context tier (default 200k,240k) at each level
 
 Reports JSON (--out) and a console summary per point: cold vs cached TTFT, prefill tok/s, active aggregate and
 end-to-end decode tok/s, per-stream tok/s, SSE inter-chunk latency, KV cache hit %, DSpark acceptance (/metrics,
@@ -43,7 +43,7 @@ from long_ctx_bench import diff_spec_metrics, scrape_spec_metrics
 
 DEFAULT_CHARS_PER_TOKEN = 2.45  # Inkling 2 tokenizer on Python source (long_ctx_bench calibration)
 LEDGER_STAGES = ("stage.ckpt_create", "stage.ckpt_restore")
-MODE_TIERS = {"fleet": "32k,64k,128k,200k", "tier": "64k,128k,200k"}
+MODE_TIERS = {"fleet": "200k,240k", "tier": "200k,240k"}
 MODE_CLUSTER = {"fleet": 3, "tier": 1}
 
 SYSTEM_PROMPT = """You are an autonomous software engineering agent working inside a developer's repository through tools.

@@ -809,16 +809,9 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         });
     }
 
-    // prompt_shapes: a ubatch holds reply rows (sequence sets whose rows left in the batch all have an output) or prompt
-    // rows, never both. As every set gave the ubatch its first rows, a prompt read beside replies was cut at the
-    // replies' length: its rows made a graph of a row count seen once, and the replies' ubatch one with fewer outputs
-    // than rows. Now the reply rows make the graph they make with no prompt beside them. And while the batch holds the
-    // prompts of prompt_shape_sets sequence sets or fewer, each is read alone in ubatches of a few sizes
-    // (prompt_shape_rows), so a prompt of any length makes the same few graphs. More prompts than that are read together
-    // as they were: a ubatch of several is fewer ubatches than each alone, and its graph is built for them all at once.
-    // Not in a sequential split, whose ubatch takes the streams in a row.
-    const bool shapes        = prompt_shapes && !sequential;
-    const bool prompts_alone = shapes && n_prompt_sets <= prompt_shape_sets;
+    // Keep replies apart from prompt rows so the reply graph does not depend on the prompt length.
+    const bool shapes      = prompt_shapes && !sequential;
+    const bool few_prompts = shapes && n_prompt_sets <= prompt_shape_sets;
     bool      kind_reply = true;
     seq_set_t kind_other; // the sets left to a later ubatch
     const auto all_output = [&](const seq_set_t & set) {
@@ -874,7 +867,7 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             const llama_seq_id seq = batch.seq_id[i][0];
             last_seq_id[seq % n_devices] = seq;
 
-            if (cur_seq_set.size() >= n_ubatch || (prompts_alone && !kind_reply)) {
+            if (cur_seq_set.size() >= n_ubatch || (few_prompts && !kind_reply && cur_seq_set.size() == n_prompt_sets)) {
                 break;
             }
         }
@@ -896,12 +889,23 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
         }
     }
 
-    // the rows this ubatch may hold: of a prompt alone, one of its shapes (what a shape leaves is none, or no
-    // fewer rows than prompt_shape_small, so the tail kept whole is never cut)
     uint32_t n_rows_max = n_ubatch;
-    if (prompts_alone && !kind_reply && n_keep_tail <= prompt_shape_small) {
-        const auto & seq_idxs = seq_set_map[cur_seq_set[0]];
-        n_rows_max = prompt_shape_rows(seq_idxs.size() - cur_idx[0], n_ubatch, prompt_shape_max, prompt_shape_small);
+    if (few_prompts && !kind_reply) {
+        const auto & first = seq_set_map.at(cur_seq_set[0]);
+        const auto width = first.size() - cur_idx[0];
+        bool together = n_seqs > 1 && n_seqs == n_prompt_sets && width <= n_ubatch / n_seqs && width % prompt_shape_small == 0;
+        for (uint32_t s = 1; together && s < n_seqs; ++s) {
+            const auto & rows = seq_set_map.at(cur_seq_set[s]);
+            together = rows.size() - cur_idx[s] == width && std::equal(first.begin() + cur_idx[0], first.end(),
+                    rows.begin() + cur_idx[s], [&](int a, int b) { return batch.logits[a] == batch.logits[b]; });
+        }
+        // Matching whole chunks finish together, including their rollback tails. Shape arbitrary prompts one at a time.
+        if (!together) {
+            n_seqs = 1;
+            if (n_keep_tail <= prompt_shape_small) {
+                n_rows_max = prompt_shape_rows(width, n_ubatch, prompt_shape_max, prompt_shape_small);
+            }
+        }
     }
 
     // the list of batch indices for each sequence set

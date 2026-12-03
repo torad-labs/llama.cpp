@@ -7072,29 +7072,33 @@ private:
             }
             size_t n_pending = prompting.size();
 
-            // the share of the step's prompt tokens every reading slot gets: the largest that fits once the slots with
-            // less left to read take only that. Slots that read as many tokens as each other are sequences of one
-            // length, which one forward pass reads; shares rounded up as the slots were served gave the first of them
-            // a token more, a second length. A slot that has yet to match its cache counts its whole prompt.
-            // --prompt-chunk rounds a share to whole chunks itself
+            const int32_t chunk = std::min(params_base.n_prompt_chunk, n_ubatch);
+            const auto chunk_rows = [chunk](int32_t n) { return chunk > 0 && n >= chunk ? n / chunk * chunk : n; };
+            const auto remaining_rows = [](const server_slot & slot) {
+                return std::max(0, slot.task->n_tokens() -
+                        (slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0));
+            };
+            // Set one width for the round after smaller readers take what they need.
+            // A slot that has not matched its cache yet counts its whole prompt.
             const auto share_step = [&](const std::vector<server_slot *> & reading) -> int32_t {
-                if (prompt_share_legacy() || params_base.n_prompt_chunk != 0) {
+                if (prompt_share_legacy()) {
                     return -1;
                 }
                 std::vector<int32_t> n_rest;
                 for (const auto * slot : reading) {
-                    n_rest.push_back(std::max(0, slot->task->n_tokens() -
-                                (slot->state == SLOT_STATE_PROCESSING_PROMPT ? slot->prompt.n_tokens() : 0)));
+                    if (chunk == 0 || slot->can_split()) {
+                        n_rest.push_back(chunk_rows(remaining_rows(*slot)));
+                    }
                 }
                 std::sort(n_rest.begin(), n_rest.end());
                 int32_t n_avail = std::max(0, n_batch_prompt - batch.size());
                 int32_t n_share = 0;
                 for (size_t i = 0; i < n_rest.size(); ++i) {
-                    n_share = n_avail / (int32_t) (n_rest.size() - i);
-                    if (n_rest[i] > n_share) {
+                    n_share = std::max(chunk, chunk_rows(n_avail / (int32_t) (n_rest.size() - i)));
+                    if (n_rest[i] > n_share || (chunk > 0 && n_rest[i] == n_share)) {
                         break;
                     }
-                    n_avail -= n_rest[i];
+                    n_avail = std::max(0, n_avail - n_rest[i]);
                 }
                 return n_share;
             };
@@ -7107,10 +7111,6 @@ private:
                 }
                 int32_t n_share = n_share_step >= 0 ? std::max(1, n_share_step) :
                     (std::max(0, n_batch_prompt - batch.size()) + n_left - 1) / n_left;
-                if (params_base.n_prompt_chunk > 0) {
-                    const int32_t chunk = std::min(params_base.n_prompt_chunk, n_ubatch);
-                    n_share = std::max(chunk, n_share / chunk * chunk);
-                }
 
                 if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                     return;
@@ -7128,14 +7128,19 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
-                    if (slot.can_split() && params_base.n_prompt_chunk > 0) {
+                    if (slot.can_split() && chunk > 0) {
                         const int32_t available = n_batch_prompt - batch.size();
-                        const int32_t chunk = std::min({ params_base.n_prompt_chunk, n_ubatch,
-                                                       n_batch_prompt - n_generated });
-                        const int32_t remaining = slot.task->n_tokens() -
-                            (slot.state == SLOT_STATE_PROCESSING_PROMPT ? slot.prompt.n_tokens() : 0);
-                        if (available < chunk && remaining > available) {
+                        const int32_t remaining = remaining_rows(slot);
+                        if (available < std::min(chunk, n_batch_prompt - n_generated) && remaining > available) {
                             return; // a short tail may fit; a long read waits for a useful chunk next round
+                        }
+                        if (n_share_step < 0) {
+                            n_share = std::max(chunk, chunk_rows(n_share));
+                        } else {
+                            n_share = std::min(n_share, chunk_rows(available));
+                            if (remaining >= chunk) {
+                                n_share = std::min(n_share, chunk_rows(remaining));
+                            }
                         }
                     }
                     const int32_t n_fill = slot.can_split() ? std::min(n_batch_prompt, batch.size() + n_share) : n_batch;

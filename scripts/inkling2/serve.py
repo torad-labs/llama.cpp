@@ -63,10 +63,9 @@ PROFILES = {
                  # v11 sweep (reports/inkling2-v11-host-and-ubatch): target ub2048 beat ub256 300.48 vs 217.59 tok/s warm23 e2e,
                  # both with 64 kept graphs. The draft keeps its own 256-row ubatch.
                  "ubatch_size": BATCH_SIZE,
-                 # Prompt tokens beside decode match the 256-row retained prompt shape: in the v4 4-card run the
-                 # 1024-token mixed steps took 260 ms to 1.41 s and stalled every decoding stream
-                 # (reports/inkling2-4card-v4-combined-toks.md). A prompt read alone still fills -b 2048.
-                 "prompt_step": 256,
+                 # At 200k+ on four cards, 256 mixed rows starved prefill. Equal chunks share one MoE pass;
+                 # sparse prefill tiles skip unused KV cells in the larger step.
+                 "prompt_step": 1024,
                  "checkpoint_every": 32768, "checkpoint_rows": 2, "checkpoint_ram": 16384,
                  "expert_row_limit": 23, "expert_layout": "rotated", "bucket_prefill_kv": True,
                  "stable_prefill": False, "sort_expert_rows": True,
@@ -229,8 +228,7 @@ def arguments(argv=None):
         mode.add_argument(f"--{direction}-sync", dest=f"{direction}_async", action="store_false",
                           help=f"Wait for all slot-exchange copies on the server thread during {direction}")
     parser.add_argument("--prompt-step", type=int,
-                        help="Prompt tokens per step beside generation (tensor-4: 256, otherwise 1024, GLM's first read; "
-                             "0 removes the cap)")
+                        help="Prompt tokens per step beside generation (default: 1024; 0 removes the cap)")
     parser.add_argument("--prompt-chunk", type=int,
                         help="Prompt tokens per chunk passed to llama-server (default: 128)")
     parser.add_argument("--prompt-step-ms", type=int, metavar="MS",
@@ -273,7 +271,7 @@ def arguments(argv=None):
                           ("f32_few", True), ("moe_fuse", True), ("mmq_tma", True),
                           ("l2_persist", True), ("l2_expert_warm", True),
                           ("router_bake", True), ("moe_route_gate", True),
-                          ("ar_copy_capture", True), ("prompt_step", 256), ("prompt_chunk", 128)):
+                          ("ar_copy_capture", True), ("prompt_step", 1024), ("prompt_chunk", 128)):
         if getattr(args, key) is None:
             setattr(args, key, profile.get(key, fallback))
     if args.draft is None and args.model is None:
