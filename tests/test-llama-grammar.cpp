@@ -34,6 +34,17 @@ static void test_tool_grammar_masks() {
         pieces.push_back({std::string(1, char(c)), {c, 0}});
     }
 
+    for (const std::string bytes : {"ab", "ac", "ad", "ax", "ay", "aby",
+                                    "10", "1\"", "11\"", "2\"", "20", "20\"", "12", "21",
+                                    "tool_1", "tool_10", "tool_20", "tool_25"}) {
+        piece p{bytes, {}};
+        for (unsigned char c : bytes) {
+            p.code_points.push_back(c);
+        }
+        p.code_points.push_back(0);
+        pieces.push_back(std::move(p));
+    }
+
     std::vector<std::string> encoded;
     for (const auto & p : pieces) {
         std::string s;
@@ -110,11 +121,47 @@ static void test_tool_grammar_masks() {
         check_apply();
     };
 
+    auto verify_prefix_collisions = [&](llama_grammar * grammar,
+            const std::vector<std::pair<std::string, bool>> & checks) {
+        std::vector<llama_token_data> row;
+        for (const auto & check : checks) {
+            const auto it = std::find_if(pieces.begin(), pieces.end(), [&](const piece & p) { return p.bytes == check.first; });
+            assert(it != pieces.end());
+            row.push_back({llama_token(it - pieces.begin()), 0.0f, 0.0f});
+        }
+        llama_token_data_array cur_p{row.data(), row.size(), -1, false};
+        llama_grammar_apply_impl(*grammar, &cur_p);
+        for (size_t i = 0; i < row.size(); ++i) {
+            assert(row[i].logit == (checks[i].second ? 0.0f : -INFINITY));
+            if (row[i].logit != -INFINITY) {
+                auto copy = *grammar;
+                llama_grammar_accept_impl(copy, row[i].id);
+            }
+        }
+        verify(grammar);
+    };
+
     auto init = [&](const std::string & source, bool lazy = false) {
         auto * grammar = llama_grammar_init_impl(vocab, source.c_str(), "root", lazy, nullptr, 0, nullptr, 0);
         assert(grammar);
         return grammar;
     };
+
+    auto * grammar = init(R"(root ::= "ab" | "ac")");
+    verify_prefix_collisions(grammar, {{"a", true}, {"ab", true}, {"ac", true}, {"ad", false}});
+    llama_grammar_free_impl(grammar);
+
+    grammar = init(R"(root ::= A "x" | B "y"
+A ::= "a"
+B ::= "ab"
+)");
+    verify_prefix_collisions(grammar, {{"a", true}, {"ax", true}, {"ab", true}, {"aby", true}, {"ay", false}});
+    llama_grammar_free_impl(grammar);
+
+    grammar = init(R"(root ::= "1\"" | "10\"" | "11\"" | "2\"" | "20\"")");
+    verify_prefix_collisions(grammar, {{"1\"", true}, {"10", true}, {"11\"", true}, {"2\"", true},
+                                       {"20", true}, {"20\"", true}, {"12", false}, {"21", false}});
+    llama_grammar_free_impl(grammar);
 
     std::string source = "root ::= ";
     for (int i = 0; i < 25; ++i) {
@@ -138,11 +185,18 @@ static void test_tool_grammar_masks() {
         llama_grammar_free_impl(grammar);
     }
 
+    grammar = init(source);
+    for (unsigned char c : std::string("{\"name\":\"")) {
+        llama_grammar_accept_impl(*grammar, first_ascii + c - 1);
+    }
+    verify_prefix_collisions(grammar, {{"tool_1", true}, {"tool_10", true}, {"tool_20", true}, {"tool_25", false}});
+    llama_grammar_free_impl(grammar);
+
     auto * lazy = init(source, true);
     verify(lazy);
     llama_grammar_free_impl(lazy);
 
-    auto * grammar = init(R"(root ::= "\xe9" | [\U0001f600-\U0001f64f] | [\U0010ffff])");
+    grammar = init(R"(root ::= "\xe9" | [\U0001f600-\U0001f64f] | [\U0010ffff])");
     verify(grammar);
     llama_grammar_accept_impl(*grammar, 3);
     assert(grammar->partial_utf8.n_remain == 1);

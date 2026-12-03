@@ -1670,8 +1670,8 @@ namespace {
 class grammar_piece_matcher {
     struct group {
         const llama_grammar_element * pos;
-        const llama_grammar_element * after;
-        std::vector<const llama_grammar_stack *> stacks;
+        const llama_grammar_element * end;
+        std::vector<std::pair<const llama_grammar_stack *, const llama_grammar_element *>> stacks;
         bool expanded = false;
         llama_grammar_stacks next;
     };
@@ -1736,14 +1736,14 @@ class grammar_piece_matcher {
                 return a.type == b.type && a.value == b.value;
             };
             auto same = std::find_if(s.chars.begin(), s.chars.end(), [&](const group & g) {
-                return pos == g.pos || std::equal(pos, after, g.pos, g.after, eq);
+                return pos == g.pos || std::equal(pos, after, g.pos, g.end, eq);
             });
             if (same != s.chars.end()) {
-                same->stacks.push_back(&stack);
+                same->stacks.push_back({&stack, after});
                 continue;
             }
 
-            s.chars.push_back({pos, after, {&stack}, false, {}});
+            s.chars.push_back({pos, after, {{&stack, after}}, false, {}});
             for (auto * p = pos; p != after && p->type != LLAMA_GRETYPE_CHAR_ANY; ++p) {
                 const uint32_t lo = p->value;
                 uint32_t hi = lo;
@@ -1779,10 +1779,10 @@ class grammar_piece_matcher {
                 continue;
             }
             if (!g.expanded) {
-                for (const auto * stack : g.stacks) {
+                for (const auto & [stack, elem_after] : g.stacks) {
                     llama_grammar_stack after(stack->begin(), stack->end() - 1);
-                    if (!llama_grammar_is_end_of_sequence(g.after)) {
-                        after.push_back(g.after);
+                    if (!llama_grammar_is_end_of_sequence(elem_after)) {
+                        after.push_back(elem_after);
                     }
                     llama_grammar_advance_stack(*grammar.rules, after, g.next);
                 }
