@@ -61,6 +61,16 @@ LLAMA_API bool llama_set_mtp_graph_reuse(struct llama_context * ctx, int32_t n_m
 // False for any other sampler, and for a grammar that constrains (triggered, or not lazy).
 LLAMA_API bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl);
 
+// Token-ID bitset for built-in grammars. Returns false for other sampler types.
+LLAMA_API bool llama_sampler_grammar_allowed_mask(const struct llama_sampler * smpl, std::vector<uint64_t> & allowed);
+
+// Raw row draws with grammar masking. LLAMA_TOKEN_NULL leaves the draw to the candidate path.
+LLAMA_API llama_token llama_sampler_chain_sample_row_masked(
+        struct llama_sampler * chain, const float * logits, int32_t n_vocab, const uint64_t * allowed);
+LLAMA_API llama_token llama_sampler_chain_reject_row_masked(
+        struct llama_sampler * chain, const float * logits, int32_t n_vocab, const uint64_t * allowed,
+        llama_token draft, const llama_token_data * q, size_t n_q, double u_accept, double u_residual);
+
 // A temperature-zero greedy chain whose logit changes are one bias and one penalties sampler, before any filter: the
 // most token IDs it can change (distinct bias IDs plus the penalty window), or -1 for any other chain.
 LLAMA_API int32_t llama_sampler_chain_greedy_adjusted_max(const struct llama_sampler * chain);

@@ -6,6 +6,8 @@
 #include <vector>
 #include <memory>
 
+struct llama_vocab_grammar_cache;
+
 // pre-tokenization types
 enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_DEFAULT           = 0,
@@ -202,6 +204,7 @@ struct llama_vocab {
 
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
+    const llama_vocab_grammar_cache & grammar_cache() const;
 
     int32_t detokenize(
             const llama_token * tokens,
