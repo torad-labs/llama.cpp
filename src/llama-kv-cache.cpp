@@ -1295,6 +1295,11 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         apply_ubatch(sinfo_new, ubatch, false);
     }
 
+    if (success && res.size() > 1 && keeps_inkling_span()) {
+        // All ubatches in this placement use the span needed by the last one.
+        get_n_kv(res.back());
+    }
+
     GGML_ASSERT(!states.empty() || !success);
 
     // iterate backwards and restore the cells to their original state
@@ -3776,7 +3781,10 @@ struct llama_kv_delta_buf {
                     sl.uploaded = ggml_backend_event_new(dev);
                 }
             }
-            prewarm_cold(backend, std::max(need_bytes, LLAMA_UPLOAD_SLAB_MIN_BYTES));
+            // The resident tensor already bounds the common upload sizes. Keep at most 8 MiB of headroom per slot.
+            constexpr size_t headroom = 8 * 1024 * 1024;
+            const size_t initial = tensor ? std::min(ggml_nbytes(tensor), headroom) : LLAMA_UPLOAD_SLAB_MIN_BYTES;
+            prewarm_cold(backend, std::max(need_bytes, initial));
         } else if (need_bytes > fixed_class_bytes) {
             // Cold-boundary uniform growth: drain all slots before resizing.
             prewarm_cold(backend, need_bytes);
