@@ -6,7 +6,8 @@
 //   rel    the relative position bias added inside flash attention (ggml_flash_attn_ext_add_rel_pos) against the bias
 //          gathered for every cell and added to the mask (LLAMA_INKLING2_REL_POS_LEGACY=1)
 //   rel-packed   the same comparison with packed masks requested, including on the legacy path
-//   rel-bias-table   flash attention reads the bias weight and 16 features instead of a MUL_MAT result
+//   rel-bias-table   flash attention reads the bias weight and 16 features instead of a MUL_MAT result, against the
+//          padded table with the sinks shifted out (LLAMA_INKLING2_SHIFT_SINKS=1)
 //   group  with packed masks, a drafted step classed by its sequences, whose rows of a sequence read each cell once
 //          together on the decode kernel, against a dense step on the prefill kernel (LLAMA_INKLING2_REL_GROUP_LEGACY=1)
 //   decode-rows   with packed masks, decode steps of fewer than 8 rows, a long sequence's among them, reading only
@@ -123,6 +124,8 @@ struct feature {
 
 std::string rel_bias_table_kind(const ggml_tensor * t) {
     const auto is_bias_weight = [](const ggml_tensor * w) {
+        // the shifted-sink table reads the weight through a pad
+        w = w && w->op == GGML_OP_PAD ? w->src[0] : w;
         return w && strstr(w->name, ".attn_rel_bias.weight");
     };
     if (t->op == GGML_OP_MUL_MAT && is_bias_weight(t->src[0])) {
@@ -315,11 +318,11 @@ const std::map<std::string, feature> & features() {
                 params.attn_mask_bits = true;
                 // Keep the switch in effect through graph construction and decode, not only context init.
                 if (legacy) {
-                    setenv("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY", "1", 1);
+                    setenv("LLAMA_INKLING2_SHIFT_SINKS", "1", 1);
                 } else {
-                    unsetenv("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY");
+                    unsetenv("LLAMA_INKLING2_SHIFT_SINKS");
                 }
-            }, 1e-6, tolerance, [](gguf_context * gguf) {
+            }, tolerance, tolerance, [](gguf_context * gguf) {
                 served_heads(gguf);
                 gguf_set_val_u32(gguf, llama_arch_kv_name(LLM_ARCH_INKLING2, LLM_KV_ATTENTION_RELATIVE_LENGTH).c_str(), 16);
                 // The common fixture sets the global extent; sliding layers take theirs from the window.
@@ -372,11 +375,12 @@ const std::map<std::string, feature> & features() {
         {"far", {nullptr, {"attention by runs"}, runs_kind, kv_runs_on, tolerance, 0.0, served_heads}},
         {"far-q8_0", {nullptr, {"attention by runs"}, runs_kind, kv_runs_one_byte(GGML_TYPE_Q8_0), tolerance, 0.0, served_heads}},
         {"far-e4m3", {nullptr, {"attention by runs"}, runs_kind, kv_runs_one_byte(GGML_TYPE_F8_E4M3), tolerance, 0.0, served_heads}},
-        {"fixed-ring", {"LLAMA_INKLING2_SWA_RING_LEGACY", {"ring decode", "ring verify"}, [](const ggml_tensor * t) {
+        // the ring against a full-size sliding cache, which places cells as the global cache does and masks them
+        {"fixed-ring", {nullptr, {"ring decode", "ring verify"}, [](const ggml_tensor * t) {
             if (t->op != GGML_OP_FLASH_ATTN_EXT || t->src[3] || t->src[4] || !t->src[8] || !t->src[9]) { return ""; }
             return t->src[0]->ne[1] == 184 ? "ring verify" : t->src[0]->ne[1] == 1 ? "ring decode" : "";
-        }, [](llama_context_params & p, bool) {
-            p.swa_full = false;
+        }, [](llama_context_params & p, bool legacy) {
+            p.swa_full = legacy;
             p.n_rs_seq = 7;
             p.type_k_swa = p.type_v_swa = GGML_TYPE_Q8_0;
         }, tolerance, 0.0, [](gguf_context * g) {
@@ -1009,7 +1013,7 @@ int test_hot_roundtrip(size_t seed, ggml_backend_dev_t dev, const feature & f) {
 
 } // namespace
 
-// Compare mask-based attention, runs with a populated mask, and runs without the upload.
+// Compare mask-based attention against runs, which upload no mask.
 static int test_runs_mask_uploads(size_t seed, ggml_backend_dev_t dev) {
     constexpr int n_seq = 23, prefix = 96;
     const bool cpu = ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
@@ -1020,11 +1024,10 @@ static int test_runs_mask_uploads(size_t seed, ggml_backend_dev_t dev) {
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_EXTENT, 1024u);
     auto model = get_model(gguf.get(), nullptr, seed, 0.1f,
             cpu ? std::vector<ggml_backend_dev_t>{} : std::vector<ggml_backend_dev_t>{dev});
-    std::vector<float> outputs[3];
+    std::vector<float> outputs[2];
     bool ok = true;
-    for (int mode = 0; mode < 3; ++mode) {
+    for (int mode = 0; mode < 2; ++mode) {
         set_env("LLAMA_INKLING2_KV_RUNS", mode ? "1" : "0");
-        set_env("LLAMA_KV_RUNS_SKIP_MASK_LEGACY", mode == 1 ? "1" : "0");
         llama_context_params params = llama_context_default_params();
         params.kv_unified = params.attn_mask_bits = true;
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
@@ -1050,7 +1053,7 @@ static int test_runs_mask_uploads(size_t seed, ggml_backend_dev_t dev) {
             decode(ctx.get(), rows, outputs[mode]);
             for (auto * cache : caches) {
                 auto stats = cache->get_delta_stats().kq_mask;
-                bool skip = mode == 2 && !cpu && !ggml_env_switch("GGML_CUDA_FATTN_REL_RUNS_LEGACY");
+                bool skip = mode == 1 && !cpu && !ggml_env_switch("GGML_CUDA_FATTN_REL_RUNS_LEGACY");
                 fprintf(stderr, "mask-uploads mode=%d rows=%zu %s calls=%llu bytes=%llu\n", mode, rows.size(),
                         cache == caches[0] ? "global" : "swa", (unsigned long long) stats.calls, (unsigned long long) stats.bytes);
                 ok &= skip ? stats.calls == 0 && stats.bytes == 0 : stats.calls > 0 && stats.bytes > 0;
@@ -1059,11 +1062,9 @@ static int test_runs_mask_uploads(size_t seed, ggml_backend_dev_t dev) {
         }
     }
     set_env("LLAMA_INKLING2_KV_RUNS", nullptr);
-    set_env("LLAMA_KV_RUNS_SKIP_MASK_LEGACY", nullptr);
-    const double error = nmse(outputs[0], outputs[2]);
-    fprintf(stderr, "mask-uploads: %zu logits, skip vs populated exact=%d, vs mask NMSE=%g\n",
-            outputs[2].size(), outputs[1] == outputs[2], error);
-    return ok && !outputs[2].empty() && outputs[1] == outputs[2] && error <= tolerance ? 0 : 1;
+    const double error = nmse(outputs[0], outputs[1]);
+    fprintf(stderr, "mask-uploads: %zu logits, runs vs mask NMSE=%g\n", outputs[1].size(), error);
+    return ok && !outputs[1].empty() && error <= tolerance ? 0 : 1;
 }
 
 // A forked or restored sequence keeps the ring on the very next decode: the copies run in the cache update
@@ -1439,20 +1440,21 @@ int test_inkling_window(size_t seed, ggml_backend_dev_t dev) {
     return ok ? 0 : 1;
 }
 
-// Hold each product to float precision before subsequent quantized layers can amplify a rounding difference.
-static bool check_projection_products(ggml_backend_dev_t dev, const llama_layer & old, const llama_layer & packed) {
+// Hold each view's own product to its slice of the stacked product, to float precision, before subsequent quantized
+// layers can amplify a rounding difference.
+static bool check_projection_products(ggml_backend_dev_t dev, const llama_layer & packed) {
     ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
     if (!backend) { return false; }
-    const auto weights = old.attn_projections(), views = packed.attn_projections();
+    const auto views = packed.attn_projections();
     for (int n : {1, 23, 184, 256}) {
         ggml_context_ptr ctx(ggml_init({64*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true}));
         auto * g = ggml_new_graph(ctx.get());
-        auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, old.wq->ne[0], n);
+        auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, packed.wq->ne[0], n);
         std::map<ggml_tensor *, ggml_tensor *> parents;
         std::array<ggml_tensor *, 6> ref = {};
-        for (size_t i = 0; i < weights.size(); ++i) {
+        for (size_t i = 0; i < views.size(); ++i) {
             if (!views[i]->view_src) { continue; }
-            ref[i] = ggml_mul_mat(ctx.get(), weights[i], x);
+            ref[i] = ggml_mul_mat(ctx.get(), views[i], x);
             ggml_build_forward_expand(g, ref[i]);
         }
         for (auto * w : views) {
@@ -1489,8 +1491,11 @@ static bool check_projection_products(ggml_backend_dev_t dev, const llama_layer 
     return true;
 }
 
-// The reference loads the original matrices, independent of packed placement on each rank.
+// The reference loads the original matrices on the host, which never packs them.
 int test_inkling_stack(size_t seed, const std::vector<ggml_backend_dev_t> & devs) {
+    // The CPU quantizes a K-quant product's input to q8_K, CUDA to q8_1: 1.3e-4 to 2.5e-4 apart on Dec 2, 2026 (RTX 4090).
+    // A view on the wrong rows reads another weight entirely, orders of magnitude past this.
+    constexpr double host_bar = 1e-3;
     const auto check_pack = [&](const char * label, uint32_t n_embd, uint32_t n_head, uint32_t n_head_kv,
             bool f32_rel_sinks, ggml_type v_type) -> bool {
         constexpr uint32_t head_dim = 128;
@@ -1518,37 +1523,18 @@ int test_inkling_stack(size_t seed, const std::vector<ggml_backend_dev_t> & devs
                 gguf_add_tensor(gguf.get(), &t);
             }
         }
-        const auto load = [&] { return get_model(gguf.get(), nullptr, seed, 0.0f, devs,
-                devs.size() > 1 ? LLAMA_SPLIT_MODE_TENSOR : LLAMA_SPLIT_MODE_LAYER); };
-        set_env("LLAMA_INKLING2_STACK_PROJ_LEGACY", "1");
-        auto original = load();
-        set_env("LLAMA_INKLING2_STACK_PROJ_LEGACY", nullptr);
-        auto packed_model = load();
+        auto packed_model = get_model(gguf.get(), nullptr, seed, 0.0f, devs,
+                devs.size() > 1 ? LLAMA_SPLIT_MODE_TENSOR : LLAMA_SPLIT_MODE_LAYER);
+        auto host_model = get_model(gguf.get(), nullptr, seed, 0.0f, {});
 
-        // Compare the actual row bytes that old names resolve to, including TP placement and LoRA's fallback.
-        std::vector<uint8_t> a, b;
-        for (uint32_t il = 0; il < n_layer; ++il) {
-            const auto old = original->layers[il].attn_projections(), now = packed_model->layers[il].attn_projections();
-            for (size_t i = 0; i < old.size(); ++i) {
-                const size_t row = old[i]->nb[1];
-                const size_t chunk = std::max<size_t>(1, (1u << 18)/row)*row;
-                for (size_t off = 0, size = ggml_nbytes(old[i]); off < size; off += chunk) {
-                    const size_t n = std::min(chunk, size - off);
-                    a.resize(n); b.resize(n);
-                    ggml_backend_tensor_get(old[i], a.data(), off, n);
-                    ggml_backend_tensor_get(now[i], b.data(), off, n);
-                    if (a != b) { throw std::runtime_error(std::string("wrong stored rows for ") + now[i]->name); }
-                }
-            }
-        }
-
-        if (devs.size() == 1 && !check_projection_products(devs.front(), original->layers.front(), packed_model->layers.front())) {
+        if (devs.size() == 1 && !check_projection_products(devs.front(), packed_model->layers.front())) {
             return false;
         }
 
-        const auto run = [&](bool stack, bool group_legacy, bool proj_legacy, std::vector<float> & out, bool adapt = false) {
-            auto & model = stack ? packed_model : original;
-            set_env("LLAMA_INKLING2_STACK_PROJ_LEGACY", stack ? nullptr : "1");
+        // An eval callback turns stacking off: each projection is then read through its own view, as LoRA does.
+        const auto per_view = [](ggml_tensor *, bool, void *) { return false; };
+        const auto run = [&](llama_model & model, bool stack, bool group_legacy, bool proj_legacy, std::vector<float> & out,
+                bool adapt = false) {
             set_env("GGML_CUDA_MMQ_FEW_GROUP_LEGACY", group_legacy ? "1" : nullptr);
             set_env("LLAMA_INKLING2_PROJ_GROUP_LEGACY", proj_legacy ? "1" : nullptr);
             llama_context_params params = llama_context_default_params();
@@ -1557,17 +1543,19 @@ int test_inkling_stack(size_t seed, const std::vector<ggml_backend_dev_t> & devs
             params.kv_unified = true;
             params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
             params.n_threads = params.n_threads_batch = 4;
-            llama_context_ptr ctx(llama_init_from_model(model.get(), params));
+            if (!stack) { params.cb_eval = per_view; }
+            llama_context_ptr ctx(llama_init_from_model(&model, params));
             if (!ctx) { throw std::runtime_error("inkling2 stack: the context was not created"); }
-            llama_adapter_lora adapter(model.get());
+            llama_adapter_lora adapter(&model);
             if (adapt) {
-                const auto & l = model->layers.front();
+                const auto & l = model.layers.front();
                 adapter.alpha = 0;
                 adapter.ab_map.emplace(l.wq->name, llama_adapter_lora_weight(l.wq, l.wqkv_gate));
                 auto * ptr = &adapter;
                 float scale = 1.0f;
                 llama_set_adapters_lora(ctx.get(), &ptr, 1, &scale);
             }
+            const int want = stack && !adapt && !proj_legacy && &model == packed_model.get() ? int(n_layer)*2 : 0;
             int pos[23] = {};
             for (int n : {1, 23, 184, 256}) {
                 const int ns = n == 23 || n == 184 ? 23 : 1;
@@ -1578,7 +1566,7 @@ int test_inkling_stack(size_t seed, const std::vector<ggml_backend_dev_t> & devs
                     const auto * node = ggml_graph_node(gf, j);
                     products += node->op == GGML_OP_MUL_MAT && strstr(node->src[0]->name, ".attn_stack_");
                 }
-                if (products != (stack && !adapt ? int(n_layer)*2 : 0)) {
+                if (products != want) {
                     throw std::runtime_error("wrong stacked product count at " + std::to_string(n) + " rows: " + std::to_string(products));
                 }
                 std::vector<std::array<int32_t, 3>> rows;
@@ -1591,41 +1579,46 @@ int test_inkling_stack(size_t seed, const std::vector<ggml_backend_dev_t> & devs
             }
             set_env("GGML_CUDA_MMQ_FEW_GROUP_LEGACY", nullptr);
             set_env("LLAMA_INKLING2_PROJ_GROUP_LEGACY", nullptr);
-            set_env("LLAMA_INKLING2_STACK_PROJ_LEGACY", nullptr);
         };
-        std::vector<float> expected, legacy_order, actual, packed;
-        run(false, true,  false, expected);
-        run(false, false, true,  legacy_order);
-        run(false, false, false, actual);
-        run(true,  false, false, packed);
+        std::vector<float> expected, legacy_order, actual, packed, host;
+        run(*packed_model, false, true,  false, expected);
+        run(*packed_model, false, false, true,  legacy_order);
+        run(*packed_model, false, false, false, actual);
+        run(*packed_model, true,  false, false, packed);
+        run(*host_model,   true,  false, false, host);
         const bool ok_group = !expected.empty() && expected.size() == actual.size() &&
             memcmp(expected.data(), actual.data(), expected.size()*sizeof(float)) == 0;
         const bool ok_order = legacy_order.size() == actual.size() &&
             memcmp(legacy_order.data(), actual.data(), actual.size()*sizeof(float)) == 0;
-        double d = 0;
+        double d = 0, dh = 0;
         size_t start = 0;
-        const size_t nv = llama_vocab_n_tokens(llama_model_get_vocab(original.get()));
+        const size_t nv = llama_vocab_n_tokens(llama_model_get_vocab(packed_model.get()));
         for (size_t n : {1, 23, 184, 256}) {
             const auto end = start + n*nv;
-            if (end > actual.size() || end > packed.size()) { return false; }
-            const double error = nmse(std::vector<float>(actual.begin()+start, actual.begin()+end),
-                    std::vector<float>(packed.begin()+start, packed.begin()+end));
-            fprintf(stderr, "inkling2 stack [%s] %zu ranks %zu rows: NMSE %g\n", label, devs.size(), n, error);
-            if (!std::isfinite(error)) { return false; }
+            if (end > actual.size() || end > packed.size() || end > host.size()) { return false; }
+            const std::vector<float> p(packed.begin()+start, packed.begin()+end);
+            const double error = nmse(std::vector<float>(actual.begin()+start, actual.begin()+end), p);
+            const double error_host = nmse(std::vector<float>(host.begin()+start, host.begin()+end), p);
+            fprintf(stderr, "inkling2 stack [%s] %zu ranks %zu rows: NMSE %g, against the host %g\n", label, devs.size(), n,
+                    error, error_host);
+            if (!std::isfinite(error) || !std::isfinite(error_host)) { return false; }
             d = std::max(d, error);
+            dh = std::max(dh, error_host);
             start = end;
         }
         bool ok_lora = true;
         if (devs.size() == 1 && !f32_rel_sinks) {
-            std::vector<float> base, stacked;
-            run(false, false, false, base, true);
-            run(true, false, false, stacked, true);
-            ok_lora = base == stacked && base != actual;
+            std::vector<float> lora, lora_host;
+            run(*packed_model, true, false, false, lora, true);
+            run(*host_model, true, false, false, lora_host, true);
+            const double dl = lora.size() == lora_host.size() ? nmse(lora_host, lora) : INFINITY;
+            fprintf(stderr, "inkling2 stack [%s] LoRA by views against the host: NMSE %g\n", label, dl);
+            ok_lora = dl <= host_bar && lora != packed;
         }
-        // Compare the complete model per batch, ten times tighter than this fixture's cross-path logits bar.
-        const bool ok = ok_group && ok_order && ok_lora && d <= tolerance/10;
-        fprintf(stderr, "inkling2 stack [%s] on %zu device(s): %zu logits, group=%d order=%d packed NMSE %g\n",
-                label, devs.size(), expected.size(), ok_group, ok_order, d);
+        // Per view against stacked ten times tighter than this fixture's cross-path logits bar.
+        const bool ok = ok_group && ok_order && ok_lora && d <= tolerance/10 && dh <= host_bar;
+        fprintf(stderr, "inkling2 stack [%s] on %zu device(s): %zu logits, group=%d order=%d packed NMSE %g, host NMSE %g\n",
+                label, devs.size(), expected.size(), ok_group, ok_order, d, dh);
         return ok;
     };
 

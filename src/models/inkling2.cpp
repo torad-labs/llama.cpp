@@ -827,7 +827,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
     loop_diag_kv.clear();
     fused_rel    = cparams.flash_attn && cparams.fused_rel_pos;
     direct_sinks = fused_rel && !ggml_env_switch("LLAMA_INKLING2_SHIFT_SINKS");
-    inline_bias  = direct_sinks && hparams.n_relative == 16 && !ggml_env_switch("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY");
+    inline_bias  = direct_sinks && hparams.n_relative == 16;
     // The unfused graph adds the relative bias to a dense mask before attention.
     auto * inp = build_inp_mem_hybrid_iswa(fused_rel);
     attn      = inp->get_attn();
@@ -906,9 +906,7 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs(const llm_graph_params &
                 inp->needs_mask[1] = false;
             }
         } else if (rel->classify_runs(params, i)) {
-            if (!ggml_env_switch("LLAMA_KV_RUNS_SKIP_MASK_LEGACY")) {
-                inp->needs_mask[i].reset();
-            }
+            inp->needs_mask[i].reset();
             const int64_t n_entries = rel->runs_max[i] + 2;
             const int64_t cap_rows_p1 = cparams.rel_query_group ? 257 : 65;
             ggml_tensor * base_runs = n_stream == 1 && cparams.n_seq_devices == 1 && !rel->cache[i]->is_full() ?
@@ -1006,8 +1004,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     const bool proj_group_legacy = ggml_env_switch("LLAMA_INKLING2_PROJ_GROUP_LEGACY");
     const auto weights = l.attn_projections();
     std::array<ggml_tensor *, 6> products = {};
-    const bool stack = !proj_group_legacy && !ggml_env_switch("LLAMA_INKLING2_STACK_PROJ_LEGACY") &&
-        loras->empty() && !cparams.cb_eval && !messages;
+    const bool stack = !proj_group_legacy && loras->empty() && !cparams.cb_eval && !messages;
     const auto & stacks = static_cast<const llama_model_inkling2 &>(model).attn_stacks;
     if (stack && !stacks.empty()) {
         for (const auto & group : stacks[il]) {

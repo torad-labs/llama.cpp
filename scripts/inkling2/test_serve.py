@@ -18,15 +18,16 @@ HOST_ROUTE = {"GGML_CUDA_ALLREDUCE": "internal", "GGML_CUDA_AR_LL_MAX_BYTES": "0
               "GGML_CUDA_AR_GATHER_HOST_SLICES": "0"}
 ENV = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0,1,2,3", "LLAMA_KV_SEQ_CELLS": "262144",
        "LD_LIBRARY_PATH": str(serve.ROOT / "build/bin"), **HOST_ROUTE}
+# The q8 reduction wire, prompt shapes and 64 kept graphs (78 meta captures) are the engine's own Inkling 2 defaults
+# (common/common.cpp), so the plan does not repeat them
 TENSOR4_ENV = {**ENV, "LLAMA_KV_SEQ_CELLS": "294912",
-               "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated",
-               "GGML_CUDA_AR_WIRE_Q8": "1", "GGML_CUDA_AR_GATHER_Q8": "1",
-               "LLAMA_PROMPT_SHAPES": "1", "LLAMA_CHECKPOINT_RAM_MIB": "16384",
-               "LLAMA_GRAPH_SLOTS": "64", "GGML_META_CAPTURE_GRAPHS": "78"}
+               "LLAMA_INKLING2_EXPERT_LAYOUT": "rotated", "LLAMA_CHECKPOINT_RAM_MIB": "16384"}
+ENGINE_DEFAULTS = ("GGML_CUDA_AR_WIRE_Q8", "GGML_CUDA_AR_GATHER_Q8", "LLAMA_PROMPT_SHAPES", "LLAMA_GRAPH_SLOTS",
+                   "GGML_META_CAPTURE_GRAPHS")
 
 
 def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="256",
-           ubatch="2048", draft=None, draft_sampling="greedy"):
+           ubatch="2048", draft=None, draft_sampling="probabilistic"):
     argv = [SERVER, "-m", str(PACKS / (pack + ".gguf")), "--mmproj", projector,
             "-ngl", "99", "-sm", "tensor", "-ts", "1,1,1,1", "--jinja", "-fa", "on", "--poll", "0",
             "--cache-type-k", kv, "--cache-type-v", kv,
@@ -65,7 +66,7 @@ class ProfilePlanTest(unittest.TestCase):
             self.assertEqual((auto, auto_env), plan("--packs", root, "--draft"))
             for flag, value in {
                 "--spec-type": "draft-dspark", "--spec-draft-model": str(draft),
-                "--spec-draft-n-max": "7", "--spec-draft-sampling": "greedy",
+                "--spec-draft-n-max": "7", "--spec-draft-sampling": "probabilistic",
                 "--spec-draft-device": "CUDA0,CUDA1,CUDA2,CUDA3", "--spec-draft-type-k": "q8_0",
                 "--spec-draft-split-mode": "tensor",
                 "--cache-type-k": "q4_0", "--cache-type-k-swa": "q8_0", "-c": "6029312", "-ub": "2048",
@@ -75,8 +76,8 @@ class ProfilePlanTest(unittest.TestCase):
             self.assertNotIn("LLAMA_INKLING2_KV_MIXED", auto_env)
             self.assertNotIn("LLAMA_DSPARK_TRIM_BLOCK", auto_env)
             self.assertEqual(plan("--packs", root, "--draft", "--no-dspark-trim-block")[1]["LLAMA_DSPARK_TRIM_BLOCK"], "0")
-            prob, _ = plan("--packs", root, "--draft", "--draft-sampling", "probabilistic")
-            self.assertEqual(prob[prob.index("--spec-draft-sampling") + 1], "probabilistic")
+            greedy, _ = plan("--packs", root, "--draft", "--draft-sampling", "greedy")
+            self.assertEqual(greedy[greedy.index("--spec-draft-sampling") + 1], "greedy")
             override, _ = plan("--packs", root, "--draft", "--ubatch-size", "512")
             self.assertEqual(override[override.index("-ub") + 1], "512")
             self.assertEqual(override[override.index("--spec-draft-ubatch") + 1], "256")
@@ -137,16 +138,17 @@ class ProfilePlanTest(unittest.TestCase):
         argv, env = plan("--profile", "tensor-4")
         self.assertNotIn("GGML_CUDA_FATTN_REL_QUERY_FIRST", env)
         self.assertNotIn("LLAMA_INKLING2_COMPACT_GREEDY", env)
+        for key in ENGINE_DEFAULTS:
+            self.assertNotIn(key, env)
         self.assertEqual((argv, env), plan())
 
     def test_tensor_4_can_select_plain_engine_or_bf16_wire(self):
         profile = ("--profile", "tensor-4")
         _, engine = plan(*profile, "--reduction-route", "engine")
-        self.assertEqual({key for key in engine if key.startswith("GGML_CUDA")},
-                         {"GGML_CUDA_AR_WIRE_Q8", "GGML_CUDA_AR_GATHER_Q8"})
+        self.assertEqual({key for key in engine if key.startswith("GGML_CUDA")}, set())
         _, q8 = plan(*profile)
-        self.assertEqual(q8["GGML_CUDA_AR_WIRE_Q8"], "1")
-        self.assertEqual(q8["GGML_CUDA_AR_GATHER_Q8"], "1")
+        self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", q8)
+        self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", q8)
         self.assertNotIn("GGML_CUDA_AR_HOST_OWNER_ROWS", q8)
         _, bf16 = plan(*profile, "--reduction-wire", "bf16")
         self.assertEqual(bf16["GGML_CUDA_AR_WIRE_Q8"], "0")
@@ -309,7 +311,10 @@ class OptionTest(unittest.TestCase):
 
     def test_graph_retention(self):
         env = plan()[1]
-        self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
+        self.assertNotIn("LLAMA_GRAPH_SLOTS", env)
+        self.assertNotIn("GGML_META_CAPTURE_GRAPHS", env)
+        env = plan("--checkpoint-rows", "0")[1]
+        self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "76"))
 
     def test_saved_graph_counts_win_over_the_profile(self):
         with tempfile.TemporaryDirectory() as root:
@@ -333,7 +338,7 @@ class OptionTest(unittest.TestCase):
             self.assertEqual(cli_argv[cli_argv.index("-ub") + 1], "1024")
             tuned.write_text("{}")
             env = plan("--tuned", str(tuned))[1]
-            self.assertEqual((env["LLAMA_GRAPH_SLOTS"], env["GGML_META_CAPTURE_GRAPHS"]), ("64", "78"))
+            self.assertEqual((env.get("LLAMA_GRAPH_SLOTS"), env.get("GGML_META_CAPTURE_GRAPHS")), (None, None))
 
     def test_saved_graph_counts_resolve_once(self):
         def counts(env):
@@ -354,14 +359,15 @@ class OptionTest(unittest.TestCase):
             off = plan("--tuned", str(tuned))[1]
             self.assertEqual(off, plan("--keep-graphs", "0")[1])
             self.assertEqual((counts(off), off["LLAMA_GRAPH_ANY_SEQS"]), (("3", "4"), "0"))
+            # a bad saved count leaves the profile's 64 and 78, the engine's own
             for bad in ("-1", "x"):
                 tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
                 with mock.patch("sys.stderr"):
-                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), (None, None))
             for bad in (-0.5, "-0.5", 2.0, True):
                 tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": bad}}))
                 with mock.patch("sys.stderr"):
-                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("64", "78"))
+                    self.assertEqual(counts(plan("--tuned", str(tuned))[1]), (None, None))
             tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": 1024}}))
             self.assertEqual(counts(plan("--tuned", str(tuned))[1]), ("1024", "1024"))
             tuned.write_text(json.dumps({"tensor-4": {"LLAMA_GRAPH_SLOTS": "1000", "GGML_META_CAPTURE_GRAPHS": "2000"}}))
@@ -387,7 +393,7 @@ class OptionTest(unittest.TestCase):
 
     def test_prompt_shapes_and_quantized_kv_knobs(self):
         env = plan("--prompt-shapes", "8", "--prompt-shape-rows", "256")[1]
-        self.assertEqual(env["LLAMA_PROMPT_SHAPES"], "1")
+        self.assertNotIn("LLAMA_PROMPT_SHAPES", env)
         self.assertEqual(env["LLAMA_PROMPT_SHAPE_SMALL"], "8")
         self.assertEqual(env["LLAMA_PROMPT_SHAPE_ROWS"], "256")
         self.assertEqual(plan("--prompt-shape-rows", "512")[1]["LLAMA_PROMPT_SHAPE_ROWS"], "512")
@@ -421,7 +427,7 @@ class OptionTest(unittest.TestCase):
 
     def test_prompt_shapes_default_on_and_both_overrides(self):
         default = plan()[1]
-        self.assertEqual(default["LLAMA_PROMPT_SHAPES"], "1")
+        self.assertNotIn("LLAMA_PROMPT_SHAPES", default)
         self.assertNotIn("LLAMA_PROMPT_SHAPE_SMALL", default)
         self.assertNotIn("LLAMA_PROMPT_SHAPE_ROWS", default)
         self.assertEqual(plan("--prompt-shapes", "32")[1], default)
@@ -487,8 +493,8 @@ class OptionTest(unittest.TestCase):
 
     def test_reduction_wire_and_route(self):
         env = plan()[1]
-        self.assertEqual(env["GGML_CUDA_AR_WIRE_Q8"], "1")
-        self.assertEqual(env["GGML_CUDA_AR_GATHER_Q8"], "1")
+        self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", env)
+        self.assertNotIn("GGML_CUDA_AR_GATHER_Q8", env)
         self.assertEqual(plan("--reduction-route", "host")[1], TENSOR4_ENV)
         self.assertEqual(plan("--reduction-route", "host-sliced")[1], {**TENSOR4_ENV, "GGML_CUDA_AR_GATHER_HOST_SLICES": "1"})
         env = plan("--reduction-route", "engine")[1]
@@ -515,7 +521,8 @@ class OptionTest(unittest.TestCase):
             self.assertEqual(kept["LLAMA_INKLING2_KV_MIXED"], "0")
             self.assertEqual(kept["LLAMA_STATE_SAVE_ASYNC"], "0")
             self.assertEqual(kept["LLAMA_STATE_RESTORE_ASYNC"], "0")
-            self.assertEqual(kept["LLAMA_PROMPT_SHAPES"], "1")
+            self.assertNotIn("LLAMA_PROMPT_SHAPES", kept)
+            self.assertNotIn("GGML_CUDA_AR_WIRE_Q8", kept)
             self.assertEqual(kept["LLAMA_CHECKPOINT_RAM_MIB"], "16384")
             # explicit CLI flags override saved tuning
             cleared = plan("--tuned", str(tuned), "--reduction-wire", "bf16", "--host-owner-rows",

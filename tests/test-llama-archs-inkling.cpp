@@ -837,7 +837,6 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
     }
     record expected, actual;
     {
-        if (bias_table) { set_env("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY", "1"); }
         auto ctx = make_context(one.get(), it->second.shape, banks ? &expected : nullptr);
         it->second.run(ctx.get(), expected);
     }
@@ -846,7 +845,6 @@ int test_inkling_split(const std::string & name, size_t seed, const std::vector<
             set_env("LLAMA_RS_FIXED_ROWS", "1");
             set_env("LLAMA_GRAPH_ANY_SEQS", "1");
         }
-        if (bias_table) { set_env("LLAMA_INKLING2_REL_BIAS_TABLE_LEGACY", "0"); }
         auto ctx = make_context(split.get(), it->second.shape, banks ? &actual : nullptr);
         it->second.run(ctx.get(), actual);
         if (name == "state") {

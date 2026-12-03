@@ -535,14 +535,16 @@ static void test(void) {
         assert(dspark_plain.speculative.draft.n_max == 3);
         assert(dspark_plain.speculative.draft.n_min == 0);
         assert(dspark_plain.speculative.draft.n_ubatch == 0);
+        assert(!dspark_plain.speculative.draft.probabilistic);
 
         common_params dspark_explicit;
         argv = {"binary_name", "--spec-type", "draft-dspark", "-md", inkling_own_path.c_str(),
-                "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-ubatch", "128"};
+                "--spec-draft-n-max", "3", "--spec-draft-n-min", "0", "--spec-draft-ubatch", "128", "--spec-draft-sampling", "greedy"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), dspark_explicit, LLAMA_EXAMPLE_SERVER));
         assert(dspark_explicit.speculative.draft.n_max == 3);
         assert(dspark_explicit.speculative.draft.n_min == 0);
         assert(dspark_explicit.speculative.draft.n_ubatch == 128);
+        assert(!dspark_explicit.speculative.draft.probabilistic);
 
         common_params dspark_inferred;
         argv = {"binary_name", "-md", inkling_own_path.c_str()};
@@ -550,6 +552,7 @@ static void test(void) {
         assert(dspark_inferred.speculative.draft.n_max == 7);
         assert(dspark_inferred.speculative.draft.n_min == 1);
         assert(dspark_inferred.speculative.draft.n_ubatch == 256);
+        assert(dspark_inferred.speculative.draft.probabilistic);
 
         common_params dspark_borrowed_inferred;
         argv = {"binary_name", "-md", inkling_borrowed_path.c_str()};

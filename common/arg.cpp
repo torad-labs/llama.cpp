@@ -467,6 +467,27 @@ static std::vector<common_download_task> build_url_tasks(const common_params_mod
     return tasks;
 }
 
+// The Inkling 2 DSpark draft's serving defaults, where the command line leaves them
+static void common_params_apply_inkling2_dspark_defaults(common_params & params) {
+    auto & draft = params.speculative.draft;
+    if (!common_speculative_is_inkling2_dspark_gguf(draft.mparams.path)) {
+        return;
+    }
+    if (!draft.n_max_explicit) {
+        draft.n_max = 7;
+    }
+    if (!draft.n_min_explicit) {
+        draft.n_min = 1;
+    }
+    if (!draft.n_ubatch_explicit && draft.n_ubatch == 0) {
+        draft.n_ubatch = 256;
+    }
+    // rejection keeps the target's distribution and is greedy at temperature 0; it reads the draft's output candidates
+    if (!draft.probabilistic_explicit) {
+        draft.probabilistic = draft.backend_sampling && !common_output_candidates_legacy();
+    }
+}
+
 void common_models_handler_apply(common_models_handler & handler, common_params & params, common_download_callback * callback) {
     std::vector<common_download_task> tasks;
 
@@ -728,17 +749,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
         }
     }
 
-    if (common_speculative_is_inkling2_dspark_gguf(params.speculative.draft.mparams.path)) {
-        if (!params.speculative.draft.n_max_explicit) {
-            params.speculative.draft.n_max = 7;
-        }
-        if (!params.speculative.draft.n_min_explicit) {
-            params.speculative.draft.n_min = 1;
-        }
-        if (!params.speculative.draft.n_ubatch_explicit && params.speculative.draft.n_ubatch == 0) {
-            params.speculative.draft.n_ubatch = 256;
-        }
-    }
+    common_params_apply_inkling2_dspark_defaults(params);
 }
 
 //
@@ -1303,17 +1314,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             exit(0);
         }
         params.lr.init();
-        if (common_speculative_is_inkling2_dspark_gguf(params.speculative.draft.mparams.path)) {
-            if (!params.speculative.draft.n_max_explicit) {
-                params.speculative.draft.n_max = 7;
-            }
-            if (!params.speculative.draft.n_min_explicit) {
-                params.speculative.draft.n_min = 1;
-            }
-            if (!params.speculative.draft.n_ubatch_explicit && params.speculative.draft.n_ubatch == 0) {
-                params.speculative.draft.n_ubatch = 256;
-            }
-        }
+        common_params_apply_inkling2_dspark_defaults(params);
         if (ex == LLAMA_EXAMPLE_SERVER) {
             // A remote preset may still turn this process into a router. Only model processes apply kernel defaults.
             if (!params.glm53_profile.empty()) { common_glm53_profile_resolve(params.glm53_profile); }
@@ -4630,9 +4631,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-sampling"}, "{greedy,probabilistic}",
         string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
-                      "the target verify by rejection sampling (default: %s)",
+                      "the target verify by rejection sampling (default: %s; probabilistic for an Inkling 2 DSpark draft)",
                       params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
         [](common_params & params, const std::string & value) {
+            params.speculative.draft.probabilistic_explicit = true;
             if (value == "greedy") {
                 params.speculative.draft.probabilistic = false;
             } else if (value == "probabilistic") {

@@ -79,7 +79,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             hparams.n_swa == 1024 && hparams.n_relative_extent == hparams.n_swa && model.n_seq_devices() == 1 &&
             kt == vt && (kt == GGML_TYPE_F16 || kt == GGML_TYPE_Q8_0 || kt == GGML_TYPE_F8_E4M3 || kt == GGML_TYPE_Q4_0) &&
             stride*n_seq_max <= std::min<uint32_t>(size_base, INT32_MAX - 255) &&
-            !ggml_env_switch("LLAMA_INKLING2_SWA_RING_LEGACY") && !ggml_env_switch("LLAMA_INKLING2_REL_POS_LEGACY") &&
+            !ggml_env_switch("LLAMA_INKLING2_REL_POS_LEGACY") &&
             !ggml_env_switch("LLAMA_INKLING2_SHIFT_SINKS") && !ggml_env_switch("LLAMA_KV_ROWS");
     for (uint32_t il = 0; ring && il < hparams.n_layer(); ++il) {
         if (!filter_swa(il)) { continue; }
