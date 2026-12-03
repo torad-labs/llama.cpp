@@ -59,13 +59,12 @@ paths generic so every model and backend fits; this fork does not owe that.
   for 22 minutes under memory pressure; the same case in chunks of about 16M values peaks near its quantized
   size, about 2.3 GB.
 
-## Models allowed for kernel work (Marcos, 2026-11-24)
+## Models allowed for kernel work (Marcos, 2026-11-24; updated 2026-12-03)
 
 Only these models are allowed to build, debug, or review kernel work (CUDA, PTX, TMA, attention, MoE, quantize, allreduce, backend ops):
 
 - Gemini: Carbon (`claude-antigravity--gem-4-carbon`), Neon (`claude-antigravity--gem-4-neon`) - use Neon for difficult kernel tasks
 - GPT: Astra 6.2 (`claude-oai--6.2-astra`) or Sol 6.2 (`claude-oai--6.2-sol`)
-- Claude: Opus 5.5 (`claude-opus-5-5`)
 - Muse: Muse Wonder Full 1.0 (`claude-muse--muse-wonder-full-1.0`)
 
-NO OTHER MODEL IS EVER ALLOWED TO WORK ON KERNELS (never Fable 5.2, never Grok 4.7, never Sonnet/Haiku/Flash/etc.).
+NO OTHER MODEL IS EVER ALLOWED TO WORK ON KERNELS (never any Claude model including Opus 5.5, never Fable 5.2, never Grok 4.7, never Sonnet/Haiku/Flash/etc.).
