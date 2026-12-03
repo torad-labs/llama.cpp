@@ -681,6 +681,11 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    // An empty unified pool no longer needs the previous read span.
+    if (keep_span && v_cells[0].get_used() == 0) {
+        n_kv_bucket = 0;
+    }
+
     return true;
 }
 

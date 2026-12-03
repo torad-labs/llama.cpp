@@ -1894,8 +1894,8 @@ std::optional<graph_miss_reason> llm_graph_input_mem_hybrid_iswa::reuse_error(co
         if (!(inp_attn->self_hot_v_idxs->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
 
-    if (inp_attn->self_attn_mask.raw->buffer && needs_mask[0].value_or(true)) {
-        check(kq_mask_error(inp_attn->self_attn_mask.raw, attn_ctx->get_base(), params.ubatch, params.cparams, false));
+    if (auto * raw = inp_attn->self_attn_mask.raw; raw && raw->buffer && needs_mask[0].value_or(true)) {
+        check(kq_mask_error(raw, attn_ctx->get_base(), params.ubatch, params.cparams, false));
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1903,8 +1903,8 @@ std::optional<graph_miss_reason> llm_graph_input_mem_hybrid_iswa::reuse_error(co
         if (!(inp_attn->self_k_idxs_swa->ne[0] == params.ubatch.n_tokens)) { check(graph_miss_reason::kv_indices); }
     }
 
-    if (inp_attn->self_attn_mask_swa.raw->buffer && needs_mask[1].value_or(true)) {
-        check(kq_mask_error(inp_attn->self_attn_mask_swa.raw, attn_ctx->get_swa(), params.ubatch, params.cparams, true));
+    if (auto * raw = inp_attn->self_attn_mask_swa.raw; raw && raw->buffer && needs_mask[1].value_or(true)) {
+        check(kq_mask_error(raw, attn_ctx->get_swa(), params.ubatch, params.cparams, true));
     }
 
     check(inp_rs->reuse_error_rs(mctx->get_recr(), params));

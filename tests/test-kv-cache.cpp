@@ -464,8 +464,7 @@ int main() {
 
             GGML_ASSERT(kv.seq_rm(0, -1, -1));
             place(0, 2047);
-            // Retire the sequences, not the high-water span of the retained graphs.
-            GGML_ASSERT(kv.get_n_kv(slot) == size);
+            GGML_ASSERT(kv.get_n_kv(slot) == 65536);
 
             place(1, 65536);
             GGML_ASSERT(kv.get_n_kv(slot) == size);
