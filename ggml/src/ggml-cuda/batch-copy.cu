@@ -636,36 +636,24 @@ bool ggml_cuda_set_tensor_n_async(ggml_backend_cuda_context & ctx,
             CUDA_CHECK(cudaEventSynchronize(st.event));
             st.recorded = false;
         }
-        if (st.cap < total_bytes) {
-            const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(st.cap * 2, 256 * 1024)));
-            unsigned char * new_host = nullptr;
-            if (cudaMallocHost((void **) &new_host, new_cap) != cudaSuccess) {
+        // Each chunk has a fixed ceiling. Allocate once per active slot and share the device buffer.
+        if (st.host == nullptr) {
+            if (cudaMallocHost((void **) &st.host, max_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
                 stage.failed = true;
                 stage_broken = true;
                 return;
             }
-            if (st.host != nullptr) {
-                CUDA_CHECK(cudaFreeHost(st.host));
-            }
-            st.host = new_host;
-            st.cap = new_cap;
+            st.cap = max_bytes;
         }
-        if (stage.dev_cap < total_bytes) {
-            const size_t new_cap = std::min(max_bytes, std::max<size_t>(total_bytes, std::max<size_t>(stage.dev_cap * 2, 256 * 1024)));
-            unsigned char * new_dev = nullptr;
-            if (cudaMalloc((void **) &new_dev, new_cap) != cudaSuccess) {
+        if (stage.dev_buf == nullptr) {
+            if (cudaMalloc((void **) &stage.dev_buf, max_bytes) != cudaSuccess) {
                 (void) cudaGetLastError();
                 stage.failed = true;
                 stage_broken = true;
                 return;
             }
-            if (stage.dev_buf != nullptr) {
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                CUDA_CHECK(cudaFree(stage.dev_buf));
-            }
-            stage.dev_buf = new_dev;
-            stage.dev_cap = new_cap;
+            stage.dev_cap = max_bytes;
         }
 
         auto * descs = (ggml_cuda_batch_copy_descriptor *) st.host;

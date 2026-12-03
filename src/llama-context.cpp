@@ -22,6 +22,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -4770,29 +4771,88 @@ int llama_context::decode_impl(const llama_batch_ext & batch_inp, uint64_t trace
     // handle any pending shifts/copies
     memory_update(false);
 
+    auto * hybrid = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get());
+    auto * kv = hybrid ? hybrid->get_mem_attn() : dynamic_cast<llama_kv_cache_iswa *>(memory.get());
+    uint32_t block = 0;
+    if (!chunk_feed && !graph_reuse_disable && graph_slots_max > 0 && graph_any_seqs && cparams.n_seq_devices == 1 &&
+            kv && kv->get_base()->keeps_inkling_span() && n_tokens_all <= cparams.n_ubatch && !output_all &&
+            !has_samplers && n_outputs_all > 0 &&
+            (hybrid ? cparams.causal_attn && cparams.n_rs_seq > 0 && hybrid->get_mem_recr()->is_fixed_rows() &&
+                      n_outputs_all == n_tokens_all
+                    : llama_model_is_inkling_draft(model) && !has_embd_row && !balloc->get_batch().embd)) {
+        const auto & batch = balloc->get_batch();
+        while (block < n_tokens_all && batch.n_seq_id[block] == 1 && batch.seq_id[block][0] == batch.seq_id[0][0]) {
+            ++block;
+        }
+        if (block == 0 || n_tokens_all % block != 0 ||
+                (hybrid && block != 1 && block != cparams.n_rs_seq + 1) ||
+                (!hybrid && block > hparams.dflash_block_size) ||
+                n_tokens_all / block >= cparams.n_seq_max || n_tokens_all / block <= 4 ||
+                (n_tokens_all / block) % 4 == 0) {
+            block = 0;
+        }
+        // Only split complete disjoint blocks with the same output layout. Never create dummy KV or state rows.
+        std::bitset<LLAMA_MAX_SEQ> seen;
+        for (uint32_t i = 0; block != 0 && i < n_tokens_all; ++i) {
+            if (batch.n_seq_id[i] != 1) {
+                block = 0;
+                break;
+            }
+            const auto seq = batch.seq_id[i][0];
+            if (batch.seq_id[i - i % block][0] != seq ||
+                    batch.logits[i] != batch.logits[i % block] || (i % block == 0 && seen.test(seq))) {
+                block = 0;
+                break;
+            }
+            seen.set(seq);
+        }
+    }
+
     const auto init_batch = [&]() -> llama_memory_context_ptr {
-        if (!chunk_feed) {
+        if (!chunk_feed && block == 0) {
             return memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
         }
 
-        // Like prompt shapes, use powers of two up to the prompt cap, but keep even the small tail shaped.
-        // This feed only writes K/V and nextn rows, so it can split across sequence boundaries in batch order.
-        auto * kv = static_cast<llama_kv_cache_iswa *>(memory.get());
         balloc->split_reset();
         std::vector<llama_ubatch> ubatches;
-        for (uint32_t rows = graph_prompt_shape_max; balloc->get_n_used() < n_tokens_all; ) {
-            const uint32_t limit = std::min(cparams.n_ubatch, n_tokens_all - balloc->get_n_used());
-            while (rows > limit) {
-                rows /= 2;
+        if (chunk_feed) {
+            // The feed only writes K/V and nextn rows. Its buckets can split sequence blocks.
+            for (uint32_t rows = graph_prompt_shape_max; balloc->get_n_used() < n_tokens_all; ) {
+                const uint32_t limit = std::min(cparams.n_ubatch, n_tokens_all - balloc->get_n_used());
+                while (rows > limit) {
+                    rows /= 2;
+                }
+                ubatches.push_back(balloc->split_simple(rows));
             }
-            ubatches.push_back(balloc->split_simple(rows));
+        } else {
+            // Keep full concurrency intact. During a drain, use a multiple of four and one short tail.
+            const uint32_t tail = ((n_tokens_all / block) % 4) * block;
+            const auto split = [&](uint32_t rows) {
+                auto ubatch = balloc->split_simple(rows);
+                if (hybrid) {
+                    // These rows were validated as whole equal blocks, including the rollback tail.
+                    ubatch.b_equal_seqs = true;
+                    ubatch.n_seqs = ubatch.n_seqs_unq;
+                    ubatch.n_seq_tokens = block;
+                }
+                return ubatch;
+            };
+            ubatches.push_back(split(n_tokens_all - tail));
+            ubatches.push_back(split(tail));
+        }
+
+        if (hybrid && !hybrid->get_mem_recr()->prepare(ubatches)) {
+            return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
 
         auto base = kv->get_base()->prepare(ubatches);
-        if (base.empty()) {
-            return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        auto swa = base.empty() ? decltype(base){} : kv->get_swa()->prepare(ubatches);
+        if (hybrid) {
+            if (swa.empty()) {
+                return std::make_unique<llama_memory_hybrid_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+            }
+            return std::make_unique<llama_memory_hybrid_iswa_context>(hybrid, std::move(base), std::move(swa), std::move(ubatches));
         }
-        auto swa = kv->get_swa()->prepare(ubatches);
         if (swa.empty()) {
             return std::make_unique<llama_kv_cache_iswa_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
         }
