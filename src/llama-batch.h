@@ -284,9 +284,8 @@ private:
     // helper flag to quickly determine if there are any coupled sequences in the batch
     bool has_cpl = false;
 
-    // LLAMA_PROMPT_SHAPES=1, read when the allocator is made: a split_equal that is not sequential reads prompt rows
-    // apart from reply rows, and each prompt in ubatches of its own, of a few sizes, while no more than
-    // prompt_shape_sets sequence sets bring one (LLAMA_PROMPT_SHAPE_SETS, 2 when unset; see split_equal)
+    // LLAMA_PROMPT_SHAPES separates prompts from replies. Up to prompt_shape_sets prompts use fixed shapes
+    // unless their aligned rows and output layouts fit one ubatch together.
     bool     prompt_shapes     = false;
     uint32_t prompt_shape_max  = 0;
     uint32_t prompt_shape_small = LLAMA_PROMPT_SHAPE_SMALL;

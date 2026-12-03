@@ -26,7 +26,7 @@ ENGINE_DEFAULTS = ("GGML_CUDA_AR_WIRE_Q8", "GGML_CUDA_AR_GATHER_Q8", "LLAMA_PROM
                    "GGML_META_CAPTURE_GRAPHS")
 
 
-def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="256",
+def pinned(pack, kv, context, cache_ram="32768", projector=MMPROJ, swa_kv="q8_0", prompt_step="1024",
            ubatch="2048", draft=None, draft_sampling="probabilistic"):
     argv = [SERVER, "-m", str(PACKS / (pack + ".gguf")), "--mmproj", projector,
             "-ngl", "99", "-sm", "tensor", "-ts", "1,1,1,1", "--jinja", "-fa", "on", "--poll", "0",
@@ -282,12 +282,11 @@ class OptionTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--prompt-chunk") + 1], "128")
         self.assertNotIn("--prompt-step-ms", plan()[0])
 
-    def test_tensor_4_prompt_step_matches_the_prompt_shape(self):
-        # beside decode, prompt rows match the 256-row retained prompt shape; the command line still wins
+    def test_tensor_4_mixed_prompt_budget(self):
         argv, _ = plan()
-        self.assertEqual(argv[argv.index("--prompt-step") + 1], "256")
+        self.assertEqual(argv[argv.index("--prompt-step") + 1], "1024")
         self.assertEqual(argv[argv.index("-b") + 1], "2048")
-        for step in ("1024", "0"):
+        for step in ("256", "0"):
             with self.subTest(step=step):
                 argv, _ = plan("--prompt-step", step)
                 self.assertEqual(argv[argv.index("--prompt-step") + 1], step)

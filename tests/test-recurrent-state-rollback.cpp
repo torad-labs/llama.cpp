@@ -2,6 +2,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include "../src/llama-batch.h"
 #include "../src/llama-ext.h"
 
 #include <algorithm>
@@ -780,6 +781,38 @@ static bool test_prompt_shapes(const common_params & params, llama_model * model
     constexpr float    eps_state    = 1e-4f;
     float              max_logits   = 0.0f;
     float              max_state    = 0.0f;
+
+    setenv("LLAMA_PROMPT_SHAPES", "1", 1);
+    llama_batch_allocr alloc(1);
+    unsetenv("LLAMA_PROMPT_SHAPES");
+    const auto check_pair = [&](int w0, int w1, int output0, int output1, uint32_t capacity, bool together) {
+        llama_batch_ext rows(w0 + w1, 1, 1, 2, nullptr, n_vocab, 1);
+        for (int s = 0; s < 2; ++s) {
+            for (llama_pos p = 0; p < (s == 0 ? w0 : w1); ++p) {
+                const int idx = rows.add_token(s);
+                GGML_ASSERT(rows.set_token_id(idx, 0) && rows.set_token_pos(idx, &p));
+                GGML_ASSERT(rows.set_output(idx, p == (s == 0 ? output0 : output1)));
+            }
+        }
+        GGML_ASSERT(alloc.init(rows, *llama_model_get_vocab(model), false));
+        for (auto ub = alloc.split_equal(capacity, false, 9); ub.n_tokens; ub = alloc.split_equal(capacity, false, 9)) {
+            if (together ? ub.n_seqs != 2 || ub.n_tokens != rows.tokens.size() : ub.n_seqs != 1) {
+                fprintf(stderr, "%s: %d+%d rows, capacity %u: got %u sequences and %u rows\n",
+                        __func__, w0, w1, capacity, ub.n_seqs, ub.n_tokens);
+                return false;
+            }
+        }
+        return alloc.get_n_used() == rows.tokens.size();
+    };
+    for (int w : {128, 256, 512, 1024}) {
+        if (!check_pair(w, w, -1, -1, 2048, true) || !check_pair(w, w, w - 1, w - 1, 2048, true)) {
+            return false;
+        }
+    }
+    if (!check_pair(60, 200, 59, 199, 2048, false) || !check_pair(65, 65, 64, 64, 2048, false) ||
+        !check_pair(128, 128, 126, 127, 2048, false) || !check_pair(128, 128, -1, -1, 192, false)) {
+        return false;
+    }
 
     const auto make_ctx_shapes = [&](bool shapes, bool any_seqs) {
         auto cparams = common_context_params_to_llama(params);

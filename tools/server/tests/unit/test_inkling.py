@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import random
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
@@ -101,6 +102,41 @@ def test_inkling_unified_stream_opens_during_prefill(files):
         processed = next(line.split()[1] for line in metrics.splitlines() if line.startswith("llamacpp:prompt_tokens_total "))
         assert float(processed) < len(prompt)
         assert any(line.startswith(b"data: ") for line in response.iter_lines())
+
+
+@pytest.mark.parametrize("budget,lengths,views", [
+    (2048, [600] * 7, [[7 * 256]]),
+    (2048, [600] * 8, [[8 * 256]]),
+    (1024, [600] * 3, [[3 * 256]]),
+    (1024, [600] * 4, [[4 * 256]]),
+    (1024, [600] * 10, [[8 * 128]]),
+    (1024, [61, 300, 900], [[61, 256, 640]]),
+    (2048, [1, 1200, 1200, 1200], [[1, 3 * 640], [1, 3 * 256]]),  # one slot starts decoding
+])
+def test_inkling_shares_full_prompt_chunks_in_one_view(files, tmp_path, monkeypatch, budget, lengths, views):
+    monkeypatch.setenv("LLAMA_ARG_PROMPT_CHUNK", "128")
+    monkeypatch.setenv("LLAMA_ARG_PROMPT_STEP", "1024")
+    monkeypatch.setenv("LLAMA_ARG_CTX_CHECKPOINTS", "0")
+    monkeypatch.setenv("LLAMA_DECODE_TRACE", "1")
+    s = ServerProcess()
+    s.model_hf_repo = s.model_hf_file = None
+    s.model_file = files["model"]
+    s.offline = s.kv_unified = True
+    s.n_slots, s.n_ctx = len(lengths), len(lengths) * 2048
+    s.n_batch = s.n_ubatch = budget
+    s.override_kv = "inkling2.context_length=int:2048"
+    log = tmp_path / "server.log"
+    s.log_path = str(log)
+    s.start()
+
+    prompts = [[3 + i] * length for i, length in enumerate(lengths)]
+    res = s.make_request("POST", "/completion", data={"prompt": prompts, "n_predict": 2, "ignore_eos": True, "cache_prompt": False})
+    assert res.status_code == 200 and len(res.body) == len(prompts), res.body
+    issued = re.findall(r"event=begin [^\n]*stage=target_eval iteration=(\d+) rows=(\d+)", log.read_text())
+    by_step = {}
+    for step, rows in issued:
+        by_step.setdefault(step, []).append(int(rows))
+    assert [sorted(v) for v in list(by_step.values())[:len(views)]] == views
 
 
 def test_inkling_text_turns_and_system_prompt(server):

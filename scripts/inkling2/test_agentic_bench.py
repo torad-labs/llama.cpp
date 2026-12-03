@@ -179,13 +179,14 @@ class TestWorkload(unittest.TestCase):
             ab.parse_size("0")
 
     def test_fleet_plan_mixes_sizes_clusters_repos_and_staggers_arrivals(self):
-        tiers = ab.parse_sizes("32k,64k,128k,200k")
+        tiers = ab.parse_sizes(ab.parse_args([]).tiers)
+        self.assertEqual(tiers, [200 * 1024, 240 * 1024])
         agents = ab.plan_level(23, tiers, 3, 1.0, 42, "fleet-c23", "run1")
         self.assertEqual({a["ctx_tokens"] for a in agents}, set(tiers))
         repos = {}
         for a in agents:
             repos.setdefault(a["repo_id"], []).append(a)
-        self.assertEqual(len(repos), 8)  # 6, 6, 6 and 5 agents per size, in clusters of 3
+        self.assertEqual(len(repos), 8)  # 12 and 11 agents per tier, in clusters of 3
         self.assertTrue(all(len({x["ctx_tokens"] for x in g}) == 1 and len(g) <= 3 for g in repos.values()))
         delays = [a["start_delay_s"] for a in agents]
         self.assertEqual(delays[0], 0.0)
@@ -207,11 +208,12 @@ class TestWorkload(unittest.TestCase):
         self.assertEqual(ab.parse_args(["--run-id", "x1"]).run_id, "x1")
 
     def test_tier_plan_gives_every_agent_its_own_repo_by_default(self):
-        args = ab.parse_args(["--mode", "tier", "--levels", "8", "--tiers", "64k"])
-        (label, agents), = ab.points(args)
-        self.assertEqual(label, "tier64k-c8")
-        self.assertEqual({a["ctx_tokens"] for a in agents}, {65536})
-        self.assertEqual(len({a["repo_id"] for a in agents}), 8)
+        args = ab.parse_args(["--mode", "tier", "--levels", "8"])
+        points = list(ab.points(args))
+        self.assertEqual([label for label, _ in points], ["tier200k-c8", "tier240k-c8"])
+        for (_, agents), size in zip(points, [200, 240]):
+            self.assertEqual({a["ctx_tokens"] for a in agents}, {size * 1024})
+            self.assertEqual(len({a["repo_id"] for a in agents}), 8)
 
     def test_code_blocks(self):
         self.assertEqual(ab.count_code_blocks("a\n```py\nx\n```\n```\ny\n```"), (2, False))
