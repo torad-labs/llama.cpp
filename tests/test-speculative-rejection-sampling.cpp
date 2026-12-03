@@ -1,9 +1,12 @@
 #include "sampling.h"
 #include "llama.h"
+#include "gguf.h"
 #include "common.h"
 #include "arg.h"
 #include "log.h"
+#include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +16,158 @@
 
 // Tests that common_sampler_sample_and_accept_n_rejection preserves the target
 // distribution regardless of what the draft distribution Q looks like.
+
+static void test_masked_row_distribution() {
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    const llama_logit_bias bias = { 257, -2.0f };
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_logit_bias(521, 1, &bias));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(2.0f));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(18));
+
+    if (!llama_sampler_chain_takes_row(chain.get())) {
+        return;
+    }
+
+    const llama_token allowed[] = { 1, 63, 257, 520 };
+    std::vector<float> logits(521, 10.0f);
+    std::vector<uint64_t> mask((logits.size() + 63) / 64);
+    std::vector<llama_token_data> candidates;
+    for (llama_token id : allowed) {
+        mask[id/64] |= 1ull << (id%64);
+        logits[id] = id == bias.token ? 2.0f : 0.0f;
+    }
+    for (size_t i = 0; i < logits.size(); ++i) {
+        candidates.push_back({llama_token(i), mask[i/64] >> (i%64) & 1 ? logits[i] : -INFINITY, 0.0f});
+    }
+    const auto unscaled = candidates;
+    llama_token_data_array cur_p{candidates.data(), candidates.size(), -1, false};
+    llama_sampler_apply(chain.get(), &cur_p);
+
+    llama_sampler_ptr ref(llama_sampler_clone(chain.get()));
+    for (int i = 0; i < 256; ++i) {
+        candidates = unscaled;
+        cur_p = {candidates.data(), candidates.size(), -1, false};
+        llama_sampler_apply(ref.get(), &cur_p);
+        GGML_ASSERT(llama_sampler_chain_sample_row_masked(chain.get(), logits.data(), logits.size(), mask.data()) ==
+                cur_p.data[cur_p.selected].id);
+    }
+
+    const llama_token_data q[] = {{3, 0.0f, 0.375f}, {63, 0.0f, 0.5f}, {257, 0.0f, 0.125f}};
+    std::vector<llama_token_data> dense_q(logits.size());
+    for (size_t i = 0; i < dense_q.size(); ++i) {
+        dense_q[i].id = dense_q.size() - i - 1;
+    }
+    for (const auto & prop : q) {
+        dense_q[dense_q.size() - prop.id - 1] = prop;
+    }
+    const auto reject = [&](llama_token draft, double u_accept, double u_residual) {
+        return llama_sampler_chain_reject_row_masked(chain.get(), logits.data(), logits.size(), mask.data(),
+                draft, q, 3, u_accept, u_residual);
+    };
+    GGML_ASSERT(reject(63, 0.49, 0.1) == 63);
+    GGML_ASSERT(reject(257, 0.99, 0.1) == 257);
+
+    // Compare counts on a uniform draw grid, independent of the order of residual buckets.
+    const int draws = 1000;
+    std::vector<int> actual(logits.size()), expected(logits.size());
+    double residual_sum = 0.0;
+    for (auto & c : candidates) {
+        for (const auto & prop : q) {
+            if (c.id == prop.id) {
+                c.p = std::fmax(0.0f, c.p - prop.p);
+            }
+        }
+        residual_sum += c.p;
+    }
+    for (int i = 0; i < draws; ++i) {
+        const double u = (i + 0.5) / draws;
+        const llama_token draft = i % 2 == 0 ? 3 : 63;
+        const llama_token id = reject(draft, 0.51, u);
+        const llama_token dense_id = llama_sampler_chain_reject_row_masked(chain.get(), logits.data(), logits.size(), mask.data(),
+                draft, dense_q.data(), dense_q.size(), 0.51, u);
+        GGML_ASSERT(id == dense_id && id >= 0 && size_t(id) < logits.size());
+        ++actual[id];
+        double target = u * residual_sum;
+        for (const auto & c : candidates) {
+            target -= c.p;
+            if (target < 0.0) {
+                ++expected[c.id];
+                break;
+            }
+        }
+    }
+    GGML_ASSERT(actual == expected);
+
+    for (llama_token id : allowed) {
+        logits[id] = -INFINITY;
+    }
+    GGML_ASSERT(reject(63, 0.0, 0.5) == LLAMA_TOKEN_NULL);
+    GGML_ASSERT(llama_sampler_chain_sample_row_masked(chain.get(), logits.data(), logits.size(), mask.data()) == LLAMA_TOKEN_NULL);
+    std::fill(mask.begin(), mask.end(), 0);
+    logits[63] = 100.0f;
+    GGML_ASSERT(reject(63, 0.0, 0.5) == LLAMA_TOKEN_NULL);
+}
+
+static void test_lazy_and_active_rejection() {
+    gguf_context * gguf = gguf_init_empty();
+    const char * tokens[] = {"a", "b", "c", "d", "e", "</s>"};
+    constexpr llama_token a = 0, b = 1, eog = 5;
+    gguf_set_val_str(gguf, "general.architecture", "llama");
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "test");
+    gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", eog);
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens, sizeof(tokens)/sizeof(tokens[0]));
+
+    auto params = llama_model_default_params();
+    params.vocab_only = true;
+    llama_model_ptr model(llama_model_init_from_user(gguf, nullptr, nullptr, params));
+    gguf_free(gguf);
+    GGML_ASSERT(model);
+    const llama_vocab * vocab = llama_model_get_vocab(model.get());
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    GGML_ASSERT(llama_vocab_is_eog(vocab, eog));
+
+    common_params_sampling sampling;
+    sampling.seed = 18;
+    sampling.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sampling.temp = 1.0f;
+    sampling.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= <[" + std::to_string(a) + "]>" };
+    sampling.grammar_lazy = true;
+    sampling.grammar_triggers = {{COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN, "", a}};
+
+    common_sampler_ptr smpl(common_sampler_init(model.get(), sampling));
+    if (!llama_sampler_chain_takes_row(common_sampler_get(smpl.get()))) {
+        return;
+    }
+
+    std::vector<float> logits(n_vocab, -INFINITY);
+    llama_sampling_row rows[2] = {};
+    rows[0].logits = rows[1].logits = logits.data();
+    rows[0].token = rows[1].token = LLAMA_TOKEN_NULL;
+    const auto verify = [&](llama_token draft) {
+        return common_sampler_sample_and_accept_n_rejection(smpl.get(), vocab, rows, {draft},
+                {{{draft, 0.0f, 1.0f}}}, false, true, nullptr);
+    };
+
+    logits[b] = 0.0f;
+    auto result = verify(b);
+    GGML_ASSERT((result == llama_tokens{b, b}));
+    GGML_ASSERT(common_sampler_get_candidates(smpl.get(), false)->size == 0);
+
+    sampling.grammar_lazy = false;
+    sampling.grammar_triggers.clear();
+    smpl.reset(common_sampler_init(model.get(), sampling));
+    logits[a] = logits[eog] = 0.0f;
+    result = verify(b);
+    GGML_ASSERT((result == llama_tokens{a}));
+    GGML_ASSERT(common_sampler_get_candidates(smpl.get(), false)->size == 0);
+
+    smpl.reset(common_sampler_init(model.get(), sampling));
+    result = verify(a);
+    GGML_ASSERT((result == llama_tokens{a, eog}));
+    GGML_ASSERT(common_sampler_get_candidates(smpl.get(), false)->size == 0);
+    result = verify(eog);
+    GGML_ASSERT((result == llama_tokens{eog}));
+}
 
 static int test_speculative_rejection_sampling(common_params & params, int n_trials) {
     params.sampling.backend_sampling = false;
@@ -24,6 +179,9 @@ static int test_speculative_rejection_sampling(common_params & params, int n_tri
         LOG_ERR("failed to initialize target model and context\n");
         return 1;
     }
+
+    test_masked_row_distribution();
+    test_lazy_and_active_rejection();
 
     const llama_tokens prompt = { 1, 2, 3, 1, 2 };
 

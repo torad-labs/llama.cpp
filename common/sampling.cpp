@@ -850,14 +850,16 @@ static bool grammar_should_apply(const struct common_sampler * gsmpl) {
     return true;
 }
 
+static bool grammar_is_active(const struct common_sampler * gsmpl) {
+    return grammar_should_apply(gsmpl) && !llama_sampler_grammar_awaiting_trigger(gsmpl->grmr);
+}
+
+static bool reasoning_budget_is_forcing(const struct common_sampler * gsmpl) {
+    return gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING;
+}
+
 bool common_sampler_backend_passive(const struct common_sampler * gsmpl) {
-    if (gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) {
-        return false; // the only state in which the budget rewrites logits
-    }
-    if (!gsmpl->grmr || !grammar_should_apply(gsmpl)) {
-        return true;  // no grammar, or a lazy one held off while reasoning
-    }
-    return llama_sampler_grammar_awaiting_trigger(gsmpl->grmr);
+    return !reasoning_budget_is_forcing(gsmpl) && !grammar_is_active(gsmpl);
 }
 
 int32_t common_sampler_backend_top_k(const struct common_sampler * gsmpl) {
@@ -1081,8 +1083,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
 
     // the chain's top-k picks first unless something before the chain needs every token: a reasoning budget forcing its
     // token or a grammar applied first (a grammar's resample below also starts from every token)
-    const bool every_token = (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING) ||
-        (grammar_first && grammar_should_apply(gsmpl));
+    const bool forcing = reasoning_budget_is_forcing(gsmpl);
+    const bool active = grammar_is_active(gsmpl);
+    const bool every_token = forcing || (grammar_first && active);
 
     // A caller that reads no candidate has a row of every token's logit drawn in one pass, where the chain is one that
     // takes it. Not while something before the chain changes logits (every_token): the budget, when it does not force,
@@ -1093,9 +1096,18 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
         // (set_logits), or as every token's
         const int32_t n_cut = every_token ? 0 : gsmpl->n_candidates;
         id = llama_sampler_chain_sample_greedy_candidates(chain, row, n_cut > 0 && n_cut < n_vocab);
-    } else if (token_only && !every_token && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
+    } else if (token_only && !forcing && row.token == LLAMA_TOKEN_NULL && row.logits != nullptr && row.sampled_logits == nullptr &&
             row.sampled_probs == nullptr) {
-        id = llama_sampler_chain_sample_row(chain, row.logits, n_vocab);
+        std::vector<uint64_t> allowed;
+        if (active && llama_sampler_chain_takes_row(chain) && llama_sampler_grammar_allowed_mask(grmr, allowed)) {
+            id = llama_sampler_chain_sample_row_masked(chain, row.logits, n_vocab, allowed.data());
+            if (id != LLAMA_TOKEN_NULL) {
+                cur_p = { nullptr, 0, -1, true };
+                return id;
+            }
+        } else if (!every_token) {
+            id = llama_sampler_chain_sample_row(chain, row.logits, n_vocab);
+        }
     }
 
     if (id != LLAMA_TOKEN_NULL) {
@@ -1135,7 +1147,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
         // apply reasoning budget first
         llama_sampler_apply(rbudget, &cur_p);
 
-        if (grammar_first && grammar_should_apply(gsmpl)) {
+        if (grammar_first && active) {
             llama_sampler_apply(grmr, &cur_p);
         }
 
@@ -1144,7 +1156,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
         id = cur_p.data[cur_p.selected].id;
     }
 
-    if (grammar_first || !grammar_should_apply(gsmpl)) {
+    if (grammar_first || !active) {
         return id;
     }
 
@@ -1167,9 +1179,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, const struct ll
 
     llama_sampler_apply(rbudget,  &cur_p);
 
-    if (grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr,  &cur_p);
-    }
+    llama_sampler_apply(grmr, &cur_p);
 
     llama_sampler_apply(chain, &cur_p);
 
@@ -1305,8 +1315,7 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax. row(i) is the row of draft token i, and at draft.size() the row after it.
-// A row of every token's logit, with no grammar or forcing budget, is checked in one vector pass where the chain allows
-// it (llama_sampler_chain_reject_row); any other row is sampled through its candidates.
+// A raw logit row is checked in one vector pass when the chain and constraints permit it.
 template <typename row_fn>
 static std::vector<llama_token> sample_and_accept_n_rejection(struct common_sampler * gsmpl, const struct llama_vocab * vocab,
         const row_fn & row, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q,
@@ -1316,8 +1325,7 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
     const auto one_pass = [&](const llama_sampling_row & r) {
         return r.token == LLAMA_TOKEN_NULL && r.logits != nullptr && r.sampled_logits == nullptr && r.sampled_probs == nullptr &&
-            !grammar_should_apply(gsmpl) &&
-            !(gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING);
+            !reasoning_budget_is_forcing(gsmpl);
     };
 
     std::vector<llama_token> result;
@@ -1328,6 +1336,7 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
 
     std::vector<llama_token_data> residual;
 
+    std::vector<uint64_t> allowed;
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
 
     std::vector<uint64_t> in_q; // a bit a token of q, so the residual looks q up only for the tokens it holds
@@ -1358,22 +1367,38 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
             }
             continue;
         }
+        const bool active = grammar_is_active(gsmpl);
         if (!on_sample && chain_one_pass && !q.empty() && one_pass(r)) {
-            if (gsmpl->reject_one_pass != 1) {
-                gsmpl->reject_one_pass = 1;
-                LOG_INF("%s: drafts are verified by rejection in one vector pass a row\n", __func__);
+            llama_token id = LLAMA_TOKEN_NULL;
+            if (!active) {
+                const double u_accept   = uni(gsmpl->rng);
+                const double u_residual = uni(gsmpl->rng);
+                id = llama_sampler_chain_reject_row(gsmpl->chain, r.logits, n_vocab, draft[i], q.data(), q.size(),
+                        u_accept, u_residual);
+            } else if (llama_sampler_grammar_allowed_mask(gsmpl->grmr, allowed)) {
+                // Only commit the draws if the masked row has positive mass.
+                auto rng = gsmpl->rng;
+                const double u_accept   = uni(rng);
+                const double u_residual = uni(rng);
+                id = llama_sampler_chain_reject_row_masked(gsmpl->chain, r.logits, n_vocab, allowed.data(),
+                        draft[i], q.data(), q.size(), u_accept, u_residual);
+                if (id != LLAMA_TOKEN_NULL) {
+                    gsmpl->rng = rng;
+                }
             }
-            const double u_accept   = uni(gsmpl->rng);
-            const double u_residual = uni(gsmpl->rng);
-            const llama_token id = llama_sampler_chain_reject_row(gsmpl->chain, r.logits, n_vocab, draft[i], q.data(), q.size(),
-                    u_accept, u_residual);
-            // no candidates were built for this row
-            gsmpl->cur_p = { nullptr, 0, -1, true };
-            emit(i, id);
-            if (id == draft[i] && !llama_vocab_is_eog(vocab, id)) {
-                continue;
+
+            if (id != LLAMA_TOKEN_NULL) {
+                if (gsmpl->reject_one_pass != 1) {
+                    gsmpl->reject_one_pass = 1;
+                    LOG_INF("%s: drafts are verified by rejection in one vector pass a row\n", __func__);
+                }
+                gsmpl->cur_p = { nullptr, 0, -1, true };
+                emit(i, id);
+                if (id == draft[i] && !llama_vocab_is_eog(vocab, id)) {
+                    continue;
+                }
+                break;
             }
-            break;
         }
 
         // leaves the target distribution in the candidate array
@@ -1385,7 +1410,7 @@ static std::vector<llama_token> sample_and_accept_n_rejection(struct common_samp
 
         const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
 
-        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+        const bool masked = !grammar_first && active;
         if (masked) {
             cand.assign(cur_p->data, cur_p->data + cur_p->size);
             llama_token_data_array arr = { cand.data(), cand.size(), -1, false };

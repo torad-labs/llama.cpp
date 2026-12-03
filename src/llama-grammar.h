@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <regex>
@@ -188,6 +189,34 @@ void llama_grammar_free_impl(struct llama_grammar * grammar);
 llama_grammar_trigger_pattern llama_grammar_trigger_pattern_init(const std::string & pattern);
 
 struct llama_grammar * llama_grammar_clone_impl(const struct llama_grammar & grammar);
+
+struct llama_vocab_grammar_cache {
+    enum : uint8_t { EOG = 1, EMPTY_OR_NUL = 2 };
+
+    struct token {
+        size_t cp_offset;
+        uint32_t cp_len;
+        llama_partial_utf8 partial;
+        uint8_t flags;
+    };
+
+    explicit llama_vocab_grammar_cache(const llama_vocab & vocab);
+
+    std::vector<uint32_t> code_points;
+    std::vector<token> tokens;
+    std::array<std::vector<llama_token>, 128> ascii_buckets;
+    std::vector<llama_token> non_ascii;
+    std::vector<llama_token> partial_only;
+    std::vector<llama_token> eog;
+    std::vector<llama_token> zero_codepoint;
+
+    // Tokens that can be accepted wholesale by a state with character self-loops.
+    std::vector<uint64_t> complete_mask;
+    std::array<std::vector<llama_token>, 128> contains_ascii;
+    std::vector<llama_token> partial_with_text;
+};
+
+void llama_grammar_allowed_mask(const llama_grammar & grammar, std::vector<uint64_t> & allowed);
 
 // TODO: move the API below as member functions of llama_grammar
 void llama_grammar_apply_impl(

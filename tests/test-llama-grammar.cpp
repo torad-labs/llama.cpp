@@ -3,14 +3,229 @@
 #endif
 
 #include "llama.h"
+#include "gguf.h"
 
 #include "../src/llama-grammar.h"
+#include "../src/llama-vocab.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <stdexcept>
+
+static void test_tool_grammar_masks() {
+    struct piece {
+        std::string bytes;
+        std::vector<uint32_t> code_points;
+        llama_partial_utf8 partial = {};
+    };
+    std::vector<piece> pieces = {
+        {"</s>", {}}, {"", {}}, {std::string(1, '\0'), {}},
+        {"\xc3", {0}, {3, 1}}, {"\xa9", {0}, {0, -1}},
+        {"\xc3\xa9", {0xe9, 0}}, {"\"}", {'"', '}', 0}},
+        {"\\u00", {'\\', 'u', '0', '0', 0}}, {"abc", {'a', 'b', 'c', 0}},
+        {"\xc0\x80", {0, 0}}, {"\xf0\x9f\x98", {0}, {2008, 1}},
+        {"\xf0\x9f\x98\x80", {0x1f600, 0}}, {"a\xca", {'a', 0}, {10, 1}},
+        {"a\x80", {0}, {0, -1}}, {"\xf4\x8f\xbf\xbf", {0x10ffff, 0}},
+        {std::string("a\0z", 3), {'a', 0}},
+    };
+    const llama_token first_ascii = pieces.size();
+    for (uint32_t c = 1; c < 128; ++c) {
+        pieces.push_back({std::string(1, char(c)), {c, 0}});
+    }
+
+    for (const std::string bytes : {"ab", "ac", "ad", "ax", "ay", "aby",
+                                    "10", "1\"", "11\"", "2\"", "20", "20\"", "12", "21",
+                                    "tool_1", "tool_10", "tool_20", "tool_25"}) {
+        piece p{bytes, {}};
+        for (unsigned char c : bytes) {
+            p.code_points.push_back(c);
+        }
+        p.code_points.push_back(0);
+        pieces.push_back(std::move(p));
+    }
+
+    std::vector<std::string> encoded;
+    for (const auto & p : pieces) {
+        std::string s;
+        for (unsigned char c : p.bytes) {
+            constexpr char hex[] = "0123456789abcdef";
+            s += {'\\', 'x', hex[c >> 4], hex[c & 15]};
+        }
+        encoded.push_back(s.empty() ? "\\" : s);
+    }
+    std::vector<const char *> tokens;
+    for (const auto & s : encoded) {
+        tokens.push_back(s.c_str());
+    }
+    gguf_context * gguf = gguf_init_empty();
+    gguf_set_val_str(gguf, "general.architecture", "llama");
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "rwkv");
+    gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", 0);
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    auto params = llama_model_default_params();
+    params.vocab_only = true;
+    llama_model * model = llama_model_init_from_user(gguf, nullptr, nullptr, params);
+    assert(model);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+
+    auto verify = [&](llama_grammar * grammar, bool carry = false) {
+        std::vector<bool> expected(pieces.size(), grammar->awaiting_trigger);
+        if (!grammar->awaiting_trigger) {
+            llama_grammar_candidates candidates;
+            const uint32_t completed[] = {0xe9, 0};
+            const uint32_t invalid[] = {0};
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                const auto & p = pieces[i];
+                if (i == 0) {
+                    expected[i] = std::any_of(grammar->stacks.begin(), grammar->stacks.end(),
+                            [](const llama_grammar_stack & s) { return s.empty(); });
+                } else if (!p.bytes.empty() && p.bytes[0] != 0) {
+                    candidates.push_back({i, carry ? (i == 4 ? completed : invalid) : p.code_points.data(),
+                            carry ? (i == 4 ? llama_partial_utf8{} : llama_partial_utf8{0, -1}) : p.partial,
+                            llama_token(i)});
+                }
+            }
+            for (const auto & stack : grammar->stacks) {
+                auto rejects = llama_grammar_reject_candidates_for_stack(*grammar->rules, stack, candidates);
+                for (const auto & c : candidates) {
+                    expected[c.index] = expected[c.index] || std::none_of(rejects.begin(), rejects.end(),
+                            [&](const llama_grammar_candidate & r) { return c.index == r.index; });
+                }
+            }
+        }
+
+        std::vector<uint64_t> bits;
+        llama_grammar_allowed_mask(*grammar, bits);
+        assert(bits.size() == (pieces.size() + 63) / 64);
+        std::vector<llama_token_data> row;
+        for (size_t i = 0; i < pieces.size(); ++i) {
+            assert(bool(bits[i/64] & (1ull << (i%64))) == expected[i]);
+            row.push_back({llama_token(i), float(i), 0.25f});
+        }
+        assert(bits.back() >> (pieces.size()%64) == 0);
+
+        auto check_apply = [&] {
+            llama_token_data_array cur_p{row.data(), row.size(), -1, false};
+            llama_grammar_apply_impl(*grammar, &cur_p);
+            for (auto & t : row) {
+                assert(t.logit == (expected[t.id] ? float(t.id) : -INFINITY));
+                assert(t.p == 0.25f);
+                t.logit = float(t.id);
+            }
+        };
+        check_apply();
+        std::reverse(row.begin(), row.end());
+        check_apply();
+        row = {row.back(), row[1], row[row.size()/2], row[1], row[2]};
+        check_apply();
+    };
+
+    auto verify_prefix_collisions = [&](llama_grammar * grammar,
+            const std::vector<std::pair<std::string, bool>> & checks) {
+        std::vector<llama_token_data> row;
+        for (const auto & check : checks) {
+            const auto it = std::find_if(pieces.begin(), pieces.end(), [&](const piece & p) { return p.bytes == check.first; });
+            assert(it != pieces.end());
+            row.push_back({llama_token(it - pieces.begin()), 0.0f, 0.0f});
+        }
+        llama_token_data_array cur_p{row.data(), row.size(), -1, false};
+        llama_grammar_apply_impl(*grammar, &cur_p);
+        for (size_t i = 0; i < row.size(); ++i) {
+            assert(row[i].logit == (checks[i].second ? 0.0f : -INFINITY));
+            if (row[i].logit != -INFINITY) {
+                auto copy = *grammar;
+                llama_grammar_accept_impl(copy, row[i].id);
+            }
+        }
+        verify(grammar);
+    };
+
+    auto init = [&](const std::string & source, bool lazy = false) {
+        auto * grammar = llama_grammar_init_impl(vocab, source.c_str(), "root", lazy, nullptr, 0, nullptr, 0);
+        assert(grammar);
+        return grammar;
+    };
+
+    auto * grammar = init(R"(root ::= "ab" | "ac")");
+    verify_prefix_collisions(grammar, {{"a", true}, {"ab", true}, {"ac", true}, {"ad", false}});
+    llama_grammar_free_impl(grammar);
+
+    grammar = init(R"(root ::= A "x" | B "y"
+A ::= "a"
+B ::= "ab"
+)");
+    verify_prefix_collisions(grammar, {{"a", true}, {"ax", true}, {"ab", true}, {"aby", true}, {"ay", false}});
+    llama_grammar_free_impl(grammar);
+
+    grammar = init(R"(root ::= "1\"" | "10\"" | "11\"" | "2\"" | "20\"")");
+    verify_prefix_collisions(grammar, {{"1\"", true}, {"10", true}, {"11\"", true}, {"2\"", true},
+                                       {"20", true}, {"20\"", true}, {"12", false}, {"21", false}});
+    llama_grammar_free_impl(grammar);
+
+    std::string source = "root ::= ";
+    for (int i = 0; i < 25; ++i) {
+        source += (i == 0 ? "" : " | ") + std::string("tool-") + std::to_string(i);
+    }
+    source += '\n';
+    for (int i = 0; i < 25; ++i) {
+        source += "tool-" + std::to_string(i) + R"( ::= "{\"name\":\"tool_)" + std::to_string(i) +
+            R"(\",\"arguments\":{\"text\":" string "}}")" + "\n";
+    }
+    source += R"(string ::= "\"" ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))* "\"")";
+
+    for (int i = 0; i < 25; ++i) {
+        auto * grammar = init(source);
+        const std::string json = "{\"name\":\"tool_" + std::to_string(i) + "\",\"arguments\":{\"text\":\"a\\u00e9\"}}";
+        for (const unsigned char c : json) {
+            verify(grammar);
+            llama_grammar_accept_impl(*grammar, first_ascii + c - 1);
+        }
+        verify(grammar);
+        llama_grammar_free_impl(grammar);
+    }
+
+    grammar = init(source);
+    for (unsigned char c : std::string("{\"name\":\"")) {
+        llama_grammar_accept_impl(*grammar, first_ascii + c - 1);
+    }
+    verify_prefix_collisions(grammar, {{"tool_1", true}, {"tool_10", true}, {"tool_20", true}, {"tool_25", false}});
+    llama_grammar_free_impl(grammar);
+
+    auto * lazy = init(source, true);
+    verify(lazy);
+    llama_grammar_free_impl(lazy);
+
+    grammar = init(R"(root ::= "\xe9" | [\U0001f600-\U0001f64f] | [\U0010ffff])");
+    verify(grammar);
+    llama_grammar_accept_impl(*grammar, 3);
+    assert(grammar->partial_utf8.n_remain == 1);
+    verify(grammar, true);
+    llama_grammar_accept_impl(*grammar, 4);
+    verify(grammar);
+    llama_grammar_free_impl(grammar);
+
+    grammar = init(R"(root ::= <[8]> | "a" !<[8]> | [a-z] <[11]> | [^a-z] "z")");
+    verify(grammar);
+    llama_grammar_accept_impl(*grammar, first_ascii + 'a' - 1);
+    verify(grammar);
+    llama_grammar_free_impl(grammar);
+
+    grammar = init(R"(root ::= ([^"\\] | "\\" ["\\])*)");
+    verify(grammar);
+    llama_grammar_accept_impl(*grammar, first_ascii + '\\' - 1);
+    verify(grammar);
+    llama_grammar_accept_impl(*grammar, first_ascii + '"' - 1);
+    verify(grammar);
+    llama_grammar_free_impl(grammar);
+
+    llama_model_free(model);
+    gguf_free(gguf);
+}
 
 int main()
 {
+    test_tool_grammar_masks();
     llama_grammar_parser parsed_grammar;
 
     std::vector<std::pair<std::string, uint32_t>> expected = {

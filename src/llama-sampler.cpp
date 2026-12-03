@@ -2995,6 +2995,18 @@ bool llama_sampler_grammar_awaiting_trigger(const struct llama_sampler * smpl) {
     return ctx->grammar != nullptr && ctx->grammar->awaiting_trigger;
 }
 
+bool llama_sampler_grammar_allowed_mask(const struct llama_sampler * smpl, std::vector<uint64_t> & allowed) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_grammar_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    if (ctx->grammar == nullptr) {
+        return false;
+    }
+    llama_grammar_allowed_mask(*ctx->grammar, allowed);
+    return true;
+}
+
 static struct llama_sampler * llama_sampler_init_grammar_impl(
         const struct llama_vocab * vocab,
                       const char * grammar_str,
@@ -4709,11 +4721,17 @@ struct llama_sampler_row {
     const llama_logit_bias * bias;
     size_t                   n_bias;
     float                    temp;
+    const uint64_t *         allowed = nullptr;
+
+    bool allows(llama_token id) const {
+        return allowed == nullptr || (allowed[id/64] >> (id%64) & 1);
+    }
 };
 
 // Block b of the row with its biases added, n_b tokens, padded with -inf (probability 0) to whole groups of eight. The
 // row's own storage for a whole block no bias falls in, else buf.
-static const float * llama_sampler_row_block(const llama_sampler_row & row, int32_t b, float * buf, int32_t & n_b) {
+LLAMA_SAMPLER_ROW_VEC static const float * llama_sampler_row_block(
+        const llama_sampler_row & row, int32_t b, float * buf, int32_t & n_b) {
     const int32_t beg = b*LLAMA_SAMPLER_ROW_BLOCK;
     n_b = std::min(LLAMA_SAMPLER_ROW_BLOCK, row.n - beg);
 
@@ -4721,14 +4739,38 @@ static const float * llama_sampler_row_block(const llama_sampler_row & row, int3
     const llama_logit_bias * lb  = std::lower_bound(row.bias, end, beg, [](const llama_logit_bias & a, int32_t token) {
         return a.token < token;
     });
-    if (n_b == LLAMA_SAMPLER_ROW_BLOCK && (lb == end || lb->token >= beg + n_b)) {
-        return row.logits + beg;
+    if (row.allowed != nullptr) {
+        const auto * bits = row.allowed + beg/64;
+        const int32_t n_words = (n_b + 63)/64;
+        if (std::all_of(bits, bits + n_words, [](uint64_t word) { return word == 0; })) {
+            n_b = 0;
+            return buf;
+        }
+        const __m256 neg_inf = _mm256_set1_ps(-INFINITY);
+        const __m256i lanes = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+        for (int32_t i = 0; i < n_b; i += 8) {
+            const int32_t byte = (bits[i/64] >> (i%64)) & 255;
+            __m256 v = neg_inf;
+            if (byte == 255 && i + 8 <= n_b) {
+                v = _mm256_loadu_ps(row.logits + beg + i);
+            } else if (byte != 0) {
+                const int32_t valid = byte & ((1 << std::min(8, n_b - i)) - 1);
+                const __m256i mask = _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_set1_epi32(valid), lanes), _mm256_setzero_si256());
+                v = _mm256_blendv_ps(neg_inf, _mm256_maskload_ps(row.logits + beg + i, mask), _mm256_castsi256_ps(mask));
+            }
+            _mm256_store_ps(buf + i, v);
+        }
+    } else {
+        if (n_b == LLAMA_SAMPLER_ROW_BLOCK && (lb == end || lb->token >= beg + n_b)) {
+            return row.logits + beg;
+        }
+        std::copy(row.logits + beg, row.logits + beg + n_b, buf);
+        std::fill(buf + n_b, buf + LLAMA_SAMPLER_ROW_BLOCK, -INFINITY);
     }
-
-    std::copy(row.logits + beg, row.logits + beg + n_b, buf);
-    std::fill(buf + n_b, buf + LLAMA_SAMPLER_ROW_BLOCK, -INFINITY);
     for (; lb != end && lb->token < beg + n_b; ++lb) {
-        buf[lb->token - beg] += lb->bias;
+        if (row.allows(lb->token)) {
+            buf[lb->token - beg] += lb->bias;
+        }
     }
     return buf;
 }
@@ -4924,11 +4966,11 @@ LLAMA_SAMPLER_ROW_VEC static float llama_sampler_row_weight(float logit, float m
 
 // Read each block once. Keep its sum at its own scale and the divided logits of q until the row maximum is known.
 LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sampler_row & row, llama_token draft,
-        const llama_token_data * q, size_t n_q, double u_accept, double u_residual) {
+        const llama_token_data * q, size_t n_q, double u_accept, double u_residual, std::mt19937 * bonus_rng = nullptr) {
     const int32_t n_blocks = 1 + (row.n - 1)/LLAMA_SAMPLER_ROW_BLOCK;
     struct block_mass {
-        float anchor, max_out;
-        double sum, outside;
+        float anchor = 0.0f, max_out = -INFINITY;
+        double sum = 0.0, outside = 0.0;
     };
     std::vector<block_mass> blocks(n_blocks);
     alignas(32) float buf[LLAMA_SAMPLER_ROW_BLOCK];
@@ -4936,13 +4978,31 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
     int32_t n_b = 0;
 
     std::vector<llama_token_data> s;
-    s.reserve(n_q);
-    for (size_t k = 0; k < n_q; ++k) {
-        if (q[k].id >= 0 && q[k].id < row.n) {
-            s.push_back({ q[k].id, 0.0f, q[k].p });
+    if (row.allowed != nullptr && n_q > size_t(row.n)/8) {
+        // Dense proposals are already too large to sort on the row path.
+        std::vector<float> by_id(row.n, 0.0f);
+        for (size_t k = 0; k < n_q; ++k) {
+            if (q[k].id >= 0 && q[k].id < row.n) {
+                by_id[q[k].id] = q[k].p;
+            }
         }
+        for (size_t base = 0; base < size_t(row.n); base += 64) {
+            for (uint64_t bits = row.allowed[base/64]; bits != 0; bits &= bits - 1) {
+                const size_t id = base + __builtin_ctzll(bits);
+                if (id < size_t(row.n) && by_id[id] > 0.0f) {
+                    s.push_back({ llama_token(id), 0.0f, by_id[id] });
+                }
+            }
+        }
+    } else {
+        s.reserve(n_q);
+        for (size_t k = 0; k < n_q; ++k) {
+            if (q[k].id >= 0 && q[k].id < row.n && row.allows(q[k].id)) {
+                s.push_back({ q[k].id, 0.0f, q[k].p });
+            }
+        }
+        std::sort(s.begin(), s.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
     }
-    std::sort(s.begin(), s.end(), [](const llama_token_data & a, const llama_token_data & b) { return a.id < b.id; });
 
     __m256 v_max = _mm256_set1_ps(-INFINITY);
     const __m256 v_temp = _mm256_set1_ps(row.temp);
@@ -4952,6 +5012,9 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
     for (int32_t b = 0; b < n_blocks; ++b) {
         const int32_t beg = b*LLAMA_SAMPLER_ROW_BLOCK;
         const float * x = llama_sampler_row_block(row, b, buf, n_b);
+        if (n_b == 0) {
+            continue;
+        }
         __m256 v_out = _mm256_set1_ps(-INFINITY);
         for (int32_t i = 0; i < n_b; i += 8) {
             const __m256 v = _mm256_loadu_ps(x + i);
@@ -5005,6 +5068,12 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
     }
     if (poisoned || !std::isfinite(max_l)) {
         z = NAN;
+    }
+    if (row.allowed != nullptr && (!std::isfinite(z) || z <= 0.0)) {
+        return LLAMA_TOKEN_NULL;
+    }
+    if (bonus_rng) {
+        u_residual = std::uniform_real_distribution<double>(0.0, 1.0)(*bonus_rng);
     }
 
     float p_x = 0.0f, q_x = 0.0f;
@@ -5060,8 +5129,16 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
             ++b;
         }
     }
+    if (row.allowed != nullptr && b == n_blocks && r_out > 0.0 && last_in == LLAMA_TOKEN_NULL) {
+        // A rounded-up target can land beyond the last nonzero block.
+        do {
+            --b;
+        } while (b >= 0 && !(llama_sampler_row_weight(blocks[b].max_out, max_l) > 0.0f));
+        sum_run = 0.0;
+    }
+    const llama_token fallback = row.allowed == nullptr ? draft : LLAMA_TOKEN_NULL;
     if (b < 0 || b == n_blocks) {
-        return last_in != LLAMA_TOKEN_NULL ? last_in : draft;
+        return last_in != LLAMA_TOKEN_NULL ? last_in : fallback;
     }
 
     const int32_t beg = b*LLAMA_SAMPLER_ROW_BLOCK;
@@ -5085,7 +5162,7 @@ LLAMA_SAMPLER_ROW_VEC static llama_token llama_sampler_row_reject(const llama_sa
         }
     }
     // The block sum and its token walk can round to opposite sides of the draw.
-    return last != LLAMA_TOKEN_NULL ? last : last_in != LLAMA_TOKEN_NULL ? last_in : draft;
+    return last != LLAMA_TOKEN_NULL ? last : last_in != LLAMA_TOKEN_NULL ? last_in : fallback;
 }
 
 struct llama_sampler_greedy_row {
@@ -5318,8 +5395,34 @@ llama_token llama_sampler_chain_sample_row(struct llama_sampler * chain, const f
 #endif
 }
 
+llama_token llama_sampler_chain_sample_row_masked(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
+        const uint64_t * allowed) {
+#ifdef LLAMA_SAMPLER_ROW_VEC
+    llama_sampler_row row;
+    auto * dist = llama_sampler_chain_row(chain, logits, n_vocab, row);
+    if (allowed == nullptr || dist == nullptr) {
+        return LLAMA_TOKEN_NULL;
+    }
+    auto * p = (llama_sampler_chain *) chain->ctx;
+    time_meas tm(p->t_sample_us, p->params.no_perf);
+    row.allowed = allowed;
+    return llama_sampler_row_reject(row, LLAMA_TOKEN_NULL, nullptr, 0, 0.0, 0.0, &dist->rng);
+#else
+    (void) chain;
+    (void) logits;
+    (void) n_vocab;
+    (void) allowed;
+    return LLAMA_TOKEN_NULL;
+#endif
+}
+
 llama_token llama_sampler_chain_reject_row(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
         llama_token draft, const llama_token_data * q, size_t n_q, double u_accept, double u_residual) {
+    return llama_sampler_chain_reject_row_masked(chain, logits, n_vocab, nullptr, draft, q, n_q, u_accept, u_residual);
+}
+
+llama_token llama_sampler_chain_reject_row_masked(struct llama_sampler * chain, const float * logits, int32_t n_vocab,
+        const uint64_t * allowed, llama_token draft, const llama_token_data * q, size_t n_q, double u_accept, double u_residual) {
 #ifdef LLAMA_SAMPLER_ROW_VEC
     llama_sampler_row row;
     if (q == nullptr || n_q == 0 || llama_sampler_chain_row(chain, logits, n_vocab, row) == nullptr) {
@@ -5328,11 +5431,13 @@ llama_token llama_sampler_chain_reject_row(struct llama_sampler * chain, const f
     auto * p = (llama_sampler_chain *) chain->ctx;
     time_meas tm(p->t_sample_us, p->params.no_perf);
 
+    row.allowed = allowed;
     return llama_sampler_row_reject(row, draft, q, n_q, u_accept, u_residual);
 #else
     (void) chain;
     (void) logits;
     (void) n_vocab;
+    (void) allowed;
     (void) draft;
     (void) q;
     (void) n_q;
