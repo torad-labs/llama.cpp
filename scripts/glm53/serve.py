@@ -40,6 +40,7 @@ MAX_SLOTS = 256
 ENGINE_OVERRIDES = ("GGML_", "LLAMA_", "CUDA_", "NVIDIA_")
 SERVER_ACCESS_CONTROLS = frozenset({"LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE",
                                     "LLAMA_ARG_SSL_KEY_FILE", "LLAMA_ARG_SSL_CERT_FILE"})
+SPLIT_SUFFIX = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
 ASSET_SHA256 = {
     TEMPLATE: "bb443c2772691a62b661da6515637c3ff70b2a790bf939b30220e337a6d9e723",
     DRAFT_VOCAB: "8e83de6161b0f75c212f7079b00e10af2c03701ae17afe62ee48bca35717e3e6",
@@ -274,7 +275,7 @@ def make_plan(args):
              "--jinja", "-fa", "on",
              "--cache-type-k", latent, "--cache-type-v", latent, "-ctki", "q8_0",
              "-b", "2048", "-ub", "2048", "--prompt-step", str(prompt_step),
-             "--alias", "GLM-5.3-Flash-Uncensored-IQ3_XXS", "--chat-template-file", str(TEMPLATE)]
+             "--alias", model_alias(args.model), "--chat-template-file", str(TEMPLATE)]
     if prompt_step_ms is not None:
         argv += ["--prompt-step-ms", str(prompt_step_ms)]
     if args.backend_sampling:
@@ -394,6 +395,11 @@ def default_slots(profile):
 
 def own_path(path):
     return os.path.abspath(path.expanduser())
+
+
+def model_alias(path):
+    stem = Path(own_path(path)).stem
+    return SPLIT_SUFFIX.sub("", stem) or stem
 
 
 def removed_overrides(inherited):
