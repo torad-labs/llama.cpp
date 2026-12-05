@@ -372,7 +372,7 @@ class ServingRecipeTest(unittest.TestCase):
             "-ngl", "99", "-sm", "tensor", "-ts", "1,1", "--jinja", "-fa", "on",
             "--cache-type-k", "q4_0", "--cache-type-v", "q4_0", "-ctki", "q8_0",
             "-b", "2048", "-ub", "2048", "--prompt-step", "1024",
-            "--alias", "GLM-5.3-Flash-Uncensored-IQ3_XXS", "--chat-template-file", str(self.serve.TEMPLATE),
+            "--alias", "first shard", "--chat-template-file", str(self.serve.TEMPLATE),
             "--prompt-chunk", "128",
             "--spec-type", "draft-mtp", "--spec-draft-n-max", "2",
             "--spec-draft-mtp-vocab", str(self.serve.DRAFT_VOCAB), "--spec-draft-mtp-adaptive", "0.18",
@@ -819,10 +819,26 @@ class ServingRecipeTest(unittest.TestCase):
             args = self.serve.arguments(["--model", str(shard), "--mmproj", str(projector)])
             argv, _ = self.serve.make_plan(args)
             self.assertEqual(argv[argv.index("-m") + 1], str(shard))
+            self.assertEqual(argv[argv.index("--alias") + 1], "GLM-5.3-Flash-Uncensored-IQ3_XXS")
             self.assertEqual(argv[argv.index("--mmproj") + 1], str(projector))
             relative = self.serve.arguments(["--model", "models/first.gguf"])
             argv, _ = self.serve.make_plan(relative)
             self.assertEqual(argv[argv.index("-m") + 1], str(Path.cwd() / "models/first.gguf"))
+            self.assertEqual(argv[argv.index("--alias") + 1], "first")
+
+    def test_served_alias_follows_the_loaded_pack(self):
+        cases = [
+            ("models/GLM-5.3/UD-IQ3_XXS/GLM-5.3-Flash-UD-IQ3_XXS-00001-of-00004.gguf", "GLM-5.3-Flash-UD-IQ3_XXS"),
+            ("models/GLM-5.3/IQ3_XXS/GLM-5.3-Flash-Uncensored-IQ3_XXS-00001-of-00003.gguf",
+             "GLM-5.3-Flash-Uncensored-IQ3_XXS"),
+            ("/models/GLM-5.3-Flash-Q4_K_M.gguf", "GLM-5.3-Flash-Q4_K_M"),
+            ("/models/-00001-of-00004.gguf", "-00001-of-00004"),
+        ]
+        for model_path, expected_alias in cases:
+            with self.subTest(model_path=model_path):
+                args = self.serve.arguments(["--model", model_path])
+                argv, _ = self.serve.make_plan(args)
+                self.assertEqual(argv[argv.index("--alias") + 1], expected_alias)
 
     def test_server_access_controls_survive_the_engine_scrub(self):
         # The scrub removes engine, profile and diagnostic overrides; the server's own key and TLS settings stay.
