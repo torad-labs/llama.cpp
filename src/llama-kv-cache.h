@@ -311,6 +311,11 @@ public:
     // returns false (and logs an error) on failure; the cache is left with centering disabled.
     bool load_kv_mean_center(const char * path, bool require_q4_0 = true);
 
+    // add-back bias for the layer, or nullptr when V-centering was not loaded for it.
+    // indexed by model layer id, for use from llama-graph.cpp. returns a 1-row tensor
+    // suitable for ggml_add against the [n_embd, n_tokens] attention output.
+    ggml_tensor * get_v_bias_addback(int32_t il) const;
+
     //
     // preparation API
     //
@@ -549,6 +554,20 @@ private:
     std::vector<ggml_tensor *> k_bar;
     std::vector<ggml_context_ptr> k_bar_ctxs;
     std::vector<ggml_backend_buffer_ptr> k_bar_bufs;
+
+    // V-cache mean-centering bias (same mechanism as K):
+    //   v_bar[ikv]     per-(kv-head, channel) bias subtracted in cpy_v(), shaped
+    //                  [n_embd_head_v(il), n_head_kv(il)] like k_bar
+    //   v_bar_out[ikv] per-query-head bias for the add-back after attention, shaped
+    //                  [n_embd_head_v(il) * n_head(il), 1] so it broadcasts over the
+    //                  token dim of the [n_embd, n_tokens] attention output
+    // subtraction at write + add-back at read is exact in exact arithmetic; only the
+    // quantization error changes. empty when V-centering was never loaded.
+    std::vector<ggml_tensor *> v_bar;
+    std::vector<ggml_tensor *> v_bar_out;
+    std::vector<ggml_context_ptr> v_bar_ctxs;
+    std::vector<ggml_backend_buffer_ptr> v_bar_bufs;
+
 
     size_t total_size() const;
 
