@@ -287,7 +287,7 @@ def apply_hot_cold_split(tensors: dict, perms_by_layer, e_hot: int, n_experts: i
             hot_info, cold_info = _split_expert_tensor(info, perm, e_hot, n_experts)
             tensors[name] = hot_info
             tensors[f"blk.{il}.{base}_cold.weight"] = cold_info
-        for name in (f"blk.{il}.ffn_gate_inp.weight", f"blk.{il}.ffn_exp_probs_b.bias"):
+        for name in (f"blk.{il}.ffn_gate_inp.weight", f"blk.{il}.exp_probs_b.bias"):
             info = tensors.get(name)
             if info is None:
                 raise KeyError(f"model did not produce {name}; the router fold requires it")
@@ -374,7 +374,9 @@ def _copy_imatrix_kv(reader: "GGUFReader", writer: "GGUFWriter") -> None:
         elif vtype in float_types:
             writer.add_key_value(key, float(value), vtype)
         elif vtype == GGUFValueType.ARRAY:
-            sub = types[-1] if len(types) > 1 else None
+            if len(value) == 0:
+                continue  # GGUFWriter cannot emit empty arrays; nothing is lost
+            sub = types[-1] if len(types) > 1 and types[-1] is not GGUFValueType.ARRAY else None
             writer.add_key_value(key, list(value), vtype, sub)
         # anything else: skip rather than corrupt the file
 

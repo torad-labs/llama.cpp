@@ -380,7 +380,7 @@ def test_apply_hot_cold_split_lazy_chunks():
     }
     # router as a plain numpy array (the normal case after prepare_tensors)
     tensors["blk.0.ffn_gate_inp.weight"] = info(np.arange(16, dtype=np.float32).reshape(8, 2))
-    tensors["blk.0.ffn_exp_probs_b.bias"] = info(np.arange(8, dtype=np.float32))
+    tensors["blk.0.exp_probs_b.bias"] = info(np.arange(8, dtype=np.float32))
 
     perm = [5, 0, 7, 1, 6, 2, 4, 3]
     out = hot_cold_moe.apply_hot_cold_split(tensors, {0: perm}, e_hot=3, n_experts=n_experts)
@@ -388,7 +388,7 @@ def test_apply_hot_cold_split_lazy_chunks():
     assert set(out) == {
         "blk.0.ffn_gate_up_exps.weight", "blk.0.ffn_gate_up_exps_cold.weight",
         "blk.0.ffn_down_exps.weight", "blk.0.ffn_down_exps_cold.weight",
-        "blk.0.ffn_gate_inp.weight", "blk.0.ffn_exp_probs_b.bias",
+        "blk.0.ffn_gate_inp.weight", "blk.0.exp_probs_b.bias",
         "blk.1.ffn_gate_up_exps.weight",
     }
     hot = _collect(out["blk.0.ffn_gate_up_exps.weight"].tensor)
@@ -402,7 +402,7 @@ def test_apply_hot_cold_split_lazy_chunks():
         assert np.all(block[:2] == 10 * old_e) and np.all(block[2:] == 10 * old_e + 1)
     np.testing.assert_array_equal(out["blk.0.ffn_gate_inp.weight"].tensor[:, 0],
                                   np.array([10, 0, 14, 2, 12, 4, 8, 6], dtype=np.float32))
-    np.testing.assert_array_equal(out["blk.0.ffn_exp_probs_b.bias"].tensor,
+    np.testing.assert_array_equal(out["blk.0.exp_probs_b.bias"].tensor,
                                   np.array(perm, dtype=np.float32))
     # boundary tensor untouched (same object)
     assert out["blk.1.ffn_gate_up_exps.weight"] is tensors["blk.1.ffn_gate_up_exps.weight"]
@@ -488,7 +488,7 @@ def test_stream_quantize_roundtrip(tmp_path):
     writer.add_tensor("blk.0.ffn_gate_up_exps.weight", make_chunks(base_gate))
     writer.add_tensor("blk.0.ffn_down_exps.weight", make_chunks(base_down))
     writer.add_tensor("blk.0.ffn_gate_inp.weight", np.arange(n_exp * 6, dtype=np.float32).reshape(n_exp, 6))
-    writer.add_tensor("blk.0.ffn_exp_probs_b.bias", np.arange(n_exp, dtype=np.float32))
+    writer.add_tensor("blk.0.exp_probs_b.bias", np.arange(n_exp, dtype=np.float32))
     tensors = writer.tensors[0]
     hot_cold_moe.apply_hot_cold_split(tensors, {0: perm}, e_hot=e_hot, n_experts=n_exp)
     desc = tmp_path / "descriptor.gguf"
@@ -510,7 +510,7 @@ def test_stream_quantize_roundtrip(tmp_path):
 
     manifest = json.loads(out_manifest.read_text())
     expected = {
-        "blk.0.ffn_exp_probs_b.bias": np.ascontiguousarray(np.arange(n_exp, dtype=np.float32)[perm]).tobytes(),
+        "blk.0.exp_probs_b.bias": np.ascontiguousarray(np.arange(n_exp, dtype=np.float32)[perm]).tobytes(),
         "blk.0.ffn_gate_up_exps.weight": np.ascontiguousarray(base_gate[perm[:e_hot]]).tobytes(),
         "blk.0.ffn_gate_up_exps_cold.weight": np.ascontiguousarray(base_gate[perm[e_hot:]]).tobytes(),
         "blk.0.ffn_down_exps.weight": np.ascontiguousarray(base_down[perm[:e_hot]]).tobytes(),
