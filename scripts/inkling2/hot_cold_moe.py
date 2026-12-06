@@ -76,6 +76,8 @@ def _load_counts_route_hist(path: Path, n_layers: int, n_experts: int) -> dict[i
     counts: dict[int, np.ndarray] = {}
     for row in artifact.get("per_layer", []):
         layer = int(row["layer"])
+        if not 0 <= layer < n_layers:
+            raise ValueError(f"route histogram {path}: layer {layer} out of range for n_layers={n_layers}")
         hits = (row.get("expert_hits") or {}).get("hits")
         if hits is None:
             raise ValueError(f"route histogram {path}: layer {layer} has no expert_hits; "

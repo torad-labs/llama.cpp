@@ -133,9 +133,11 @@ def build_arg_parser():
                         help="routed down projections in Q3_K_M's Q5_K/Q4_K (k-quant, the default), which four cards "
                              "split 512/512/512/768, or in blocks of 32, which they split evenly; README.md gives "
                              "each one's quality, size and KV pool cost")
-    parser.add_argument("--hot-cold", choices=("none",) + tuple(hot_cold_moe.HOT_COLD_PRESETS), default="none",
+    parser.add_argument("--hot-cold", choices=("none",) + tuple(hot_cold_moe.HOT_COLD_PRESETS),
+                        nargs="?", const="option-a", default="none",
                         help="split middle-layer experts into a W4 hot bank and a W3 cold bank and fold the "
-                             "permutation into the router (default: none, single 384-expert banks)")
+                             "permutation into the router; bare --hot-cold enables option-a "
+                             "(default: none, single 384-expert banks)")
     parser.add_argument("--e-hot", type=int, default=hot_cold_moe.DEFAULT_E_HOT,
                         help="number of hot experts per middle layer (default: %(default)s)")
     parser.add_argument("--boundary-layers", default=",".join(str(i) for i in hot_cold_moe.DEFAULT_BOUNDARY_LAYERS),

@@ -440,3 +440,91 @@ def test_check_imatrix_accepts_cold_tensors(tmp_path):
         "blk.0.attn_q.weight": info((12, 6)),  # non-expert: ignored
     }
     assert pack.check_imatrix(src, tensors) == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. stream path: descriptor -> stub quantizer -> raw bytes, end to end
+# ---------------------------------------------------------------------------
+
+_STUB_QUANTIZER = r"""
+import hashlib, json, sys
+import gguf
+
+desc, out_manifest = sys.argv[1], sys.argv[2]
+reader = gguf.GGUFReader(desc)
+manifest = {}
+for t in reversed(reader.tensors):  # deliberately reverse order: pack must match by name
+    sys.stdout.write(f"LLAMA_TENSOR\t{t.name}\n")
+    sys.stdout.flush()
+    data = sys.stdin.buffer.read(t.n_bytes)
+    if len(data) != t.n_bytes:
+        sys.exit(f"short read for {t.name}: {len(data)} of {t.n_bytes}")
+    manifest[t.name] = {"nbytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+with open(out_manifest, "w") as f:
+    json.dump(manifest, f)
+"""
+
+
+def test_stream_quantize_roundtrip(tmp_path):
+    import hashlib
+    import os
+    import pack
+
+    perm = [5, 0, 7, 1, 6, 2, 4, 3]
+    n_exp, e_hot = 8, 3
+    base_gate = np.arange(n_exp * 4 * 3, dtype=np.float32).reshape(n_exp, 4, 3) + 1.0
+    base_down = np.arange(n_exp * 4 * 3, dtype=np.float32).reshape(n_exp, 4, 3) + 1000.0
+
+    # two experts differ only via perm; build lazy chunks mirroring dequant_model's layout
+    def make_chunks(arr):
+        fns = []
+        for e in range(arr.shape[0]):
+            for r0 in range(0, arr.shape[1], 2):
+                chunk = np.ascontiguousarray(arr[e, r0:r0 + 2])
+                fns.append(lambda chunk=chunk: chunk.copy())
+        return gguf.LazyChunkedTensor(fns, arr.shape, np.float32)
+
+    writer = gguf.GGUFWriter(tmp_path / "descriptor.gguf", arch="inkling2")
+    writer.add_tensor("blk.0.ffn_gate_up_exps.weight", make_chunks(base_gate))
+    writer.add_tensor("blk.0.ffn_down_exps.weight", make_chunks(base_down))
+    writer.add_tensor("blk.0.ffn_gate_inp.weight", np.arange(n_exp * 6, dtype=np.float32).reshape(n_exp, 6))
+    writer.add_tensor("blk.0.ffn_exp_probs_b.bias", np.arange(n_exp, dtype=np.float32))
+    tensors = writer.tensors[0]
+    hot_cold_moe.apply_hot_cold_split(tensors, {0: perm}, e_hot=e_hot, n_experts=n_exp)
+    desc = tmp_path / "descriptor.gguf"
+    pack.write_descriptors(writer, desc)
+
+    stub = tmp_path / "stub_quantizer.py"
+    stub.write_text(_STUB_QUANTIZER)
+    out_manifest = tmp_path / "manifest.json"
+    old_pythonpath = os.environ.get("PYTHONPATH")
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(ROOT / "gguf-py"), old_pythonpath or ""]))
+    try:
+        pack.stream_quantize([sys.executable, str(stub), str(desc), str(out_manifest)], tensors)
+    finally:
+        if old_pythonpath is None:
+            del os.environ["PYTHONPATH"]
+        else:
+            os.environ["PYTHONPATH"] = old_pythonpath
+
+    manifest = json.loads(out_manifest.read_text())
+    expected = {
+        "blk.0.ffn_exp_probs_b.bias": np.ascontiguousarray(np.arange(n_exp, dtype=np.float32)[perm]).tobytes(),
+        "blk.0.ffn_gate_up_exps.weight": np.ascontiguousarray(base_gate[perm[:e_hot]]).tobytes(),
+        "blk.0.ffn_gate_up_exps_cold.weight": np.ascontiguousarray(base_gate[perm[e_hot:]]).tobytes(),
+        "blk.0.ffn_down_exps.weight": np.ascontiguousarray(base_down[perm[:e_hot]]).tobytes(),
+        "blk.0.ffn_down_exps_cold.weight": np.ascontiguousarray(base_down[perm[e_hot:]]).tobytes(),
+        "blk.0.ffn_gate_inp.weight": np.arange(n_exp * 6, dtype=np.float32).reshape(n_exp, 6)[perm].tobytes(),
+    }
+    assert set(manifest) == set(expected)
+    for name, blob in expected.items():
+        assert manifest[name]["nbytes"] == len(blob), name
+        assert manifest[name]["sha256"] == hashlib.sha256(blob).hexdigest(), name
+
+
+def test_bare_hot_cold_flag_defaults_to_option_a():
+    import pack
+    args = pack.build_arg_parser().parse_args(
+        ["src", "out.gguf", "--quantizer", "q", "--imatrix", "im.gguf", "--calibration", "test", "--hot-cold"])
+    assert args.hot_cold == "option-a"
