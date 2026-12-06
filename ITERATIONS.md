@@ -34,3 +34,7 @@ Action: reverted in iter 2. Takeaway: register-capped occupancy is not the lever
 Hypothesis: more K-split cluster per dense tile fills the grid better (q3_K n23 grid = 384 blocks ~1.13 waves at 2 blocks/SM).
 Result: INVALID — cudaOccupancyMaxActiveClusters fails for 16 on sm_120 (16 exceeds the portable/enabled cluster size), bench aborted with CUDA error after the q3_K group; q4_K/q5_K/q6_K lines never printed. Aborted lines are not a measurement.
 Action: reverted to 8. bench.sh now hard-fails (exit 3) unless all 16 DENSE lines print ok — a partial/crashed run can no longer pass as an iteration.
+
+## iter 3 — ring stages 2 -> 3 for all K-quants
+Result: geomean 26.58 us (+0.7%, noise). q4_K_n23 +6.6% (14.00 vs 13.13), rest flat. No win.
+Action: reverted to type-dependent stages (Q6_K=3, else 2). nsys shows classic mul_mat_q (48/96/128-col) dominates GPU time, not the few-path: (q3_K,128) 69.3 us, (q5_K,128) 39.5 us, (q3_K,96) 31.0 us, plus ~10 us stream_k_fixup total. Next: tune the J (tile-width) selection for the dense classic path.
