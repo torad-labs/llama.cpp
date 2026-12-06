@@ -5,3 +5,22 @@ Baseline numbers land here after the first on-box build.
 
 | iter | change | DENSE geomean us | valid |
 |------|--------|------------------|-------|
+
+## baseline (iter 0)
+DENSE label=q3_K_4608x6144_n23 type=q3_K K=4608 M=6144 N=23 nmse=2.450e-05 us=24.00 ok
+DENSE label=q3_K_4608x6144_n46 type=q3_K K=4608 M=6144 N=46 nmse=2.448e-05 us=30.63 ok
+DENSE label=q3_K_4608x6144_n92 type=q3_K K=4608 M=6144 N=92 nmse=2.465e-05 us=42.43 ok
+DENSE label=q3_K_4608x6144_n256 type=q3_K K=4608 M=6144 N=256 nmse=2.449e-05 us=80.63 ok
+DENSE label=q4_K_4608x1536_n23 type=q4_K K=4608 M=1536 N=23 nmse=2.506e-05 us=13.13 ok
+DENSE label=q4_K_4608x1536_n46 type=q4_K K=4608 M=1536 N=46 nmse=2.530e-05 us=16.30 ok
+DENSE label=q4_K_4608x1536_n92 type=q4_K K=4608 M=1536 N=92 nmse=2.518e-05 us=22.37 ok
+DENSE label=q4_K_4608x1536_n256 type=q4_K K=4608 M=1536 N=256 nmse=2.492e-05 us=30.03 ok
+DENSE label=q5_K_4608x4608_n23 type=q5_K K=4608 M=4608 N=23 nmse=2.497e-05 us=18.50 ok
+DENSE label=q5_K_4608x4608_n46 type=q5_K K=4608 M=4608 N=46 nmse=2.481e-05 us=23.23 ok
+DENSE label=q5_K_4608x4608_n92 type=q5_K K=4608 M=4608 N=92 nmse=2.520e-05 us=29.87 ok
+DENSE label=q5_K_4608x4608_n256 type=q5_K K=4608 M=4608 N=256 nmse=2.502e-05 us=51.93 ok
+DENSE label=q6_K_4608x1536_n23 type=q6_K K=4608 M=1536 N=23 nmse=2.495e-05 us=14.67 ok
+DENSE label=q6_K_4608x1536_n46 type=q6_K K=4608 M=1536 N=46 nmse=2.464e-05 us=18.57 ok
+DENSE label=q6_K_4608x1536_n92 type=q6_K K=4608 M=1536 N=92 nmse=2.436e-05 us=24.33 ok
+DENSE label=q6_K_4608x1536_n256 type=q6_K K=4608 M=1536 N=256 nmse=2.465e-05 us=34.77 ok
+geomean_us=26.40
