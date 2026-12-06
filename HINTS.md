@@ -21,7 +21,7 @@ Do NOT touch: fattn-*, fuse-moe/topk-moe, AllReduce, common.cuh outside MMQ, tes
 - Keep GLM (IQ3_XXS) and default (non-MMQ) paths compiling; MMQ changes must be sm_120-gated or generic-safe.
 - Do not change the bench: no editing of the test to weaken NMSE, no skipping shapes, no caching across calls.
 - `git log` must show one `[iter N] ...` per iter before starting iter N+1.
-- ncu is available on the box (`ssh rift5090 ncu ...`); use it at iter 1 and at stalls. Counter access confirmed (CloudRift).
+- ncu lives at /usr/local/cuda-13.3/bin/ncu on the box (not on PATH); nsys beside it. SSH: `ssh rift5090 /usr/local/cuda-13.3/bin/ncu ...`. Counter access confirmed (CloudRift). The bench binary is at checks/torad-llama.cpp-d26a96/build-ako/bin/test-inkling-kquant-tile inside the on-box checkout.
 
 ## Verdict criteria (for [final])
 - All 16 DENSE lines `ok`, full 50-iter run, speedup vs baseline = geomean of per-line ratios, call it out per shape family (q3_K/q4_K/q5_K/q6_K may move differently).
