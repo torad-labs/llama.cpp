@@ -1243,9 +1243,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         const auto counts = ubatch.device_rows(cparams.n_seq_devices);
         cur = ggml_backend_meta_reduce(ctx0, cur);
         cur = ggml_backend_meta_scatter(ctx0, cur, 1, counts.data(), counts.size());
-    } else if (model.experts_split_by_expert() || (l.ffn_down_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS) ||
-               (l.ffn_down_exps_cold != nullptr && (l.ffn_down_exps_cold->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS))) {
-        // Each card's local expert contributions are summed after the slot sum.
+    } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.n_devices() > 1) {
+        // under -sm tensor the MoE output is partial on every rank in both layouts: by-expert (each rank holds a
+        // subset of experts) and by-row (each rank holds a slice of the down projection). The banks op likewise
+        // emits local partial sums, so both need the reduce before the residual add.
         cur = ggml_backend_meta_reduce(ctx0, cur);
     }
     cur = convolve_hidden(cur, l.ffn_post_conv, hidden, hidden_offset + n_embd, hwindows, il);
