@@ -2360,6 +2360,9 @@ extern "C" {
             struct ggml_tensor  * forget,
             float                 eps);
 
+    // Hot/cold disjoint expert banks: marker that ggml_moe_expert_banks_set_ranges is available
+    #define GGML_HAS_MOE_EXPERT_BANKS_RANGES 1
+
     // Rotated expert banks (base + optional strided bonus) with SITU activation and slot-order top-k weighted sum:
     //   gu_base:  [n_embd, 2*n_ff_base, n_expert], gu_bonus: [n_embd, 2*n_ff_bonus, n_bonus]
     //   dn_base:  [n_ff_base, n_embd, n_expert],   dn_bonus: [n_ff_bonus, n_embd, n_bonus]
@@ -2381,6 +2384,18 @@ extern "C" {
             struct ggml_tensor * tensor,
             int32_t              bonus_first,
             int32_t              bonus_stride);
+
+    // Disjoint-range hot/cold banks: base bank holds experts [base_first + k*base_stride] for k in [0, gu_base->ne[2])
+    // drawn from a global expert id space of n_expert_total (0 means legacy: gu_base->ne[2]); bonus bank holds
+    // experts [bonus_first + k*bonus_stride]. Replaces the rotated-stride interpretation set by
+    // ggml_moe_expert_banks_set_bonus_range. n_expert_total == 0 keeps the gu_base->ne[2] default.
+    GGML_API void ggml_moe_expert_banks_set_ranges(
+            struct ggml_tensor * tensor,
+            int32_t              base_first,
+            int32_t              base_stride,
+            int32_t              bonus_first,
+            int32_t              bonus_stride,
+            int32_t              n_expert_total);
 
     // a depthwise short convolution with its residual, over the window of its state and the current rows: for channel c,
     // token t and sequence s, with k taps,

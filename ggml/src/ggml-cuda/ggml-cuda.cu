@@ -5340,11 +5340,13 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
     const float   situ_lb      = ggml_get_op_params_f32(dst, 1);
     const int32_t bonus_first  = ggml_get_op_params_i32(dst, 2);
     const int32_t bonus_stride = std::max<int32_t>(1, ggml_get_op_params_i32(dst, 3));
+    const int32_t base_first   = ggml_get_op_params_i32(dst, 4);
+    const int32_t base_stride  = std::max<int32_t>(1, ggml_get_op_params_i32(dst, 5));
+    const int64_t n_experts    = ggml_get_op_params_i32(dst, 6) > 0 ? (int64_t) ggml_get_op_params_i32(dst, 6) : gu_base->ne[2];
 
     const int64_t n_embd    = dst->ne[0];
     const int64_t n_tokens  = dst->ne[1];
     const int64_t n_used    = ids->ne[0];
-    const int64_t n_experts = gu_base->ne[2];
 
     ggml_tensor cur_3d = *cur;
     if (cur->ne[1] == n_tokens && cur->ne[2] == 1) {
@@ -5381,10 +5383,12 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
         t_gu.src[0] = const_cast<ggml_tensor *>(gu);
         t_gu.src[1] = &cur_3d;
         t_gu.src[2] = const_cast<ggml_tensor *>(ids);
-        if (is_bonus && bonus_stride > 1) {
-            ggml_mul_mat_id_set_strided_expert_range(&t_gu, bonus_first, (int32_t) n_experts, bonus_stride);
+        const int32_t first_e  = is_bonus ? bonus_first : base_first;
+        const int32_t stride_e = is_bonus ? bonus_stride : base_stride;
+        if (stride_e > 1) {
+            ggml_mul_mat_id_set_strided_expert_range(&t_gu, first_e, (int32_t) n_experts, stride_e);
         } else {
-            ggml_mul_mat_id_set_expert_range(&t_gu, is_bonus ? bonus_first : 0, (int32_t) n_experts);
+            ggml_mul_mat_id_set_expert_range(&t_gu, first_e, (int32_t) n_experts);
         }
         ggml_cuda_mul_mat_id(ctx, &t_gu);
 
@@ -5402,10 +5406,10 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
         t_dn.src[0] = const_cast<ggml_tensor *>(dn);
         t_dn.src[1] = &t_glu;
         t_dn.src[2] = const_cast<ggml_tensor *>(ids);
-        if (is_bonus && bonus_stride > 1) {
-            ggml_mul_mat_id_set_strided_expert_range(&t_dn, bonus_first, (int32_t) n_experts, bonus_stride);
+        if (stride_e > 1) {
+            ggml_mul_mat_id_set_strided_expert_range(&t_dn, first_e, (int32_t) n_experts, stride_e);
         } else {
-            ggml_mul_mat_id_set_expert_range(&t_dn, is_bonus ? bonus_first : 0, (int32_t) n_experts);
+            ggml_mul_mat_id_set_expert_range(&t_dn, first_e, (int32_t) n_experts);
         }
         ggml_cuda_mul_mat_id(ctx, &t_dn);
 
@@ -13942,6 +13946,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_IQ3_XXS:
                     case GGML_TYPE_IQ2_S:
                     case GGML_TYPE_IQ3_S:
+                    case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_Q2_K:
                     case GGML_TYPE_Q3_K:
