@@ -29,3 +29,8 @@ geomean_us=26.40
 Hypothesis (ncu): kernel is register-limited (252 regs -> 2 blocks/SM, 16.7% occupancy, 1.13 waves, partial-wave tail ~50% for 384-block grid). Forcing 3 blocks/SM (<=170 regs) should fill the partially-empty wave.
 Result: geomean 27.38 us (+3.7% vs 26.40). Only q3_K_4608x6144_n23 improved (-13.3%); everything else flat-to-worse (q5_K_4608x4608_n23 +24.9%, q4_K_4608x1536_n23 +13.9%) — spills eat the occupancy gain.
 Action: reverted in iter 2. Takeaway: register-capped occupancy is not the lever here; the kernel wants its 252 regs.
+
+## iter 2 — MMQ_FEW_MAX_CLUSTER 8 -> 16
+Hypothesis: more K-split cluster per dense tile fills the grid better (q3_K n23 grid = 384 blocks ~1.13 waves at 2 blocks/SM).
+Result: INVALID — cudaOccupancyMaxActiveClusters fails for 16 on sm_120 (16 exceeds the portable/enabled cluster size), bench aborted with CUDA error after the q3_K group; q4_K/q5_K/q6_K lines never printed. Aborted lines are not a measurement.
+Action: reverted to 8. bench.sh now hard-fails (exit 3) unless all 16 DENSE lines print ok — a partial/crashed run can no longer pass as an iteration.
