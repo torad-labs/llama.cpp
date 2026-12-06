@@ -24,3 +24,8 @@ DENSE label=q6_K_4608x1536_n46 type=q6_K K=4608 M=1536 N=46 nmse=2.464e-05 us=18
 DENSE label=q6_K_4608x1536_n92 type=q6_K K=4608 M=1536 N=92 nmse=2.436e-05 us=24.33 ok
 DENSE label=q6_K_4608x1536_n256 type=q6_K K=4608 M=1536 N=256 nmse=2.465e-05 us=34.77 ok
 geomean_us=26.40
+
+## iter 1 — launch_bounds minBlocksPerMultiprocessor 1 -> 3 (mul_mat_q_few only)
+Hypothesis (ncu): kernel is register-limited (252 regs -> 2 blocks/SM, 16.7% occupancy, 1.13 waves, partial-wave tail ~50% for 384-block grid). Forcing 3 blocks/SM (<=170 regs) should fill the partially-empty wave.
+Result: geomean 27.38 us (+3.7% vs 26.40). Only q3_K_4608x6144_n23 improved (-13.3%); everything else flat-to-worse (q5_K_4608x4608_n23 +24.9%, q4_K_4608x1536_n23 +13.9%) — spills eat the occupancy gain.
+Action: reverted in iter 2. Takeaway: register-capped occupancy is not the lever here; the kernel wants its 252 regs.
