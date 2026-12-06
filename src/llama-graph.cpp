@@ -3080,7 +3080,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * gate_up_exps_cold,
+         ggml_tensor * down_exps_cold) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -3103,7 +3105,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         down_exps_s,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        gate_up_exps_cold,
+        down_exps_cold
     );
 }
 
@@ -3133,7 +3137,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         ggml_tensor * gate_up_exps_cold,
+         ggml_tensor * down_exps_cold) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -3300,7 +3306,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
-    const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
+    // a hot/cold two-bank layer is never cached: the cache spans the whole expert id space of one weight per role,
+    // and the banks are per-bank tensors, so a slot lookup against them would read out of bounds
+    const bool two_bank = gate_up_exps_cold != nullptr || down_exps_cold != nullptr;
+    const llama_moe_cache_lookup cache = (moe_cache == nullptr || two_bank) ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
@@ -3348,7 +3357,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return n_slots == 1 ? ggml_cont(ctx0, sum) : sum;
     };
 
-    if (gate_up_exps && (gate_up_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS)) {
+    if (gate_up_exps && (gate_up_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS) && !two_bank) {
         GGML_ASSERT(type_op == LLM_FFN_SITU && !weight_before_ffn && !gate_up_exps_b && !down_exps_b && !post_exp_norm);
         if (!loras->empty()) {
             throw std::runtime_error("rotated Inkling expert banks do not support LoRA");
@@ -3386,6 +3395,67 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         auto * base = bank(false);
         auto * bonus = bank(true);
         auto * out = ggml_add(ctx0, base, bonus);
+        cb(out, "ffn_moe_out", il);
+        return out;
+    }
+
+    // the hot/cold two-bank pack: hot experts [0, e_hot) live in gate_up_exps/down_exps, cold experts [e_hot, n_expert) in
+    // gate_up_exps_cold/down_exps_cold. The router's ids stay global; each bank pins its mul_mat_id to its own range.
+    // Under -sm tensor the per-device expert ranges come from the meta backend (hc-ggml-backend); on a single device the
+    // ranges set here are what the kernels see. Either way the sum of the two banks is the full MoE output.
+    if (two_bank) {
+        GGML_ASSERT(gate_up_exps != nullptr && down_exps != nullptr);
+        GGML_ASSERT(gate_up_exps_cold != nullptr && down_exps_cold != nullptr);
+        const int64_t e_hot = gate_up_exps->ne[2];
+        GGML_ASSERT(e_hot > 0 && gate_up_exps_cold->ne[2] > 0);
+        GGML_ASSERT(e_hot + gate_up_exps_cold->ne[2] == n_expert);
+        GGML_ASSERT(down_exps->ne[2] == e_hot && down_exps_cold->ne[2] == gate_up_exps_cold->ne[2]);
+        GGML_ASSERT(type_op == LLM_FFN_SITU);
+        GGML_ASSERT(!weight_before_ffn && !gate_up_exps_b && !down_exps_b && !post_exp_norm);
+        // per-expert gate scales are meaningless for the merged (gate,up) bank; the up/down scales are applied below
+        GGML_ASSERT(!gate_exps_s);
+        if (!loras->empty()) {
+            throw std::runtime_error("two-bank hot/cold Inkling expert packs do not support LoRA");
+        }
+#ifdef GGML_HAS_MOE_EXPERT_BANKS_RANGES
+        // the fused op applies no per-expert scales; fall back to the general path when the pack carries them
+        if (n_tokens >= 1 && n_tokens <= 256 && !up_exps_s && !down_exps_s) {
+            auto * out = ggml_moe_expert_banks(ctx0, gate_up_exps, gate_up_exps_cold, down_exps, down_exps_cold,
+                    cur, selected_experts, weights, hparams.situ_beta, hparams.situ_linear_beta);
+            ggml_moe_expert_banks_set_ranges(out, 0, 1, (int32_t) e_hot, 1, (int32_t) n_expert);
+            cb(out, "ffn_moe_out", il);
+            return out;
+        }
+#endif
+        // general path: two banks, bank() reads only its own range of the global expert ids
+        const auto apply_expert_scale = [&](ggml_tensor * t, ggml_tensor * s) {
+            if (s == nullptr) {
+                return t;
+            }
+            auto * sc = ggml_reshape_3d(ctx0, s, 1, n_expert, 1);
+            sc = ggml_repeat_4d(ctx0, sc, 1, n_expert, n_tokens, 1);
+            return ggml_mul(ctx0, t, ggml_get_rows(ctx0, sc, selected_experts));
+        };
+        const auto bank = [&](ggml_tensor * gu, ggml_tensor * dn, int64_t first) {
+            auto * pair = build_lora_mm_id(gu, cur, selected_experts, nullptr, nullptr, false);
+            GGML_ASSERT(pair->op == GGML_OP_MUL_MAT_ID);
+            ggml_mul_mat_id_set_expert_range(pair, (int32_t) first, (int32_t) n_expert);
+            pair = apply_expert_scale(pair, up_exps_s);
+            const int64_t width = pair->ne[0]/2;
+            auto * gate = ggml_view_3d(ctx0, pair, width, pair->ne[1], pair->ne[2], pair->nb[1], pair->nb[2], 0);
+            auto * up   = ggml_view_3d(ctx0, pair, width, pair->ne[1], pair->ne[2], pair->nb[1], pair->nb[2], width*pair->nb[0]);
+            cb(pair, first == 0 ? "ffn_moe_gate_up" : "ffn_moe_gate_up_cold", il);
+            auto * act = situ(gate, up);
+            auto * projected = ggml_mul_mat_id(ctx0, dn, act, selected_experts);
+            ggml_mul_mat_id_set_expert_range(projected, (int32_t) first, (int32_t) n_expert);
+            prec_policy.apply(projected);
+            auto * down_scaled = apply_expert_scale(projected, down_exps_s);
+            cb(down_scaled, first == 0 ? "ffn_moe_down" : "ffn_moe_down_cold", il);
+            return sum_slots(ggml_mul(ctx0, down_scaled, weights));
+        };
+        auto * hot_out  = bank(gate_up_exps,      down_exps,      0);
+        auto * cold_out = bank(gate_up_exps_cold, down_exps_cold, e_hot);
+        auto * out = ggml_add(ctx0, hot_out, cold_out);
         cb(out, "ffn_moe_out", il);
         return out;
     }
