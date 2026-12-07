@@ -5686,6 +5686,7 @@ struct ggml_tensor * ggml_moe_expert_banks(
     ggml_set_op_params_i32(result, 4, 0);
     ggml_set_op_params_i32(result, 5, 1);
     ggml_set_op_params_i32(result, 6, 0);
+    ggml_set_op_params_i32(result, 7, 0);
     result->op     = GGML_OP_MOE_EXPERT_BANKS;
     result->src[0] = gu_base;
     result->src[1] = gu_bonus;
@@ -5723,6 +5724,13 @@ void ggml_moe_expert_banks_set_ranges(
     ggml_set_op_params_i32(tensor, 4, base_first);
     ggml_set_op_params_i32(tensor, 5, base_stride);
     ggml_set_op_params_i32(tensor, 6, n_expert_total);
+}
+
+void ggml_moe_expert_banks_set_flags(
+        struct ggml_tensor * tensor,
+        int32_t              flags) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_MOE_EXPERT_BANKS);
+    ggml_set_op_params_i32(tensor, 7, flags);
 }
 
 // ggml_short_conv

@@ -6,6 +6,7 @@
 #include "ggml-topk-reject.h"
 #include "ggml-attn-mask.h"
 #include "binary-ops.h"
+#include "fwht64.h"
 #include "simd-gemm.h"
 #include "ggml.h"
 #include "unary-ops.h"
@@ -13535,6 +13536,7 @@ void ggml_compute_forward_moe_expert_banks(const ggml_compute_params * params, g
     const int32_t base_stride  = std::max(1, ggml_get_op_params_i32(dst, 5));
     const int32_t n_expert_total = ggml_get_op_params_i32(dst, 6) > 0 ? ggml_get_op_params_i32(dst, 6) : (int32_t) gu_base->ne[2];
     (void) n_expert_total;
+    const bool bonus_fwht64 = (ggml_get_op_params_i32(dst, 7) & GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64) != 0;
 
     const int64_t n_embd      = dst->ne[0];
     const int64_t n_tokens    = dst->ne[1];
@@ -13593,20 +13595,31 @@ void ggml_compute_forward_moe_expert_banks(const ggml_compute_params * params, g
     float * glu_bonus  = (float *) ((char *) glu_base + GGML_PAD(sizeof(float)*(size_t) (n_entries*n_ff_base), 64));
     char  * q_dn_base  = (char *) glu_bonus + GGML_PAD(sizeof(float)*(size_t) (n_entries*n_ff_bonus), 64);
     char  * q_dn_bonus = q_dn_base + GGML_PAD((size_t) n_entries*rs_dnb, 64);
+    float * cur_rot_x  = bonus_fwht64
+        ? (float *) (q_dn_bonus + GGML_PAD((size_t) n_entries*rs_dnx, 64))
+        : nullptr;
+
+    if (bonus_fwht64) {
+        GGML_ASSERT(n_embd % 64 == 0 && n_ff_bonus % 64 == 0);
+    }
 
     int64_t i0, i1;
     split(n_tokens, i0, i1);
     for (int64_t t = i0; t < i1; ++t) {
         const float * x = (const float *) ((const char *) cur->data + t*cur->nb[2]);
         pack_f32(x, q_cur_gub + (size_t) t*rs_gub, vdt_gub, n_embd);
-        if (vdt_gux != vdt_gub) {
+        if (bonus_fwht64) {
+            float * xr = cur_rot_x + (size_t) t*n_embd;
+            ggml_cpu_block_fwht64_f32(x, xr, 1, n_embd);
+            pack_f32(xr, q_cur_gux + (size_t) t*rs_gux, vdt_gux, n_embd);
+        } else if (vdt_gux != vdt_gub) {
             pack_f32(x, q_cur_gux + (size_t) t*rs_gux, vdt_gux, n_embd);
         }
     }
     ggml_barrier(params->threadpool);
 
-    const char * q_cur_x_src = vdt_gux == vdt_gub ? q_cur_gub : q_cur_gux;
-    const size_t rs_gux_src  = vdt_gux == vdt_gub ? rs_gub    : rs_gux;
+    const char * q_cur_x_src = (!bonus_fwht64 && vdt_gux == vdt_gub) ? q_cur_gub : q_cur_gux;
+    const size_t rs_gux_src  = (!bonus_fwht64 && vdt_gux == vdt_gub) ? rs_gub    : rs_gux;
 
     split(n_entries*n_ff_base, i0, i1);
     for (int64_t idx = i0; idx < i1; ++idx) {
@@ -13660,7 +13673,11 @@ void ggml_compute_forward_moe_expert_banks(const ggml_compute_params * params, g
             pack_f32(glu_base + entry*n_ff_base, q_dn_base + (size_t) entry*rs_dnb, vdt_dnb, n_ff_base);
         }
         if (bonus_local(e) >= 0) {
-            pack_f32(glu_bonus + entry*n_ff_bonus, q_dn_bonus + (size_t) entry*rs_dnx, vdt_dnx, n_ff_bonus);
+            float * gx = glu_bonus + entry*n_ff_bonus;
+            if (bonus_fwht64) {
+                ggml_cpu_block_fwht64_f32(gx, gx, 1, n_ff_bonus);
+            }
+            pack_f32(gx, q_dn_bonus + (size_t) entry*rs_dnx, vdt_dnx, n_ff_bonus);
         }
     }
     ggml_barrier(params->threadpool);

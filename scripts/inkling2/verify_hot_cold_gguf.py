@@ -143,12 +143,15 @@ def split_hot_cold(
     tensors: dict[str, np.ndarray],
     perms: dict[int, np.ndarray],
     e_hot: int = E_HOT,
+    cold_fwht64: bool = False,
 ) -> dict[str, np.ndarray]:
     """Return a new tensor dict with the middle layers hot/cold-split.
 
     ``perms[il]`` maps new position -> original expert index. Hot experts land in
     ``[:e_hot]``; the rest go to the cold bank. Router weight rows and bias are
     stored in permuted order so a global expert id is just the row index.
+    When ``cold_fwht64`` is true, cold expert weights are rotated along their last
+    (contraction K) axis by H_64 = S_64 / 8.
     """
     out = dict(tensors)
     for il in MIDDLE_LAYERS:
@@ -160,10 +163,16 @@ def split_hot_cold(
         bias = out[p + "exp_probs_b.bias"]
         out[p + "ffn_gate_inp.weight"] = np.ascontiguousarray(gate_inp[perm])
         out[p + "exp_probs_b.bias"] = np.ascontiguousarray(bias[perm])
+        gu_cold = np.ascontiguousarray(gu[perm[e_hot:]])
+        dn_cold = np.ascontiguousarray(dn[perm[e_hot:]])
+        if cold_fwht64:
+            import fwht64_weights
+            gu_cold = np.ascontiguousarray(fwht64_weights.block_fwht64_last(gu_cold, dtype=np.float32))
+            dn_cold = np.ascontiguousarray(fwht64_weights.block_fwht64_last(dn_cold, dtype=np.float32))
         out[p + "ffn_gate_up_exps.weight"] = np.ascontiguousarray(gu[perm[:e_hot]])
-        out[p + "ffn_gate_up_exps_cold.weight"] = np.ascontiguousarray(gu[perm[e_hot:]])
+        out[p + "ffn_gate_up_exps_cold.weight"] = gu_cold
         out[p + "ffn_down_exps.weight"] = np.ascontiguousarray(dn[perm[:e_hot]])
-        out[p + "ffn_down_exps_cold.weight"] = np.ascontiguousarray(dn[perm[e_hot:]])
+        out[p + "ffn_down_exps_cold.weight"] = dn_cold
     return out
 
 
@@ -221,8 +230,24 @@ def _add_common_metadata(w: GGUFWriter) -> None:
     w.add_token_scores([0.0] * VOCAB_UNPADDED)
 
 
+_F32_SUFFIXES = (
+    "_norm.weight",
+    "_clip.weight",
+    "_conv.weight",
+    "_res_query.weight",
+    "attn_rel_bias.weight",
+    ".bias",
+)
+
+
+def _tensor_storage_dtype(name: str):
+    if any(name.endswith(s) for s in _F32_SUFFIXES):
+        return np.float32
+    return np.float16
+
+
 def write_gguf(path: Path, tensors: dict[str, np.ndarray], *, hot_cold: bool,
-               perms: dict[int, np.ndarray] | None = None) -> None:
+               perms: dict[int, np.ndarray] | None = None, cold_fwht64: bool = False) -> None:
     writer = GGUFWriter(path, arch="inkling2")
     writer.add_name("inkling2-tiny-hotcold-fixture" if hot_cold else "inkling2-tiny-uniform-fixture")
     _add_common_metadata(writer)
@@ -235,30 +260,33 @@ def write_gguf(path: Path, tensors: dict[str, np.ndarray], *, hot_cold: bool,
         writer.add_key_value("inkling2.moe.hot_cold.permutation_sha256",
                              permutation_digest(perm_lists, E_HOT, BOUNDARY_LAYERS),
                              gguf.GGUFValueType.STRING)
+        if cold_fwht64:
+            writer.add_bool("inkling2.moe.hot_cold.cold_fwht64", True)
     for name, tensor in sorted(tensors.items()):
-        writer.add_tensor(name, np.ascontiguousarray(tensor.astype(np.float16)))
+        writer.add_tensor(name, np.ascontiguousarray(tensor.astype(_tensor_storage_dtype(name))))
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
 
 
-def build_fixture(out_dir: Path, seed: int = 20261206) -> dict:
+def build_fixture(out_dir: Path, seed: int = 20261206, cold_fwht64: bool = False) -> dict:
     """Build uniform.gguf and hot_cold.gguf into ``out_dir``; return artifact info."""
     out_dir.mkdir(parents=True, exist_ok=True)
     uniform = build_uniform_tensors(seed)
     rng = np.random.default_rng(seed ^ 0x5EED)
     perms = {il: rng.permutation(N_EXPERT) for il in MIDDLE_LAYERS}
-    hot_cold = split_hot_cold(uniform, perms)
+    hot_cold = split_hot_cold(uniform, perms, cold_fwht64=cold_fwht64)
 
     uniform_path = out_dir / "uniform.gguf"
-    hot_cold_path = out_dir / "hot_cold.gguf"
+    hot_cold_path = out_dir / ("hot_cold_fwht64.gguf" if cold_fwht64 else "hot_cold.gguf")
     write_gguf(uniform_path, uniform, hot_cold=False)
-    write_gguf(hot_cold_path, hot_cold, hot_cold=True, perms=perms)
+    write_gguf(hot_cold_path, hot_cold, hot_cold=True, perms=perms, cold_fwht64=cold_fwht64)
     return {
         "uniform": uniform_path,
         "hot_cold": hot_cold_path,
         "perms": {int(k): [int(e) for e in v] for k, v in perms.items()},
+        "cold_fwht64": cold_fwht64,
     }
 
 
@@ -271,8 +299,9 @@ def _load_tensors(path: Path) -> dict[str, np.ndarray]:
     out: dict[str, np.ndarray] = {}
     for t in reader.tensors:
         arr = np.asarray(t.data)
-        if arr.dtype != np.float16:
-            raise AssertionError(f"{path.name}: tensor {t.name} is {arr.dtype}, expected F16")
+        expected = _tensor_storage_dtype(t.name)
+        if arr.dtype != expected:
+            raise AssertionError(f"{path.name}: tensor {t.name} is {arr.dtype}, expected {expected}")
         out[t.name] = arr.astype(np.float64)
     return out
 
@@ -300,7 +329,7 @@ def _expert_weight(tensors: dict[str, np.ndarray], layer: int, kind: str, expert
 
 
 def _moe_layer_forward(tensors: dict[str, np.ndarray], layer: int, x: np.ndarray,
-                       e_hot: int, split: bool) -> tuple[np.ndarray, dict]:
+                       e_hot: int, split: bool, cold_fwht64: bool = False) -> tuple[np.ndarray, dict]:
     """Reference MoE forward for one layer, float64. Returns (output, diagnostics)."""
     n_tokens = x.shape[0]
     gate_inp = tensors[f"blk.{layer}.ffn_gate_inp.weight"]      # (E, D)
@@ -313,19 +342,30 @@ def _moe_layer_forward(tensors: dict[str, np.ndarray], layer: int, x: np.ndarray
     w = w / np.maximum(w.sum(axis=1, keepdims=True), 1e-20)
     w = w * EXPERT_WEIGHTS_SCALE
 
+    x_rot = None
+    if split and cold_fwht64:
+        import fwht64_weights
+        x_rot = fwht64_weights.block_fwht64_last(x, dtype=np.float64)
+
     out = np.zeros((n_tokens, N_EMBD), dtype=np.float64)
     for slot in range(N_EXPERT_USED):
         e_ids = top[:, slot]
         for tok in range(n_tokens):
             e = int(e_ids[tok])
+            is_cold = split and e >= e_hot
             gu = _expert_weight(tensors, layer, "gate_up_exps", e, e_hot, split)  # (2I, D)
             dn = _expert_weight(tensors, layer, "down_exps", e, e_hot, split)     # (D, I)
-            h = gu @ x[tok]
+            xt = x_rot[tok] if (is_cold and cold_fwht64) else x[tok]
+            h = gu @ xt
             half = h.shape[0] // 2
             g_gate, g_up = h[:half], h[half:]
             act = SITU_BETA * np.tanh(g_gate / SITU_BETA) / (1.0 + np.exp(-g_gate))
             up = SITU_LINEAR_BETA * np.tanh(g_up / SITU_LINEAR_BETA)
-            out[tok] += w[tok, slot] * (dn @ (act * up))
+            mid = act * up
+            if is_cold and cold_fwht64:
+                import fwht64_weights
+                mid = fwht64_weights.block_fwht64_last(mid, dtype=np.float64)
+            out[tok] += w[tok, slot] * (dn @ mid)
     diag = {"top_ids": top, "weights": w, "logits": logits}
     return out, diag
 
@@ -336,11 +376,12 @@ def _check(cond: bool, msg: str) -> None:
 
 
 def recover_permutation(uni: dict[str, np.ndarray], hc: dict[str, np.ndarray], layer: int,
-                        e_hot: int = E_HOT) -> list[int]:
+                        e_hot: int = E_HOT, cold_fwht64: bool = False) -> list[int]:
     """Permutation mapping stored slot -> original expert, from the weights themselves.
 
     Hot/cold splits are byte-identical copies of the uniform experts (F16
-    round-trip is exact), so each stored slot matches exactly one uniform expert.
+    round-trip is exact; when cold_fwht64 is true, un-rotate cold slots by H_64
+    before comparing), so each stored slot matches exactly one uniform expert.
     """
     perm: list[int] = []
     for slot in range(N_EXPERT):
@@ -350,6 +391,10 @@ def recover_permutation(uni: dict[str, np.ndarray], hc: dict[str, np.ndarray], l
         else:
             wu = hc[f"blk.{layer}.ffn_gate_up_exps_cold.weight"][slot - e_hot]
             wd = hc[f"blk.{layer}.ffn_down_exps_cold.weight"][slot - e_hot]
+            if cold_fwht64:
+                import fwht64_weights
+                wu = fwht64_weights.block_fwht64_last(wu, dtype=np.float64)
+                wd = fwht64_weights.block_fwht64_last(wd, dtype=np.float64)
         best, best_d = None, np.inf
         for e in range(N_EXPERT):
             d_gu = float(np.abs(wu - uni[f"blk.{layer}.ffn_gate_up_exps.weight"][e]).max())
@@ -357,7 +402,8 @@ def recover_permutation(uni: dict[str, np.ndarray], hc: dict[str, np.ndarray], l
             d = max(d_gu, d_dn)
             if d < best_d:
                 best, best_d = e, d
-        _check(best_d < 1e-3, f"layer {layer} slot {slot}: no matching uniform expert (best diff {best_d})")
+        tol = 5e-3 if cold_fwht64 else 1e-3
+        _check(best_d < tol, f"layer {layer} slot {slot}: no matching uniform expert (best diff {best_d})")
         perm.append(int(best))
     _check(sorted(perm) == list(range(N_EXPERT)), f"layer {layer}: recovered permutation is not a bijection: {perm}")
     return perm
@@ -407,8 +453,9 @@ def verify_pair(uniform_path: Path, hot_cold_path: Path, *, seed: int, n_tokens:
                 "inkling2.moe.hot_cold.permutation_sha256"):
         _check(key not in meta_u, f"uniform.gguf must not carry {key}")
 
+    cold_fwht64 = bool(meta.get("inkling2.moe.hot_cold.cold_fwht64", False))
     # --- recover the permutation from the weights and check the digest ------
-    perms = {il: recover_permutation(uni, hc, il) for il in MIDDLE_LAYERS}
+    perms = {il: recover_permutation(uni, hc, il, cold_fwht64=cold_fwht64) for il in MIDDLE_LAYERS}
     expected_digest = permutation_digest(perms, E_HOT, BOUNDARY_LAYERS)
     _check(digest == expected_digest,
            f"permutation_sha256 mismatch: metadata {digest} != recomputed {expected_digest}")
@@ -421,7 +468,7 @@ def verify_pair(uniform_path: Path, hot_cold_path: Path, *, seed: int, n_tokens:
     for layer in range(N_LAYER):
         split = layer in MIDDLE_LAYERS
         out_u, diag_u = _moe_layer_forward(uni, layer, x, E_HOT, False)
-        out_h, diag_h = _moe_layer_forward(hc, layer, x, E_HOT, split)
+        out_h, diag_h = _moe_layer_forward(hc, layer, x, E_HOT, split, cold_fwht64=cold_fwht64)
         if split:
             perm = np.asarray(perms[layer])
             mapped = perm[diag_h["top_ids"]]
@@ -437,7 +484,8 @@ def verify_pair(uniform_path: Path, hot_cold_path: Path, *, seed: int, n_tokens:
             print(f"layer {layer}: max|out_uniform - out_hot_cold| = {d:.3e}")
 
     _check(max_weight_diff < 1e-5, f"router weights diverge: {max_weight_diff}")
-    _check(max_out_diff < 1e-5, f"MoE outputs diverge: {max_out_diff}")
+    out_tol = 2e-3 if cold_fwht64 else 1e-5  # rotated weights undergo one F16 round
+    _check(max_out_diff < out_tol, f"MoE outputs diverge: {max_out_diff}")
 
     return {
         "max_weight_diff": max_weight_diff,
@@ -451,13 +499,14 @@ def verify_pair(uniform_path: Path, hot_cold_path: Path, *, seed: int, n_tokens:
 # llama binary equivalence (post-merge check)
 # ---------------------------------------------------------------------------
 
-def run_llama_bin(llama_bin: str, gguf_path: Path, prompt: str, n_predict: int):
+def run_llama_bin(llama_bin: str, gguf_path: Path, prompt: str, n_predict: int,
+                  extra_args: list[str] | None = None):
     import subprocess
 
     cmd = [llama_bin, "-m", str(gguf_path), "-p", prompt, "-n", str(n_predict),
-           "--temp", "0", "--top-k", "1", "--no-display-prompt"]
+           "-no-cnv", "--temp", "0", "--top-k", "1", "--no-display-prompt", *(extra_args or [])]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, f"failed to run {llama_bin}: {exc}"
     if proc.returncode != 0:
@@ -479,6 +528,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--n-tokens", type=int, default=16)
     ap.add_argument("--llama-bin", type=str, default=None,
                     help="llama-completion/llama-perplexity-style binary; runs both GGUFs and diffs stdout")
+    ap.add_argument("--llama-arg", action="append", default=[],
+                    help="extra flag forwarded to --llama-bin (repeatable, e.g. --llama-arg=-ngl --llama-arg=0)")
+    ap.add_argument("--cold-fwht64", action="store_true",
+                    help="rotate cold expert weights with Block-64 Sylvester FWHT and set cold_fwht64 metadata")
     ap.add_argument("--prompt", type=str, default="tok_0 tok_1 tok_2 tok_3 tok_4 tok_5 tok_6 tok_7")
     ap.add_argument("--n-predict", type=int, default=16)
     args = ap.parse_args(argv)
@@ -492,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = Path(tmp.name)
 
     try:
-        built = build_fixture(out_dir, seed=args.seed)
+        built = build_fixture(out_dir, seed=args.seed, cold_fwht64=args.cold_fwht64)
         print(f"wrote {built['uniform']}")
         print(f"wrote {built['hot_cold']}")
         result = verify_pair(built["uniform"], built["hot_cold"], seed=args.seed,
@@ -501,8 +554,8 @@ def main(argv: list[str] | None = None) -> int:
               f"max|dweights|={result['max_weight_diff']:.3e}, layers={result['layers']})")
 
         if args.llama_bin:
-            out_u, err_u = run_llama_bin(args.llama_bin, built["uniform"], args.prompt, args.n_predict)
-            out_h, err_h = run_llama_bin(args.llama_bin, built["hot_cold"], args.prompt, args.n_predict)
+            out_u, err_u = run_llama_bin(args.llama_bin, built["uniform"], args.prompt, args.n_predict, args.llama_arg)
+            out_h, err_h = run_llama_bin(args.llama_bin, built["hot_cold"], args.prompt, args.n_predict, args.llama_arg)
             if out_u is None or out_h is None:
                 print(f"llama-bin check SKIPPED: {err_u or err_h}", file=sys.stderr)
                 print("(expected until the hot/cold C++ branches merge)", file=sys.stderr)

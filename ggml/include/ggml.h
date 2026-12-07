@@ -2397,6 +2397,14 @@ extern "C" {
             int32_t              bonus_stride,
             int32_t              n_expert_total);
 
+    // Optional flags for GGML_OP_MOE_EXPERT_BANKS (op_params[7]):
+    // BONUS_FWHT64 applies block-64 Sylvester FWHT (H_64 = S_64/8) to cur before gu_bonus and fused after SiTU before dn_bonus.
+    #define GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64 (1 << 0)
+
+    GGML_API void ggml_moe_expert_banks_set_flags(
+            struct ggml_tensor * tensor,
+            int32_t              flags);
+
     // a depthwise short convolution with its residual, over the window of its state and the current rows: for channel c,
     // token t and sequence s, with k taps,
     // out[c, t, s] = scale * (x[k-1+t, c, s] + sum_j x[t+j, c, s]*w[j, c] + sum_lag x[k-1-lag+t, c, s]*d[h*k + lag, t + s*n_t])

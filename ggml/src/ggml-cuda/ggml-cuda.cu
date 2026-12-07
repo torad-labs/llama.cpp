@@ -30,6 +30,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/situ-fwht64.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/l2-issue.cuh"
@@ -5343,6 +5344,7 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
     const int32_t base_first   = ggml_get_op_params_i32(dst, 4);
     const int32_t base_stride  = std::max<int32_t>(1, ggml_get_op_params_i32(dst, 5));
     const int64_t n_experts    = ggml_get_op_params_i32(dst, 6) > 0 ? (int64_t) ggml_get_op_params_i32(dst, 6) : gu_base->ne[2];
+    const bool    bonus_fwht64 = (ggml_get_op_params_i32(dst, 7) & GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64) != 0;
 
     const int64_t n_embd    = dst->ne[0];
     const int64_t n_tokens  = dst->ne[1];
@@ -5374,6 +5376,15 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
 
     auto run_bank = [&](const ggml_tensor * gu, const ggml_tensor * dn, ggml_tensor * out_t, bool is_bonus) {
         const int64_t n_ff = gu->ne[1] / 2;
+        const bool do_fwht64 = is_bonus && bonus_fwht64;
+        ggml_cuda_pool_alloc<float> buf_cur_rot(ctx.pool(), do_fwht64 ? (size_t) (n_embd*n_tokens) : 0);
+        ggml_tensor cur_rot_3d = cur_3d;
+        if (do_fwht64) {
+            GGML_ASSERT(n_embd % 64 == 0 && n_ff % 64 == 0);
+            GGML_ASSERT(ggml_is_contiguous(&cur_3d));
+            ggml_cuda_op_block_fwht64_f32((const float *) cur_3d.data, buf_cur_rot.get(), n_tokens, n_embd, ctx.stream());
+            cur_rot_3d = make_f32(buf_cur_rot.get(), n_embd, 1, n_tokens);
+        }
         ggml_cuda_pool_alloc<float> buf_gu(ctx.pool(), (size_t) (2*n_ff*n_used*n_tokens));
         ggml_cuda_pool_alloc<float> buf_glu(ctx.pool(), (size_t) (n_ff*n_used*n_tokens));
         ggml_cuda_pool_alloc<float> buf_dn(ctx.pool(), (size_t) (n_embd*n_used*n_tokens));
@@ -5381,7 +5392,7 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
         ggml_tensor t_gu = make_f32(buf_gu.get(), 2*n_ff, n_used, n_tokens);
         t_gu.op     = GGML_OP_MUL_MAT_ID;
         t_gu.src[0] = const_cast<ggml_tensor *>(gu);
-        t_gu.src[1] = &cur_3d;
+        t_gu.src[1] = do_fwht64 ? &cur_rot_3d : &cur_3d;
         t_gu.src[2] = const_cast<ggml_tensor *>(ids);
         const int32_t first_e  = is_bonus ? bonus_first : base_first;
         const int32_t stride_e = is_bonus ? bonus_stride : base_stride;
@@ -5399,7 +5410,11 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
         ggml_set_op_params_i32(&t_glu, 1, 0);
         ggml_set_op_params_f32(&t_glu, 2, situ_beta);
         ggml_set_op_params_f32(&t_glu, 3, situ_lb);
-        ggml_cuda_op_situ(ctx, &t_glu);
+        if (do_fwht64) {
+            ggml_cuda_op_situ_fwht64(ctx, &t_glu);
+        } else {
+            ggml_cuda_op_situ(ctx, &t_glu);
+        }
 
         ggml_tensor t_dn = make_f32(buf_dn.get(), n_embd, n_used, n_tokens);
         t_dn.op     = GGML_OP_MUL_MAT_ID;

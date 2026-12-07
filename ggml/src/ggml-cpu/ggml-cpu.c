@@ -3097,6 +3097,9 @@ struct ggml_cplan ggml_graph_plan(
                               GGML_PAD(sizeof(float)*(size_t) (n_entries*n_ff_bonus), 64) +
                               GGML_PAD((size_t) n_entries*ggml_row_size(vdt_dnb, n_ff_base), 64) +
                               GGML_PAD((size_t) n_entries*ggml_row_size(vdt_dnx, n_ff_bonus), 64);
+                        if (ggml_get_op_params_i32(node, 7) & GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64) {
+                            cur += GGML_PAD(sizeof(float)*(size_t) (n_tokens*n_embd), 64);
+                        }
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT_SPARSE:
         case GGML_OP_FLASH_ATTN_EXT:

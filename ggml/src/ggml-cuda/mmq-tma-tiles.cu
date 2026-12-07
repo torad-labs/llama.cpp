@@ -2820,7 +2820,9 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
         const int32_t base_first      = ggml_get_op_params_i32(dst, 4);
         const int32_t base_stride     = std::max<int32_t>(1, ggml_get_op_params_i32(dst, 5));
         const int32_t n_experts_total = ggml_get_op_params_i32(dst, 6) > 0 ? ggml_get_op_params_i32(dst, 6) : (int32_t) gu_base->ne[2];
+        const int32_t bank_flags      = ggml_get_op_params_i32(dst, 7);
         if (base_first != 0 || base_stride != 1 || n_experts_total != (int32_t) gu_base->ne[2] ||
+                bank_flags != 0 ||
                 (has_bonus && gu_base->type != gu_bonus->type) ||
                 (has_bonus && dn_base->type != dn_bonus->type)) {
             return false;

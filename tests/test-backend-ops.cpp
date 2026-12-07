@@ -10848,19 +10848,21 @@ struct test_moe_reduce : public test_case {
 struct test_moe_expert_banks : public test_case {
     ggml_type hot_type;
     ggml_type cold_type;
+    int32_t   bank_flags;
+    int       route_mode; // 0 = mixed hot+cold, 1 = all-hot, 2 = all-cold
 
-    const int64_t n_embd   = 256;   // whole K-quant blocks
+    const int64_t n_embd   = 256;   // whole K-quant blocks and multiple of 64
     const int64_t n_ff     = 256;
     const int64_t n_hot    = 3;
     const int64_t n_cold   = 5;
     const int64_t n_used   = 4;
     const int64_t n_tokens = 3;
 
-    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type)
-        : hot_type(hot_type), cold_type(cold_type) {}
+    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0)
+        : hot_type(hot_type), cold_type(cold_type), bank_flags(bank_flags), route_mode(route_mode) {}
 
     std::string vars() override {
-        return VARS_TO_STR2(hot_type, cold_type);
+        return VARS_TO_STR4(hot_type, cold_type, bank_flags, route_mode);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10885,7 +10887,13 @@ struct test_moe_expert_banks : public test_case {
         std::vector<int32_t> values(n_used * n_tokens);
         for (int64_t t = 0; t < n_tokens; t++) {
             for (int64_t s = 0; s < n_used; s++) {
-                values[t*n_used + s] = (int32_t) ((t*n_used + s*3 + 1) % n_expert);
+                if (route_mode == 1) {
+                    values[t*n_used + s] = (int32_t) ((t + s) % n_hot);
+                } else if (route_mode == 2) {
+                    values[t*n_used + s] = (int32_t) (n_hot + ((t + s) % n_cold));
+                } else {
+                    values[t*n_used + s] = (int32_t) ((t*n_used + s*3 + 1) % n_expert);
+                }
             }
         }
         ggml_backend_tensor_set(ids, values.data(), 0, ggml_nbytes(ids));
@@ -10908,6 +10916,9 @@ struct test_moe_expert_banks : public test_case {
         ggml_set_name(weights, "weights");
         ggml_tensor * out = ggml_moe_expert_banks(ctx, gu_base, gu_bonus, dn_base, dn_bonus, cur, ids, weights, 1.0f, 0.0f);
         ggml_moe_expert_banks_set_ranges(out, 0, 1, (int32_t) n_hot, 1, (int32_t) (n_hot + n_cold));
+        if (bank_flags != 0) {
+            ggml_moe_expert_banks_set_flags(out, bank_flags);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -16768,9 +16779,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_router_fuse(8, true, false, true));
     test_cases.emplace_back(new test_moe_router_fuse(5, true, true, true));
 
-    // hot/cold disjoint-range banks: Q4_K hot + Q3_K cold, and F16/F16
+    // hot/cold disjoint-range banks: Q4_K hot + Q3_K cold, F16/F16, plus cold-bank Block-64 FWHT and all-hot/all-cold edge routes
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 1));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 2));
 
     // the attention output tail as one launch: fwht + siglu + the q8_1 copy, feeding an mmvq mat-vec
     test_cases.emplace_back(new test_fwht_siglu_q8(512, 1));

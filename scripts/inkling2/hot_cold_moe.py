@@ -223,8 +223,15 @@ def _replace_info(info, *, shape, nbytes, tensor):
     return replace(info, shape=tuple(int(d) for d in shape), nbytes=int(nbytes), tensor=tensor)
 
 
-def _split_expert_tensor(info, perm, e_hot: int, n_experts: int):
+def _wrap_fwht64_chunk(chunk_fn):
+    import fwht64_weights
+    arr = chunk_fn()
+    return np.ascontiguousarray(fwht64_weights.block_fwht64_last(arr, dtype=arr.dtype))
+
+
+def _split_expert_tensor(info, perm, e_hot: int, n_experts: int, cold_fwht64: bool = False):
     """Split one expert tensor's TensorInfo into (hot, cold) TensorInfos."""
+    from functools import partial
     t = info.tensor
     if t is None:
         raise ValueError("expert tensor has no backing data; cannot split")
@@ -233,6 +240,8 @@ def _split_expert_tensor(info, perm, e_hot: int, n_experts: int):
         if len(t.shape) != 3 or t.shape[0] != n_experts:
             raise ValueError(f"expected a 3-D expert tensor of {n_experts} experts, got shape {t.shape}")
         hot_chunks, cold_chunks = split_expert_chunks(t._chunks, perm, e_hot, n_experts)
+        if cold_fwht64:
+            cold_chunks = [partial(_wrap_fwht64_chunk, c) for c in cold_chunks]
         rows, cols = t.shape[1], t.shape[2]
         dtype = t.dtype if isinstance(t.dtype, np.dtype) else np.dtype(t.dtype)
         hot_t = gguf.LazyChunkedTensor(hot_chunks, (e_hot, rows, cols), dtype)
@@ -243,6 +252,9 @@ def _split_expert_tensor(info, perm, e_hot: int, n_experts: int):
             raise ValueError(f"expected a 3-D expert tensor of {n_experts} experts, got shape {arr.shape}")
         hot_t = np.ascontiguousarray(arr[perm_arr[:e_hot]])
         cold_t = np.ascontiguousarray(arr[perm_arr[e_hot:]])
+        if cold_fwht64:
+            import fwht64_weights
+            cold_t = np.ascontiguousarray(fwht64_weights.block_fwht64_last(cold_t, dtype=cold_t.dtype))
     hot_info = _replace_info(info, shape=hot_t.shape, nbytes=hot_t.nbytes, tensor=hot_t)
     cold_info = _replace_info(info, shape=cold_t.shape, nbytes=cold_t.nbytes, tensor=cold_t)
     return hot_info, cold_info
@@ -267,7 +279,8 @@ def _permute_rows_tensor(info, perm):
     return _replace_info(info, shape=new_arr.shape, nbytes=new_arr.nbytes, tensor=new_arr)
 
 
-def apply_hot_cold_split(tensors: dict, perms_by_layer, e_hot: int, n_experts: int = N_EXPERTS) -> dict:
+def apply_hot_cold_split(tensors: dict, perms_by_layer, e_hot: int, n_experts: int = N_EXPERTS,
+                         cold_fwht64: bool = False) -> dict:
     """Split the MoE expert tensors of every permuted layer in a writer tensors dict.
 
     Replaces `blk.<il>.ffn_gate_up_exps.weight` / `blk.<il>.ffn_down_exps.weight`
@@ -284,7 +297,7 @@ def apply_hot_cold_split(tensors: dict, perms_by_layer, e_hot: int, n_experts: i
             info = tensors.get(name)
             if info is None:
                 raise KeyError(f"model did not produce {name}; hot/cold split requires the packed expert tensor")
-            hot_info, cold_info = _split_expert_tensor(info, perm, e_hot, n_experts)
+            hot_info, cold_info = _split_expert_tensor(info, perm, e_hot, n_experts, cold_fwht64=cold_fwht64)
             tensors[name] = hot_info
             tensors[f"blk.{il}.{base}_cold.weight"] = cold_info
         for name in (f"blk.{il}.ffn_gate_inp.weight", f"blk.{il}.exp_probs_b.bias"):
@@ -300,7 +313,7 @@ def apply_hot_cold_split(tensors: dict, perms_by_layer, e_hot: int, n_experts: i
 # ---------------------------------------------------------------------------
 
 def build_permuted_imatrix(imatrix_path, out_path, perms_by_layer, e_hot, boundary_layers,
-                           n_layers=N_LAYERS, n_experts=N_EXPERTS) -> Path:
+                           n_layers=N_LAYERS, n_experts=N_EXPERTS, cold_fwht64: bool = False) -> Path:
     """Read `imatrix_path` and write a new imatrix to `out_path`.
 
     Middle layers (those in perms_by_layer) get their
@@ -336,7 +349,13 @@ def build_permuted_imatrix(imatrix_path, out_path, perms_by_layer, e_hot, bounda
             arr = np.array(tensor.data)  # expert-major: leading axis is the expert axis
             cold_base = base[: -len(".weight")] + "_cold.weight"
             writer.add_tensor(f"{base}{suffix}", np.ascontiguousarray(arr[perm[:e_hot]]))
-            writer.add_tensor(f"{cold_base}{suffix}", np.ascontiguousarray(arr[perm[e_hot:]]))
+            cold_arr = np.ascontiguousarray(arr[perm[e_hot:]])
+            if cold_fwht64 and suffix == ".in_sum2":
+                import fwht64_weights
+                cold_arr = np.ascontiguousarray(
+                    fwht64_weights.rotate_imatrix_in_sum2_block64(cold_arr).astype(arr.dtype)
+                )
+            writer.add_tensor(f"{cold_base}{suffix}", cold_arr)
             seen.add((il, kind))
         else:
             writer.add_tensor(tensor.name, np.ascontiguousarray(tensor.data))

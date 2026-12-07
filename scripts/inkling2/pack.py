@@ -147,6 +147,8 @@ def build_arg_parser():
     parser.add_argument("--route-hist", type=Path, default=None,
                         help="route_histogram.py JSON artifact to source per-layer expert hit counts from "
                              "(default: read them from the imatrix)")
+    parser.add_argument("--cold-fwht64", action="store_true",
+                        help="apply Block-64 Sylvester FWHT (H_64 = S_64/8) to cold expert banks and their imatrix")
     return parser
 
 
@@ -158,6 +160,8 @@ def main():
     hot_cold = args.hot_cold != "none"
     if args.route_hist is not None and not hot_cold:
         print("warning: --route-hist is ignored unless --hot-cold is set", file=sys.stderr)
+    if args.cold_fwht64 and not hot_cold:
+        parser.error("--cold-fwht64 requires --hot-cold")
     try:
         boundary_layers = hot_cold_moe.parse_boundary_layers(args.boundary_layers)
     except ValueError as exc:
@@ -198,10 +202,12 @@ def main():
                 perms[il] = perm
                 coverage.append(cov)
                 ratios.append(ratio)
-            hot_cold_moe.apply_hot_cold_split(model.gguf_writer.tensors[0], perms, args.e_hot, n_experts)
+            hot_cold_moe.apply_hot_cold_split(model.gguf_writer.tensors[0], perms, args.e_hot, n_experts,
+                                              cold_fwht64=args.cold_fwht64)
             quant_imatrix = Path(tmp) / "imatrix-hot-cold.gguf"
             hot_cold_moe.build_permuted_imatrix(args.imatrix, quant_imatrix, perms, args.e_hot, boundary_layers,
-                                                n_layers=n_layers, n_experts=n_experts)
+                                                n_layers=n_layers, n_experts=n_experts,
+                                                cold_fwht64=args.cold_fwht64)
             hot_cold_plan = (perms, boundary_layers)
             print(f"hot/cold: {sum(coverage) / len(coverage):.4f} mean hot route coverage over {len(coverage)} "
                   f"middle layers (min {min(coverage):.4f}), max rank balance ratio {max(ratios):.4f}",
@@ -222,6 +228,8 @@ def main():
                                  gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
             writer.add_string("inkling2.moe.hot_cold.permutation_sha256",
                               hot_cold_moe.permutation_digest(perms, args.e_hot, boundary, args.ep_ranks))
+            if args.cold_fwht64:
+                writer.add_bool("inkling2.moe.hot_cold.cold_fwht64", True)
         write_descriptors(writer, descriptor)
         if hot_cold:
             patterns = hot_cold_moe.hot_cold_tensor_overrides(args.hot_cold, expert_down=args.expert_down,

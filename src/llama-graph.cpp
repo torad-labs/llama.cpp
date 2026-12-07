@@ -3418,11 +3418,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             throw std::runtime_error("two-bank hot/cold Inkling expert packs do not support LoRA");
         }
 #ifdef GGML_HAS_MOE_EXPERT_BANKS_RANGES
+        const bool cold_fwht64 = hparams.moe_hot_cold_fwht64;
+        if (cold_fwht64 && (up_exps_s || down_exps_s)) {
+            throw std::runtime_error("inkling2: cold_fwht64 two-bank packs do not support per-expert scales");
+        }
         // the fused op applies no per-expert scales; fall back to the general path when the pack carries them
-        if (n_tokens >= 1 && n_tokens <= 256 && !up_exps_s && !down_exps_s) {
+        if (n_tokens >= 1 && (cold_fwht64 || n_tokens <= 256) && !up_exps_s && !down_exps_s) {
             auto * out = ggml_moe_expert_banks(ctx0, gate_up_exps, gate_up_exps_cold, down_exps, down_exps_cold,
                     cur, selected_experts, weights, hparams.situ_beta, hparams.situ_linear_beta);
             ggml_moe_expert_banks_set_ranges(out, 0, 1, (int32_t) e_hot, 1, (int32_t) n_expert);
+            if (cold_fwht64) {
+                ggml_moe_expert_banks_set_flags(out, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64);
+            }
             cb(out, "ffn_moe_out", il);
             return out;
         }
