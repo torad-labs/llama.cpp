@@ -12,6 +12,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "gguf-py"), str(ROOT)]
+try:
+    import hot_cold_moe
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import hot_cold_moe
 import gguf
 import torch
 from conversion.inkling2 import Inkling2Model
@@ -60,7 +65,8 @@ def check_imatrix(path, tensors):
     entries = {entry.name: entry for entry in matrix.tensors}
     unobserved = 0
     for name, info in tensors.items():
-        if not name.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight")):
+        if not name.endswith((".ffn_gate_up_exps.weight", ".ffn_down_exps.weight",
+                              ".ffn_gate_up_exps_cold.weight", ".ffn_down_exps_cold.weight")):
             continue
         experts, _, width = info.shape
         sums = entries.get(name + ".in_sum2")
@@ -112,7 +118,7 @@ def stream_quantize(command, tensors, producer_workers=1):
                 process.kill()
 
 
-def main():
+def build_arg_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="snapshot directory, including all 24 pinned safetensors shards")
     parser.add_argument("output", type=Path, help="new Q3_K_M GGUF path")
@@ -127,9 +133,39 @@ def main():
                         help="routed down projections in Q3_K_M's Q5_K/Q4_K (k-quant, the default), which four cards "
                              "split 512/512/512/768, or in blocks of 32, which they split evenly; README.md gives "
                              "each one's quality, size and KV pool cost")
+    parser.add_argument("--hot-cold", choices=("none",) + tuple(hot_cold_moe.HOT_COLD_PRESETS),
+                        nargs="?", const="option-a", default="none",
+                        help="split middle-layer experts into a W4 hot bank and a W3 cold bank and fold the "
+                             "permutation into the router; bare --hot-cold enables option-a "
+                             "(default: none, single 384-expert banks)")
+    parser.add_argument("--e-hot", type=int, default=hot_cold_moe.DEFAULT_E_HOT,
+                        help="number of hot experts per middle layer (default: %(default)s)")
+    parser.add_argument("--boundary-layers", default=",".join(str(i) for i in hot_cold_moe.DEFAULT_BOUNDARY_LAYERS),
+                        help="comma-separated layer indices kept as single 384-expert W4 banks (default: %(default)s)")
+    parser.add_argument("--ep-ranks", type=int, default=hot_cold_moe.DEFAULT_EP_RANKS,
+                        help="number of EP ranks to balance contiguous expert chunks across (default: %(default)s)")
+    parser.add_argument("--route-hist", type=Path, default=None,
+                        help="route_histogram.py JSON artifact to source per-layer expert hit counts from "
+                             "(default: read them from the imatrix)")
+    return parser
+
+
+def main():
+    parser = build_arg_parser()
     args = parser.parse_args()
     if args.output.exists() or args.threads < 0 or args.buffer_mib <= 0 or args.producer_workers < 1:
         parser.error("output must be a new file, threads nonnegative and buffer size and producer worker count positive")
+    hot_cold = args.hot_cold != "none"
+    if args.route_hist is not None and not hot_cold:
+        print("warning: --route-hist is ignored unless --hot-cold is set", file=sys.stderr)
+    try:
+        boundary_layers = hot_cold_moe.parse_boundary_layers(args.boundary_layers)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if hot_cold and args.e_hot <= 0:
+        parser.error("--e-hot must be positive")
+    if hot_cold and args.ep_ranks < 1:
+        parser.error("--ep-ranks must be >= 1")
     digest = file_checksum(args.imatrix)
     if (args.calibration == "stock-bartowski") != (digest == STOCK_IMATRIX):
         parser.error("the stock-bartowski label requires the pinned matrix and that matrix requires its stock label")
@@ -143,18 +179,57 @@ def main():
         pack = Path(tmp) / "packed.gguf"
         model = Inkling2Model(args.source, gguf.LlamaFileType.MOSTLY_BF16, descriptor)
         model.prepare_tensors()
+        hot_cold_plan = None
+        quant_imatrix = args.imatrix
+        if hot_cold:
+            n_layers = model.block_count
+            n_experts = int(model.hparams.get("n_routed_experts", hot_cold_moe.N_EXPERTS))
+            counts = hot_cold_moe.load_expert_route_counts(args.imatrix, route_hist_path=args.route_hist,
+                                                           n_layers=n_layers, n_experts=n_experts)
+            boundary = set(boundary_layers)
+            if any(b >= n_layers for b in boundary):
+                parser.error(f"boundary layer out of range for {n_layers} layers: {sorted(boundary)}")
+            perms, coverage, ratios = {}, [], []
+            for il in range(n_layers):
+                if il in boundary:
+                    continue
+                perm, cov, ratio = hot_cold_moe.plan_hot_cold_permutation(counts[il], e_hot=args.e_hot,
+                                                                          ep_ranks=args.ep_ranks)
+                perms[il] = perm
+                coverage.append(cov)
+                ratios.append(ratio)
+            hot_cold_moe.apply_hot_cold_split(model.gguf_writer.tensors[0], perms, args.e_hot, n_experts)
+            quant_imatrix = Path(tmp) / "imatrix-hot-cold.gguf"
+            hot_cold_moe.build_permuted_imatrix(args.imatrix, quant_imatrix, perms, args.e_hot, boundary_layers,
+                                                n_layers=n_layers, n_experts=n_experts)
+            hot_cold_plan = (perms, boundary_layers)
+            print(f"hot/cold: {sum(coverage) / len(coverage):.4f} mean hot route coverage over {len(coverage)} "
+                  f"middle layers (min {min(coverage):.4f}), max rank balance ratio {max(ratios):.4f}",
+                  file=sys.stderr, flush=True)
         model.prepare_metadata(vocab_only=False)
         writer = model.gguf_writer
         tensors, = writer.tensors
-        unobserved = check_imatrix(args.imatrix, tensors)
+        unobserved = check_imatrix(quant_imatrix, tensors)
         print(f"Expert matrix rows using unit importance: {unobserved}", file=sys.stderr, flush=True)
         writer.add_uint32("quantize.imatrix.unobserved_expert_rows", unobserved)
         writer.add_string(gguf.Keys.General.SOURCE_REPO_URL, f"https://huggingface.co/{REPO}/tree/{REVISION}")
         writer.add_string("quantize.imatrix.source", args.calibration)
         writer.add_string("quantize.imatrix.sha256", digest)
+        if hot_cold_plan is not None:
+            perms, boundary = hot_cold_plan
+            writer.add_uint32("inkling2.moe.hot_cold.e_hot", args.e_hot)
+            writer.add_key_value("inkling2.moe.hot_cold.boundary_layers", [int(b) for b in boundary],
+                                 gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT32)
+            writer.add_string("inkling2.moe.hot_cold.permutation_sha256",
+                              hot_cold_moe.permutation_digest(perms, args.e_hot, boundary, args.ep_ranks))
         write_descriptors(writer, descriptor)
-        overrides = [arg for pattern in EXPERT_DOWN[args.expert_down] for arg in ("--tensor-type", pattern)]
-        command = [str(args.quantizer.resolve()), "--tensor-stdin", "--imatrix", str(args.imatrix), *overrides,
+        if hot_cold:
+            patterns = hot_cold_moe.hot_cold_tensor_overrides(args.hot_cold, expert_down=args.expert_down,
+                                                              boundary_layers=boundary_layers, n_layers=n_layers)
+        else:
+            patterns = EXPERT_DOWN[args.expert_down]
+        overrides = [arg for pattern in patterns for arg in ("--tensor-type", pattern)]
+        command = [str(args.quantizer.resolve()), "--tensor-stdin", "--imatrix", str(quant_imatrix), *overrides,
                    "--max-buffer-size", str(args.buffer_mib), str(descriptor), str(pack), "Q3_K_M", str(args.threads)]
         stream_quantize(command, tensors, args.producer_workers)
         os.link(pack, args.output)
