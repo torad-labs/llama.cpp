@@ -2,6 +2,7 @@
 #include "inkling2-attention.h"
 #include "ggml-alloc.h"
 #include "../llama-memory-hybrid-iswa.h"
+#include "gguf.h"
 
 #include <algorithm>
 #include <array>
@@ -222,7 +223,7 @@ bool llama_model_inkling2::load_tensors(llama_model_loader & ml) {
     return true;
 }
 
-void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
+void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     if (hparams.n_vocab_unpadded != vocab.n_tokens()) {
@@ -292,8 +293,54 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
-        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
-        layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+        // hot/cold two-bank experts: the cold bank carries experts [n_hot, n_expert), the hot bank [0, n_hot).
+        // the probe reads the file metadata: a tensor exists either as a loaded weight (file load) or only as a
+        // GGUF metadata entry (llama_model_init_from_user), so both are checked
+        static const auto tensor_ne = [](const llama_model_loader & loader, const std::string & name) -> const int64_t * {
+            if (const ggml_tensor * t = loader.get_tensor_meta(name.c_str())) {
+                return t->ne;
+            }
+            if (loader.metadata != nullptr) {
+                const int64_t id = gguf_find_tensor(loader.metadata, name.c_str());
+                return id >= 0 ? gguf_get_tensor_ne(loader.metadata, id) : nullptr;
+            }
+            return nullptr;
+        };
+        const std::string gu_cold_name = tn(LLM_TENSOR_FFN_GATE_UP_EXPS_COLD, "weight", i).str();
+        const std::string dn_cold_name = tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD,    "weight", i).str();
+        const int64_t * gu_cold_ne = tensor_ne(ml, gu_cold_name);
+        const int64_t * dn_cold_ne = tensor_ne(ml, dn_cold_name);
+        if (gu_cold_ne != nullptr || dn_cold_ne != nullptr) {
+            if (gu_cold_ne == nullptr || dn_cold_ne == nullptr) {
+                throw std::runtime_error(format("inkling2: layer %d has only one of ffn_gate_up_exps_cold / ffn_down_exps_cold; the two-bank pack must carry both", i));
+            }
+            const int64_t * gu_hot_ne   = tensor_ne(ml, tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i).str());
+            const int64_t * dn_hot_ne   = tensor_ne(ml, tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i).str());
+            if (gu_hot_ne == nullptr || dn_hot_ne == nullptr) {
+                throw std::runtime_error(format("inkling2: layer %d is missing the hot bank (ffn_gate_up_exps / ffn_down_exps) alongside the cold one", i));
+            }
+            const int64_t n_hot  = gu_hot_ne[2];
+            const int64_t n_cold = gu_cold_ne[2];
+            if (n_hot <= 0 || n_cold <= 0 || n_hot + n_cold != n_expert) {
+                throw std::runtime_error(format("inkling2: layer %d hot/cold expert banks do not add up to n_expert (%ld + %ld != %ld)", i, (long) n_hot, (long) n_cold, (long) n_expert));
+            }
+            if (gu_hot_ne[0] != n_embd || gu_hot_ne[1] != 2*n_ff_exp ||
+                gu_cold_ne[0] != n_embd || gu_cold_ne[1] != 2*n_ff_exp) {
+                throw std::runtime_error(format("inkling2: layer %d hot/cold gate_up expert banks have unexpected shape", i));
+            }
+            if (dn_hot_ne[2] != n_hot || dn_cold_ne[2] != n_cold ||
+                dn_hot_ne[0] != n_ff_exp || dn_hot_ne[1] != n_embd ||
+                dn_cold_ne[0] != n_ff_exp || dn_cold_ne[1] != n_embd) {
+                throw std::runtime_error(format("inkling2: layer %d hot/cold down expert banks do not match the gate_up banks", i));
+            }
+            layer.ffn_gate_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS,      "weight", i), {n_embd, 2*n_ff_exp, n_hot}, 0);
+            layer.ffn_gate_up_exps_cold = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS_COLD, "weight", i), {n_embd, 2*n_ff_exp, n_cold}, 0);
+            layer.ffn_down_exps         = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,         "weight", i), {n_ff_exp, n_embd, n_hot}, 0);
+            layer.ffn_down_exps_cold    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_COLD,    "weight", i), {n_ff_exp, n_embd, n_cold}, 0);
+        } else {
+            layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
+            layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
+        }
     }
 }
 
@@ -1190,13 +1237,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cur = build_moe_ffn(moe_in, l.ffn_gate_inp, nullptr, nullptr, l.ffn_down_exps, l.ffn_exp_probs_b,
             hparams.n_expert, hparams.n_expert_used(il), LLM_FFN_SITU, true, hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il, router_logits, l.ffn_gate_up_exps,
-            l.ffn_up_exps_s, l.ffn_gate_exps_s, l.ffn_down_exps_s);
+            l.ffn_up_exps_s, l.ffn_gate_exps_s, l.ffn_down_exps_s, nullptr, nullptr, 1e-5f,
+            l.ffn_gate_up_exps_cold, l.ffn_down_exps_cold);
     if (seq_rows) {
         const auto counts = ubatch.device_rows(cparams.n_seq_devices);
         cur = ggml_backend_meta_reduce(ctx0, cur);
         cur = ggml_backend_meta_scatter(ctx0, cur, 1, counts.data(), counts.size());
-    } else if (model.experts_split_by_expert() || (l.ffn_down_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS)) {
-        // Each card's local expert contributions are summed after the slot sum.
+    } else if (model.experts_split_by_expert()
+            || (l.ffn_down_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS)
+            || (l.ffn_down_exps_cold != nullptr && (l.ffn_down_exps_cold->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS))
+            || (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.n_devices() > 1 && cur->op == GGML_OP_MOE_EXPERT_BANKS)) {
+        // meta_reduce (CONT+META) requires a LOCAL input; the mul_mat_id fallback yields LOCAL only under by-expert
+        // split, and the banks op is LOCAL in both -sm tensor layouts. The row-split path yields PARTIAL/MIRRORED,
+        // which the meta backend all-reduces itself, so it must not be reduced here.
         cur = ggml_backend_meta_reduce(ctx0, cur);
     }
     cur = convolve_hidden(cur, l.ffn_post_conv, hidden, hidden_offset + n_embd, hwindows, il);

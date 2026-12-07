@@ -164,8 +164,14 @@ static tensor_category tensor_get_category(const std::string & tensor_name) {
 
 // check if tensor is a MoE expert tensor (used by GGML_OP_MUL_MAT_ID)
 static bool tensor_is_expert(const std::string & tensor_name) {
-    return tensor_name.find("_exps.")   != std::string::npos ||
-           tensor_name.find("_chexps.") != std::string::npos;
+    return tensor_name.find("_exps.")      != std::string::npos ||
+           tensor_name.find("_chexps.")    != std::string::npos ||
+           tensor_name.find("_exps_cold.") != std::string::npos;
+}
+
+// hot/cold two-bank expert banks carry "_exps_cold." in their names (Inkling 2 W3 cold experts)
+static bool tensor_is_cold_bank(const std::string & tensor_name) {
+    return tensor_name.find("_exps_cold.") != std::string::npos;
 }
 
 // check if category is for attention-v-like tensors (more sensitive to quantization)
@@ -741,7 +747,8 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             new_type = i_layer < n_layer/8 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K;
         }
         else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M) {
-            new_type = i_layer < n_layer/16 ? GGML_TYPE_Q5_K
+            new_type = tensor_is_cold_bank(name) ? GGML_TYPE_Q3_K // the cold (W3) bank ships Q3_K
+                     : i_layer < n_layer/16 ? GGML_TYPE_Q5_K
                      : arch != LLM_ARCH_FALCON || use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q4_K
                      : GGML_TYPE_Q3_K;
         }
