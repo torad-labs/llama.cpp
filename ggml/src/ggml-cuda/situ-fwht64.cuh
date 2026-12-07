@@ -10,10 +10,11 @@
 // D = 4608, I = 2304 and TP4 I_loc = 576 are all exact multiples of 64, so block-64 never straddles a shard.
 
 // Applies H_64 block-wise along row_dim of an (n_rows x row_dim) F32 matrix (row_dim % 64 == 0).
-// src_row_stride is the distance in floats between consecutive source rows (0 or row_dim for dense).
-// dst is written densely with row stride row_dim; src == dst selects in-place when src_row_stride == row_dim.
+// src_row_stride is the distance in floats between consecutive source rows (< 0 defaults to row_dim;
+// 0 and overlapping strides are valid for out-of-place src != dst). dst is written densely with row
+// stride row_dim; in-place (src == dst) requires dense non-overlapping rows (stride == row_dim).
 void ggml_cuda_op_block_fwht64_f32(const float * src, float * dst, int64_t n_rows, int64_t row_dim,
-                                   cudaStream_t stream, int64_t src_row_stride = 0);
+                                   cudaStream_t stream, int64_t src_row_stride = -1);
 
 // Fused SiTU + Block-64 FWHT. Each row of gu_src holds [gate (n_ff) | up (n_ff)] contiguously
 // (the ggml_cuda_op_situ layout with src1 == nullptr), n_ff % 64 == 0. Each warp owns one 64-element

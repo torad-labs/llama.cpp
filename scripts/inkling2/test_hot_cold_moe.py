@@ -626,3 +626,34 @@ def test_bf16_lazy_chunked_split_and_lazy_numpy_router_fold(tmp_path):
     np.testing.assert_allclose(by_name["blk.0.ffn_gate_up_exps_cold.weight.in_sum"], 0.125, atol=1e-6)
     np.testing.assert_allclose(by_name["blk.0.ffn_gate_up_exps_cold.weight.counts"],
                                np.arange(1, n_exp + 1, dtype=np.float32)[perm[e_hot:]], atol=0.0)
+
+
+def test_non_chunked_expert_split_is_lazy_and_rejects_monolithic_lazy_numpy():
+    from gguf.gguf_writer import TensorInfo
+    from gguf.constants import GGMLQuantizationType
+    import fwht64_weights
+
+    rng = np.random.default_rng(999)
+    n_exp, e_hot, rows, cols = 6, 2, 4, 64
+    perm = [3, 1, 5, 0, 4, 2]
+    arr = rng.standard_normal((n_exp, rows, cols)).astype(np.float32)
+
+    info = TensorInfo(shape=arr.shape, dtype=GGMLQuantizationType.F32, nbytes=arr.nbytes, tensor=arr)
+    hot_info, cold_info = hot_cold_moe._split_expert_tensor(info, perm, e_hot, n_exp, cold_fwht64=True)
+    assert isinstance(hot_info.tensor, gguf.LazyChunkedTensor)
+    assert isinstance(cold_info.tensor, gguf.LazyChunkedTensor)
+    np.testing.assert_allclose(_collect(hot_info.tensor), arr[perm[:e_hot]], atol=0.0)
+    np.testing.assert_allclose(
+        _collect(cold_info.tensor),
+        fwht64_weights.block_fwht64_last(arr[perm[e_hot:]], dtype=np.float32),
+        atol=1e-6,
+    )
+
+    lazy_mono = gguf.LazyNumpyTensor(
+        meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.float32, arr.shape),
+        args=(arr,),
+        func=lambda a: a.copy(),
+    )
+    mono_info = TensorInfo(shape=arr.shape, dtype=GGMLQuantizationType.F32, nbytes=arr.nbytes, tensor=lazy_mono)
+    with pytest.raises(TypeError, match="LazyChunkedTensor"):
+        hot_cold_moe._split_expert_tensor(mono_info, perm, e_hot, n_exp)

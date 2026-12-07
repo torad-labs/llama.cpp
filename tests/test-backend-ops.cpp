@@ -10850,7 +10850,7 @@ struct test_moe_expert_banks : public test_case {
     ggml_type cold_type;
     int32_t   bank_flags;
     int       route_mode; // 0 = mixed hot+cold, 1 = all-hot, 2 = all-cold
-    bool      strided_cur;
+    int       cur_layout; // 0 = dense, 1 = padded stride, 2 = overlapping stride, 3 = broadcast (nb2 = 0)
 
     const int64_t n_embd   = 256;   // whole K-quant blocks and multiple of 64
     const int64_t n_ff     = 256;
@@ -10859,11 +10859,11 @@ struct test_moe_expert_banks : public test_case {
     const int64_t n_used   = 4;
     const int64_t n_tokens = 3;
 
-    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0, bool strided_cur = false)
-        : hot_type(hot_type), cold_type(cold_type), bank_flags(bank_flags), route_mode(route_mode), strided_cur(strided_cur) {}
+    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0, int cur_layout = 0)
+        : hot_type(hot_type), cold_type(cold_type), bank_flags(bank_flags), route_mode(route_mode), cur_layout(cur_layout) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(hot_type, cold_type, bank_flags, route_mode, strided_cur);
+        return VARS_TO_STR5(hot_type, cold_type, bank_flags, route_mode, cur_layout);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10879,7 +10879,7 @@ struct test_moe_expert_banks : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (t->type != GGML_TYPE_I32) {
+            if (t->type != GGML_TYPE_I32 && t->view_src == NULL) {
                 init_tensor_uniform(t);
             }
         }
@@ -10910,10 +10910,19 @@ struct test_moe_expert_banks : public test_case {
         ggml_set_name(dn_base, "dn_base");
         ggml_set_name(dn_bonus, "dn_bonus");
         ggml_tensor * cur = nullptr;
-        if (strided_cur) {
+        if (cur_layout == 1) {
             ggml_tensor * cur_pad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd + 16, 1, n_tokens);
             ggml_set_name(cur_pad, "cur_pad");
             cur = ggml_view_3d(ctx, cur_pad, n_embd, 1, n_tokens, cur_pad->nb[1], cur_pad->nb[2], 0);
+        } else if (cur_layout == 2) {
+            const int64_t overlap = n_embd / 2;
+            ggml_tensor * cur_ovl = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd + (n_tokens - 1) * overlap);
+            ggml_set_name(cur_ovl, "cur_ovl");
+            cur = ggml_view_3d(ctx, cur_ovl, n_embd, 1, n_tokens, (size_t) n_embd * sizeof(float), (size_t) overlap * sizeof(float), 0);
+        } else if (cur_layout == 3) {
+            ggml_tensor * cur_bcast = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, 1);
+            ggml_set_name(cur_bcast, "cur_bcast");
+            cur = ggml_view_3d(ctx, cur_bcast, n_embd, 1, n_tokens, cur_bcast->nb[1], 0, 0);
         } else {
             cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
         }
@@ -16794,7 +16803,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 1));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 2));
-    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0, true));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0, 1));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0, 2));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0, 3));
 
     // the attention output tail as one launch: fwht + siglu + the q8_1 copy, feeding an mmvq mat-vec
     test_cases.emplace_back(new test_fwht_siglu_q8(512, 1));

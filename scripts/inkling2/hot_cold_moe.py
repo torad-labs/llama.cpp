@@ -255,20 +255,25 @@ def _split_expert_tensor(info, perm, e_hot: int, n_experts: int, cold_fwht64: bo
         )
     else:
         if isinstance(t, gguf.LazyNumpyTensor):
-            t = gguf.LazyNumpyTensor.to_eager(t)
+            raise TypeError(
+                "hot/cold expert bank splitting requires LazyChunkedTensor, not monolithic LazyNumpyTensor "
+                "(materializing a full expert bank violates the host-memory budget)"
+            )
         arr = np.asarray(t)
         if arr.ndim != 3 or arr.shape[0] != n_experts:
             raise ValueError(f"expected a 3-D expert tensor of {n_experts} experts, got shape {arr.shape}")
-        hot_t = np.ascontiguousarray(arr[perm_arr[:e_hot]])
+        if cold_fwht64 and not np.issubdtype(arr.dtype, np.floating):
+            raise ValueError(f"cold_fwht64 requires floating-point expert weights, got {arr.dtype}")
+
+        def _slice_expert(src, idx: int):
+            return np.ascontiguousarray(src[idx:idx + 1])
+
+        hot_chunks = [partial(_slice_expert, arr, int(e)) for e in perm_arr[:e_hot]]
+        cold_chunks = [partial(_slice_expert, arr, int(e)) for e in perm_arr[e_hot:]]
         if cold_fwht64:
-            if not np.issubdtype(arr.dtype, np.floating):
-                raise ValueError(f"cold_fwht64 requires floating-point expert weights, got {arr.dtype}")
-            import fwht64_weights
-            cold_t = np.empty((n_experts - e_hot, arr.shape[1], arr.shape[2]), dtype=arr.dtype)
-            for out_idx, src_idx in enumerate(perm_arr[e_hot:]):
-                cold_t[out_idx] = fwht64_weights.block_fwht64_last(arr[src_idx], dtype=arr.dtype)
-        else:
-            cold_t = np.ascontiguousarray(arr[perm_arr[e_hot:]])
+            cold_chunks = [partial(_wrap_fwht64_chunk, c) for c in cold_chunks]
+        hot_t = gguf.LazyChunkedTensor(hot_chunks, (e_hot, arr.shape[1], arr.shape[2]), arr.dtype)
+        cold_t = gguf.LazyChunkedTensor(cold_chunks, (n_experts - e_hot, arr.shape[1], arr.shape[2]), arr.dtype)
     hot_info = _replace_info(info, shape=hot_logical_shape, nbytes=hot_t.nbytes, tensor=hot_t)
     cold_info = _replace_info(info, shape=cold_logical_shape, nbytes=cold_t.nbytes, tensor=cold_t)
     return hot_info, cold_info

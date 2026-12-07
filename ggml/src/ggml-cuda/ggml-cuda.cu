@@ -13981,10 +13981,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             };
             const bool fwht64 = (ggml_get_op_params_i32(op, 7) & GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64) != 0;
             const ggml_tensor * cur = op->src[4];
-            const size_t cur_tok_nb = (cur != nullptr && cur->ne[1] == op->ne[1] && cur->ne[2] == 1) ? cur->nb[1] : (cur != nullptr ? cur->nb[2] : 0);
-            const bool cur_ok = cur != nullptr && cur->type == GGML_TYPE_F32 &&
-                (!fwht64 || (cur->nb[0] == sizeof(float) && cur_tok_nb % sizeof(float) == 0 &&
-                             op->ne[0] % 64 == 0 && (op->src[3] == nullptr || op->src[3]->ne[0] % 64 == 0)));
+            const bool cur_is_2d = cur != nullptr && cur->ne[1] == op->ne[1] && cur->ne[2] == 1;
+            const size_t cur_tok_nb = cur == nullptr ? 0 : (cur_is_2d ? cur->nb[1] : cur->nb[2]);
+            const size_t cur_row_nb = (size_t) op->ne[0] * sizeof(float);
+            const bool cur_stride_ok = cur != nullptr && cur->nb[0] == sizeof(float) &&
+                (op->ne[1] <= 1 || (cur_tok_nb >= cur_row_nb && cur_tok_nb % sizeof(float) == 0 &&
+                    (cur_is_2d || (cur->nb[1] > 0 && cur->nb[2] >= cur->nb[1] && cur->nb[2] % cur->nb[1] == 0))));
+            const bool cur_ok = cur != nullptr && cur->type == GGML_TYPE_F32 && cur_stride_ok &&
+                (!fwht64 || (op->ne[0] % 64 == 0 && (op->src[3] == nullptr || op->src[3]->ne[0] % 64 == 0)));
             return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
                 op->src[0] != nullptr && op->src[2] != nullptr &&
                 cur_ok && op->src[5] != nullptr && op->src[6] != nullptr &&

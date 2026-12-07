@@ -80,8 +80,7 @@ static __global__ __launch_bounds__(32 * SITU_FWHT64_WARPS_PER_BLOCK) void situ_
 void ggml_cuda_op_block_fwht64_f32(const float * src, float * dst, int64_t n_rows, int64_t row_dim,
                                    cudaStream_t stream, int64_t src_row_stride) {
     GGML_ASSERT(row_dim % 64 == 0);
-    const int64_t stride         = src_row_stride > 0 ? src_row_stride : row_dim;
-    GGML_ASSERT(stride >= row_dim);
+    const int64_t stride         = src_row_stride >= 0 ? src_row_stride : row_dim;
     GGML_ASSERT(src != dst || stride == row_dim);
     const int64_t blocks_per_row = row_dim / 64;
     const int64_t total_warps    = n_rows * blocks_per_row;
