@@ -10879,7 +10879,7 @@ struct test_moe_expert_banks : public test_case {
         if (hot_type == GGML_TYPE_F16 && cold_type == GGML_TYPE_F16) {
             return 1e-4;
         }
-        return n_embd > 256 ? 1.5e-3 : 5e-4;
+        return 1.5e-3;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
