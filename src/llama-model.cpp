@@ -503,10 +503,11 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // Each card holds a quarter of Inkling 2's experts whole: their hidden width of 2,304 is 9 K-quant blocks, which a
     // split of its rows gives out 3/2/2/2, and every layer waits for the card with 3
-    const bool inkling2_experts = has_layer && meta_name_is_one_of(block, {"ffn_gate_up_exps.weight", "ffn_down_exps.weight"});
+    const bool is_exps_cold = block.find("_exps_cold.") != std::string_view::npos;
+    const bool inkling2_experts = has_layer && meta_name_is_one_of(block, {"ffn_gate_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps_cold.weight", "ffn_down_exps_cold.weight"});
     const bool by_expert = (tensor->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS) ||
         (ud->model->experts_split_by_expert() && inkling2_experts);
-    const bool experts = has_layer && meta_name_is_one_of(block, {"ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_gate_up_exps.weight", "ffn_down_exps.weight"});
+    const bool experts = has_layer && meta_name_is_one_of(block, {"ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_gate_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps_cold.weight", "ffn_down_exps_cold.weight"});
     if (by_expert || (ud->model->split_mode() == LLAMA_SPLIT_MODE_DATA && experts)) {
         GGML_ASSERT(tensor->ne[2] >= (int64_t) ud->n_devices);
         ggml_backend_meta_split_state split = {GGML_BACKEND_SPLIT_AXIS_2, {0}, {1}, 1};
@@ -582,7 +583,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         meta_name_is_one_of(tensor_name, {"token_embd.weight", "token_embd_norm.weight", "output_norm.weight", "output_res_query.weight"}) ||
         meta_name_is_scale(block);
     const bool pattern_ink_standard = meta_name_is_one_of(block, {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight",
-            "ffn_gate_up_exps.weight", "ffn_down_exps.weight"}) || tensor_name == "output.weight";
+            "ffn_gate_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps_cold.weight", "ffn_down_exps_cold.weight"}) || tensor_name == "output.weight";
     const bool pattern_r_cache = cache_stem == "cache_r";
 
     const bool is_inkling2 = ud->model->arch == LLM_ARCH_INKLING2;
@@ -639,8 +640,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool pattern_ffn_up_bias = meta_name_is_one_of(bias, {"ffn_up", "ffn_up_exps"});
     const bool pattern_ffn_gate_weight = meta_name_is_one_of(weight, {"ffn_gate", "ffn_gate_exps"});
     const bool pattern_ffn_gate_bias = meta_name_is_one_of(bias, {"ffn_gate", "ffn_gate_exps"});
-    const bool pattern_ffn_gate_up_weight = meta_name_is_one_of(weight, {"ffn_gate_up", "ffn_gate_up_exps"});
-    const bool pattern_ffn_down_weight = meta_name_is_one_of(weight, {"ffn_down", "ffn_down_exps"});
+    const bool pattern_ffn_gate_up_weight = meta_name_is_one_of(weight, {"ffn_gate_up", "ffn_gate_up_exps", "ffn_gate_up_exps_cold"});
+    const bool pattern_ffn_down_weight = meta_name_is_one_of(weight, {"ffn_down", "ffn_down_exps", "ffn_down_exps_cold"});
     const bool pattern_ffn_down_bias = bias == "ffn_down";
     const bool pattern_ffn_down_exps_bias = bias == "ffn_down_exps";
     const bool pattern_ffn_up_shexp_weight = weight == "ffn_up_shexp";
@@ -896,10 +897,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
         }
         if (pattern_ffn_gate_up_weight) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", is_exps_cold ? "ffn_down_exps_cold.weight" : "ffn_down_exps.weight");
         }
         if (pattern_ffn_down_weight) {
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", is_exps_cold ? "ffn_down_exps_cold.weight" : "ffn_down_exps.weight");
         }
         if (pattern_ffn_down_bias) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
@@ -2379,6 +2380,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 for (auto & l : layers) {
                     auto * gate = l.ffn_gate_up_exps;
                     auto * down = l.ffn_down_exps;
+                    if (l.ffn_gate_up_exps_cold != nullptr || l.ffn_down_exps_cold != nullptr) {
+                        continue; // hot/cold two-bank layers are not rotated into 8/9 + 1/9 banks
+                    }
                     if (gate && down && gate->type == GGML_TYPE_Q3_K && gate->ne[1] == 4608 && down->ne[0] == 2304 &&
                             (down->type == GGML_TYPE_Q4_K || down->type == GGML_TYPE_Q5_K) && down->ne[2] % 4 == 0 &&
                             ggml_get_tensor(ctx->second.get(), gate->name) == gate && ggml_get_tensor(ctx->second.get(), down->name) == down) {
@@ -3184,9 +3188,10 @@ bool llama_model::decide_experts_split_by_expert() const {
         }
     }
     for (const auto & layer : layers) {
-        const ggml_tensor * down = layer.ffn_down_exps;
-        if (down != nullptr && n_dev > 1 && (down->ne[0] % n_dev != 0 || down->ne[0]/n_dev % ggml_blck_size(down->type) != 0)) {
-            return true;
+        for (const ggml_tensor * down : {layer.ffn_down_exps, layer.ffn_down_exps_cold}) {
+            if (down != nullptr && n_dev > 1 && (down->ne[0] % n_dev != 0 || down->ne[0]/n_dev % ggml_blck_size(down->type) != 0)) {
+                return true;
+            }
         }
     }
     return false;

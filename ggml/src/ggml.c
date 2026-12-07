@@ -5683,6 +5683,10 @@ struct ggml_tensor * ggml_moe_expert_banks(
     ggml_set_op_params_f32(result, 1, situ_lb);
     ggml_set_op_params_i32(result, 2, 0);
     ggml_set_op_params_i32(result, 3, 1);
+    ggml_set_op_params_i32(result, 4, 0);
+    ggml_set_op_params_i32(result, 5, 1);
+    ggml_set_op_params_i32(result, 6, 0);
+    ggml_set_op_params_i32(result, 7, 0);
     result->op     = GGML_OP_MOE_EXPERT_BANKS;
     result->src[0] = gu_base;
     result->src[1] = gu_bonus;
@@ -5702,6 +5706,31 @@ void ggml_moe_expert_banks_set_bonus_range(
     GGML_ASSERT(bonus_first >= 0 && bonus_stride >= 1);
     ggml_set_op_params_i32(tensor, 2, bonus_first);
     ggml_set_op_params_i32(tensor, 3, bonus_stride);
+}
+
+void ggml_moe_expert_banks_set_ranges(
+        struct ggml_tensor * tensor,
+        int32_t              base_first,
+        int32_t              base_stride,
+        int32_t              bonus_first,
+        int32_t              bonus_stride,
+        int32_t              n_expert_total) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_MOE_EXPERT_BANKS);
+    GGML_ASSERT(base_first >= 0 && base_stride >= 1);
+    GGML_ASSERT(bonus_first >= 0 && bonus_stride >= 1);
+    GGML_ASSERT(n_expert_total >= 0);
+    ggml_set_op_params_i32(tensor, 2, bonus_first);
+    ggml_set_op_params_i32(tensor, 3, bonus_stride);
+    ggml_set_op_params_i32(tensor, 4, base_first);
+    ggml_set_op_params_i32(tensor, 5, base_stride);
+    ggml_set_op_params_i32(tensor, 6, n_expert_total);
+}
+
+void ggml_moe_expert_banks_set_flags(
+        struct ggml_tensor * tensor,
+        int32_t              flags) {
+    GGML_ASSERT(tensor && tensor->op == GGML_OP_MOE_EXPERT_BANKS);
+    ggml_set_op_params_i32(tensor, 7, flags);
 }
 
 // ggml_short_conv

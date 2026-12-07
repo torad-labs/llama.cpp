@@ -235,6 +235,7 @@ struct llama_hparams {
     float    kda_gate_lower_bound = -INFINITY;
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch
+    bool     moe_hot_cold_fwht64  = false;  // block-64 Sylvester FWHT on cold MoE bank activations
 
     // hrm-text (looped H/L stacks)
     uint32_t n_hrm_layers_per_stack = 0;

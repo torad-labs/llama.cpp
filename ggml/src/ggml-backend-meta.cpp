@@ -2543,14 +2543,44 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
             case GGML_OP_MOE_EXPERT_BANKS: {
-                GGML_ASSERT(meta_expert_banks(tensor->src[0]) && !meta_expert_bonus(tensor->src[0]));
-                GGML_ASSERT(meta_expert_bonus(tensor->src[1]));
-                GGML_ASSERT(meta_expert_banks(tensor->src[2]) && !meta_expert_bonus(tensor->src[2]));
-                GGML_ASSERT(meta_expert_bonus(tensor->src[3]));
                 GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                 GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
-                split_state = {GGML_BACKEND_SPLIT_AXIS_LOCAL, {0}, {1}, 1};
+                if (tensor->src[0] != nullptr && meta_expert_banks(tensor->src[0])) {
+                    // rotated META_EXPERT_BANKS banks
+                    GGML_ASSERT(!meta_expert_bonus(tensor->src[0]));
+                    GGML_ASSERT(meta_expert_bonus(tensor->src[1]));
+                    GGML_ASSERT(meta_expert_banks(tensor->src[2]) && !meta_expert_bonus(tensor->src[2]));
+                    GGML_ASSERT(meta_expert_bonus(tensor->src[3]));
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_LOCAL, {0}, {1}, 1};
+                    break;
+                }
+                // hot/cold disjoint-range banks as regular meta tensors
+                const bool mirrored = src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                                      src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+                const bool hidden = src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1 &&
+                                    src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_0;
+                const bool experts = src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2 &&
+                                     src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_2;
+                GGML_ASSERT(mirrored || hidden || experts);
+                if (experts) {
+                    // the per-rank offset assumes contiguous per-rank chunks
+                    for (int i = 0; i < 4; ++i) { GGML_ASSERT(src_ss[i].n_segments == 1 && src_ss[i].nr[0] == 1); }
+                }
+                if (hidden) {
+                    // per rank the gate/up slice is twice the down projection's rows
+                    for (size_t j = 0; j < n_bufs; ++j) {
+                        int64_t gu0 = 0, gu1 = 0, dn0 = 0, dn1 = 0;
+                        for (size_t seg = 0; seg < src_ss[0].n_segments; ++seg) {
+                            gu0 += src_ss[0].ne[seg*n_bufs + j]*src_ss[0].nr[seg];
+                            gu1 += src_ss[1].ne[seg*n_bufs + j]*src_ss[1].nr[seg];
+                            dn0 += src_ss[2].ne[seg*n_bufs + j]*src_ss[2].nr[seg];
+                            dn1 += src_ss[3].ne[seg*n_bufs + j]*src_ss[3].nr[seg];
+                        }
+                        GGML_ASSERT(gu0 == 2*dn0 && gu1 == 2*dn1);
+                    }
+                }
+                split_state = {mirrored ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_LOCAL, {0}, {1}, 1};
             } break;
             case GGML_OP_MUL_MAT:
             case GGML_OP_MUL_MAT_ID: {
@@ -3022,6 +3052,8 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
     const bool local_view = tensor->op == GGML_OP_VIEW && ggml_backend_meta_has_stream_view(tensor->src[0]);
     int64_t scatter_offset = 0;
     int64_t expert_offset = 0;
+    int64_t bank_base_offset = 0;
+    int64_t bank_bonus_offset = 0;
     ggml_backend_meta_view_layout view_layout;
     const bool expert_bank = tensor->op == GGML_OP_VIEW && meta_expert_banks(tensor);
     const bool sliced_view = (tensor->op == GGML_OP_VIEW || tensor->op == GGML_OP_NONE) && !expert_bank && !stream_view && !local_view && tensor->view_src != nullptr &&
@@ -3175,12 +3207,37 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
         }
 
         if (tensor->op == GGML_OP_MOE_EXPERT_BANKS) {
-            ggml_moe_expert_banks_set_bonus_range(t_ij, (int32_t) j, (int32_t) n_simple_bufs);
+            if (tensor->src[0] != nullptr && meta_expert_banks(tensor->src[0])) {
+                ggml_moe_expert_banks_set_bonus_range(t_ij, (int32_t) j, (int32_t) n_simple_bufs);
+            } else {
+                // hot/cold banks as regular meta tensors: offset the global expert ids per rank when split along the expert axis
+                const bool expert_axis = ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_2;
+                if (expert_axis) {
+                    const int32_t base_stride  = std::max<int32_t>(1, ggml_get_op_params_i32(t_ij, 5));
+                    const int32_t bonus_stride = std::max<int32_t>(1, ggml_get_op_params_i32(t_ij, 3));
+                    ggml_set_op_params_i32(t_ij, 4, ggml_get_op_params_i32(t_ij, 4) + (int32_t) bank_base_offset * base_stride);
+                    ggml_set_op_params_i32(t_ij, 2, ggml_get_op_params_i32(t_ij, 2) + (int32_t) bank_bonus_offset * bonus_stride);
+                }
+                bank_base_offset  += t_ij->src[0] != nullptr ? t_ij->src[0]->ne[2] : 0;
+                bank_bonus_offset += t_ij->src[1] != nullptr ? t_ij->src[1]->ne[2] : 0;
+            }
         } else if (tensor->op == GGML_OP_MUL_MAT_ID && meta_expert_bonus(tensor->src[0])) {
             ggml_mul_mat_id_set_strided_expert_range(t_ij, (int32_t) j, (int32_t) tensor->src[0]->ne[2], (int32_t) n_simple_bufs);
         } else if (tensor->op == GGML_OP_MUL_MAT_ID && split_dim == GGML_BACKEND_SPLIT_AXIS_LOCAL &&
                 !(tensor->flags & GGML_TENSOR_FLAG_META)) {
-            ggml_mul_mat_id_set_expert_range(t_ij, expert_offset, tensor->src[0]->ne[2]);
+            if (ggml_get_op_params_i32(tensor, 2) > 0) {
+                // the meta op carries a pre-set range: keep its total and offset the first expert per device
+                const int32_t pre_first  = ggml_get_op_params_i32(tensor, 1);
+                const int32_t pre_total  = ggml_get_op_params_i32(tensor, 2);
+                const int32_t pre_stride = ggml_get_op_params_i32(tensor, 4);
+                if (pre_stride > 1) {
+                    ggml_mul_mat_id_set_strided_expert_range(t_ij, pre_first + (int32_t) expert_offset * pre_stride, pre_total, pre_stride);
+                } else {
+                    ggml_mul_mat_id_set_expert_range(t_ij, pre_first + (int32_t) expert_offset, pre_total);
+                }
+            } else {
+                ggml_mul_mat_id_set_expert_range(t_ij, expert_offset, tensor->src[0]->ne[2]);
+            }
             expert_offset += t_ij->src[0]->ne[2];
             if (simple_buf) {
                 const auto device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
