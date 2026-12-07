@@ -235,6 +235,10 @@ def _split_expert_tensor(info, perm, e_hot: int, n_experts: int, cold_fwht64: bo
     t = info.tensor
     if t is None:
         raise ValueError("expert tensor has no backing data; cannot split")
+    if len(info.shape) != 3 or int(info.shape[0]) != n_experts:
+        raise ValueError(f"expected a 3-D expert TensorInfo of {n_experts} experts, got shape {info.shape}")
+    hot_logical_shape = (e_hot, int(info.shape[1]), int(info.shape[2]))
+    cold_logical_shape = (n_experts - e_hot, int(info.shape[1]), int(info.shape[2]))
     perm_arr = np.asarray(perm, dtype=np.int64)
     if isinstance(t, gguf.LazyChunkedTensor):
         if len(t.shape) != 3 or t.shape[0] != n_experts:
@@ -242,21 +246,31 @@ def _split_expert_tensor(info, perm, e_hot: int, n_experts: int, cold_fwht64: bo
         hot_chunks, cold_chunks = split_expert_chunks(t._chunks, perm, e_hot, n_experts)
         if cold_fwht64:
             cold_chunks = [partial(_wrap_fwht64_chunk, c) for c in cold_chunks]
-        rows, cols = t.shape[1], t.shape[2]
         dtype = t.dtype if isinstance(t.dtype, np.dtype) else np.dtype(t.dtype)
-        hot_t = gguf.LazyChunkedTensor(hot_chunks, (e_hot, rows, cols), dtype)
-        cold_t = gguf.LazyChunkedTensor(cold_chunks, (n_experts - e_hot, rows, cols), dtype)
+        hot_t = gguf.LazyChunkedTensor(
+            hot_chunks, (e_hot, t.shape[1], t.shape[2]), dtype, qtype=t._qtype, byteswap=t._byteswap
+        )
+        cold_t = gguf.LazyChunkedTensor(
+            cold_chunks, (n_experts - e_hot, t.shape[1], t.shape[2]), dtype, qtype=t._qtype, byteswap=t._byteswap
+        )
     else:
-        arr = np.ascontiguousarray(np.asarray(t))
+        if isinstance(t, gguf.LazyNumpyTensor):
+            t = gguf.LazyNumpyTensor.to_eager(t)
+        arr = np.asarray(t)
         if arr.ndim != 3 or arr.shape[0] != n_experts:
             raise ValueError(f"expected a 3-D expert tensor of {n_experts} experts, got shape {arr.shape}")
         hot_t = np.ascontiguousarray(arr[perm_arr[:e_hot]])
-        cold_t = np.ascontiguousarray(arr[perm_arr[e_hot:]])
         if cold_fwht64:
+            if not np.issubdtype(arr.dtype, np.floating):
+                raise ValueError(f"cold_fwht64 requires floating-point expert weights, got {arr.dtype}")
             import fwht64_weights
-            cold_t = np.ascontiguousarray(fwht64_weights.block_fwht64_last(cold_t, dtype=cold_t.dtype))
-    hot_info = _replace_info(info, shape=hot_t.shape, nbytes=hot_t.nbytes, tensor=hot_t)
-    cold_info = _replace_info(info, shape=cold_t.shape, nbytes=cold_t.nbytes, tensor=cold_t)
+            cold_t = np.empty((n_experts - e_hot, arr.shape[1], arr.shape[2]), dtype=arr.dtype)
+            for out_idx, src_idx in enumerate(perm_arr[e_hot:]):
+                cold_t[out_idx] = fwht64_weights.block_fwht64_last(arr[src_idx], dtype=arr.dtype)
+        else:
+            cold_t = np.ascontiguousarray(arr[perm_arr[e_hot:]])
+    hot_info = _replace_info(info, shape=hot_logical_shape, nbytes=hot_t.nbytes, tensor=hot_t)
+    cold_info = _replace_info(info, shape=cold_logical_shape, nbytes=cold_t.nbytes, tensor=cold_t)
     return hot_info, cold_info
 
 
@@ -270,13 +284,15 @@ def _permute_rows_tensor(info, perm):
         if rem:
             raise ValueError("router tensor chunk layout does not divide into per-expert chunks")
         chunks = [c for e in perm for c in t._chunks[e * cpe:(e + 1) * cpe]]
-        new_t = gguf.LazyChunkedTensor(chunks, t.shape, t.dtype)
-        return _replace_info(info, shape=t.shape, nbytes=new_t.nbytes, tensor=new_t)
-    arr = np.ascontiguousarray(np.asarray(t))
+        new_t = gguf.LazyChunkedTensor(chunks, t.shape, t.dtype, qtype=t._qtype, byteswap=t._byteswap)
+        return _replace_info(info, shape=info.shape, nbytes=new_t.nbytes, tensor=new_t)
+    if isinstance(t, gguf.LazyNumpyTensor):
+        t = gguf.LazyNumpyTensor.to_eager(t)
+    arr = np.asarray(t)
     if arr.shape[0] != len(perm):
         raise ValueError(f"router tensor has {arr.shape[0]} leading rows, expected {len(perm)}")
     new_arr = np.ascontiguousarray(arr[np.asarray(perm, dtype=np.int64)])
-    return _replace_info(info, shape=new_arr.shape, nbytes=new_arr.nbytes, tensor=new_arr)
+    return _replace_info(info, shape=info.shape, nbytes=new_arr.nbytes, tensor=new_arr)
 
 
 def apply_hot_cold_split(tensors: dict, perms_by_layer, e_hot: int, n_experts: int = N_EXPERTS,
@@ -354,6 +370,11 @@ def build_permuted_imatrix(imatrix_path, out_path, perms_by_layer, e_hot, bounda
                 import fwht64_weights
                 cold_arr = np.ascontiguousarray(
                     fwht64_weights.rotate_imatrix_in_sum2_block64(cold_arr).astype(arr.dtype)
+                )
+            elif cold_fwht64 and suffix == ".in_sum":
+                import fwht64_weights
+                cold_arr = np.ascontiguousarray(
+                    fwht64_weights.block_fwht64_last(cold_arr, dtype=arr.dtype)
                 )
             writer.add_tensor(f"{cold_base}{suffix}", cold_arr)
             seen.add((il, kind))

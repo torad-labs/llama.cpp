@@ -1240,6 +1240,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID, il, router_logits, l.ffn_gate_up_exps,
             l.ffn_up_exps_s, l.ffn_gate_exps_s, l.ffn_down_exps_s, nullptr, nullptr, 1e-5f,
             l.ffn_gate_up_exps_cold, l.ffn_down_exps_cold);
+    const bool banks_local_meta = [&]() {
+        if (cur->op != GGML_OP_MOE_EXPERT_BANKS || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+            return false;
+        }
+        auto ud = model.get_split_state_ud;
+        if (ud.n_devices <= 1 || l.ffn_down_exps->buffer == nullptr) {
+            return false;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(l.ffn_down_exps->buffer));
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_META) {
+            return false;
+        }
+        return llama_meta_device_get_split_state(l.ffn_down_exps, &ud).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    }();
     if (seq_rows) {
         const auto counts = ubatch.device_rows(cparams.n_seq_devices);
         cur = ggml_backend_meta_reduce(ctx0, cur);
@@ -1247,10 +1261,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     } else if (model.experts_split_by_expert()
             || (l.ffn_down_exps->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS)
             || (l.ffn_down_exps_cold != nullptr && (l.ffn_down_exps_cold->flags & GGML_TENSOR_FLAG_META_EXPERT_BANKS))
-            || (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && model.n_devices() > 1 && cur->op == GGML_OP_MOE_EXPERT_BANKS)) {
+            || banks_local_meta) {
         // meta_reduce (CONT+META) requires a LOCAL input; the mul_mat_id fallback yields LOCAL only under by-expert
-        // split, and the banks op is LOCAL in both -sm tensor layouts. The row-split path yields PARTIAL/MIRRORED,
-        // which the meta backend all-reduces itself, so it must not be reduced here.
+        // split, and partitioned banks ops yield LOCAL under both -sm tensor layouts (EP and hidden-width TP).
+        // Mirrored banks and row-split fallbacks yield MIRRORED/PARTIAL and must not be reduced here.
         cur = ggml_backend_meta_reduce(ctx0, cur);
     }
     cur = convolve_hidden(cur, l.ffn_post_conv, hidden, hidden_offset + n_embd, hwindows, il);

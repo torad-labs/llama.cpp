@@ -528,3 +528,101 @@ def test_bare_hot_cold_flag_defaults_to_option_a():
     args = pack.build_arg_parser().parse_args(
         ["src", "out.gguf", "--quantizer", "q", "--imatrix", "im.gguf", "--calibration", "test", "--hot-cold"])
     assert args.hot_cold == "option-a"
+
+
+def test_bf16_lazy_chunked_split_and_lazy_numpy_router_fold(tmp_path):
+    """Production pack path: BF16-encoded LazyChunkedTensor experts + LazyNumpyTensor router + cold_fwht64."""
+    import io
+    import pack
+    import fwht64_weights
+
+    rng = np.random.default_rng(20261206)
+    n_exp, e_hot, rows, cols = 8, 4, 4, 64
+    perm = [5, 0, 7, 1, 6, 2, 4, 3]
+
+    gu_f32 = rng.standard_normal((n_exp, rows, cols)).astype(np.float32)
+    dn_f32 = rng.standard_normal((n_exp, rows, cols)).astype(np.float32)
+    router_f32 = rng.standard_normal((n_exp, cols)).astype(np.float32)
+    bias_f32 = rng.standard_normal((n_exp,)).astype(np.float32)
+
+    def make_bf16_chunks(arr):
+        fns = [lambda e=e: arr[e:e + 1].copy() for e in range(arr.shape[0])]
+        return gguf.LazyChunkedTensor(fns, arr.shape, np.float32).quantize(gguf.GGMLQuantizationType.BF16)
+
+    # Wrap router and bias in LazyNumpyTensor just like conversion/base.py does
+    router_lazy = gguf.LazyNumpyTensor(
+        meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.float32, router_f32.shape),
+        args=(router_f32,),
+        func=lambda a: a.copy(),
+    )
+    bias_lazy = gguf.LazyNumpyTensor(
+        meta=gguf.LazyNumpyTensor.meta_with_dtype_and_shape(np.float32, bias_f32.shape),
+        args=(bias_f32,),
+        func=lambda a: a.copy(),
+    )
+
+    writer = gguf.GGUFWriter(tmp_path / "bf16-desc.gguf", arch="inkling2")
+    writer.add_tensor("blk.0.ffn_gate_up_exps.weight", make_bf16_chunks(gu_f32),
+                      raw_dtype=gguf.GGMLQuantizationType.BF16)
+    writer.add_tensor("blk.0.ffn_down_exps.weight", make_bf16_chunks(dn_f32),
+                      raw_dtype=gguf.GGMLQuantizationType.BF16)
+    writer.add_tensor("blk.0.ffn_gate_inp.weight", router_lazy)
+    writer.add_tensor("blk.0.exp_probs_b.bias", bias_lazy)
+
+    tensors = writer.tensors[0]
+    hot_cold_moe.apply_hot_cold_split(tensors, {0: perm}, e_hot=e_hot, n_experts=n_exp, cold_fwht64=True)
+
+    # Logical TensorInfo shapes stay in element units (cols == 64), NOT byte-doubled 128
+    assert tensors["blk.0.ffn_gate_up_exps.weight"].shape == (e_hot, rows, cols)
+    assert tensors["blk.0.ffn_gate_up_exps_cold.weight"].shape == (n_exp - e_hot, rows, cols)
+    assert tensors["blk.0.ffn_gate_up_exps.weight"].tensor._qtype == gguf.GGMLQuantizationType.BF16
+    assert tensors["blk.0.ffn_gate_up_exps_cold.weight"].tensor._qtype == gguf.GGMLQuantizationType.BF16
+
+    # Streamed bytes must match BF16-quantized hot and BF16-quantized H_64-rotated cold experts
+    hot_bin = tmp_path / "hot.bin"
+    with hot_bin.open("wb") as fh:
+        tensors["blk.0.ffn_gate_up_exps.weight"].tensor.tofile(fh)
+    want_hot = gguf.quants.quantize(np.ascontiguousarray(gu_f32[perm[:e_hot]]), gguf.GGMLQuantizationType.BF16).tobytes()
+    assert hot_bin.read_bytes() == want_hot
+
+    cold_bin = tmp_path / "cold.bin"
+    with cold_bin.open("wb") as fh:
+        tensors["blk.0.ffn_gate_up_exps_cold.weight"].tensor.tofile(fh)
+    rot_cold = fwht64_weights.block_fwht64_last(gu_f32[perm[e_hot:]], dtype=np.float32)
+    want_cold = gguf.quants.quantize(np.ascontiguousarray(rot_cold), gguf.GGMLQuantizationType.BF16).tobytes()
+    assert cold_bin.read_bytes() == want_cold
+
+    # LazyNumpyTensor router & bias must serialize real learned values (never _meta zeros)
+    np.testing.assert_allclose(tensors["blk.0.ffn_gate_inp.weight"].tensor, router_f32[perm], atol=0.0)
+    np.testing.assert_allclose(tensors["blk.0.exp_probs_b.bias"].tensor, bias_f32[perm], atol=0.0)
+    assert np.any(tensors["blk.0.ffn_gate_inp.weight"].tensor != 0.0)
+
+    # Permuted imatrix with .in_sum + .in_sum2 + .counts must pass pack.check_imatrix and rotate cold .in_sum
+    im_in = tmp_path / "im_in.gguf"
+    im_out = tmp_path / "im_out.gguf"
+    imw = gguf.GGUFWriter(im_in, arch="imatrix")
+    for kind in ("ffn_gate_up_exps", "ffn_down_exps"):
+        s2 = rng.uniform(0.1, 2.0, size=(n_exp, cols)).astype(np.float32)
+        s1 = np.zeros((n_exp, cols), dtype=np.float32)
+        s1[:, 0] = 1.0  # one-hot first moment: H_64 maps [1,0,...,0] -> [1/8,...,1/8]
+        cnt = np.arange(1, n_exp + 1, dtype=np.float32)
+        imw.add_tensor(f"blk.0.{kind}.weight.in_sum2", s2)
+        imw.add_tensor(f"blk.0.{kind}.weight.in_sum", s1)
+        imw.add_tensor(f"blk.0.{kind}.weight.counts", cnt)
+    imw.write_header_to_file()
+    imw.write_kv_data_to_file()
+    imw.write_tensors_to_file()
+    imw.close()
+
+    hot_cold_moe.build_permuted_imatrix(im_in, im_out, {0: perm}, e_hot=e_hot, boundary_layers=(),
+                                        n_layers=1, n_experts=n_exp, cold_fwht64=True)
+    assert pack.check_imatrix(im_out, tensors) == 0
+
+    imr = gguf.GGUFReader(im_out)
+    by_name = {t.name: np.array(t.data) for t in imr.tensors}
+    # Hot .in_sum stays one-hot; cold .in_sum is rotated to constant +1/8 across each 64-block
+    np.testing.assert_allclose(by_name["blk.0.ffn_gate_up_exps.weight.in_sum"][:, 0], 1.0, atol=1e-6)
+    np.testing.assert_allclose(by_name["blk.0.ffn_gate_up_exps.weight.in_sum"][:, 1:], 0.0, atol=1e-6)
+    np.testing.assert_allclose(by_name["blk.0.ffn_gate_up_exps_cold.weight.in_sum"], 0.125, atol=1e-6)
+    np.testing.assert_allclose(by_name["blk.0.ffn_gate_up_exps_cold.weight.counts"],
+                               np.arange(1, n_exp + 1, dtype=np.float32)[perm[e_hot:]], atol=0.0)

@@ -37,8 +37,8 @@ def block_fwht64_last(x, dtype=None, chunk_rows=256):
     """Apply H_64 block-diagonal along the last axis of x. Last dim must be a multiple of 64.
 
     Rows are processed in chunks of `chunk_rows` so a large (rows, K) input never materializes
-    more than one chunk of rotated copy. Output dtype: `dtype` if given, else f64 for non-float
-    inputs, else the input dtype.
+    more than one float64 chunk. Output is allocated directly in the final storage dtype:
+    `dtype` if given, else f64 for non-float inputs, else the input dtype.
     """
     a = np.asarray(x)
     k = a.shape[-1]
@@ -46,66 +46,84 @@ def block_fwht64_last(x, dtype=None, chunk_rows=256):
         raise ValueError(f"last dim must be a multiple of 64, got {k}")
     h = sylvester_h64(np.float64)
     if dtype is None:
-        dtype = a.dtype if np.issubdtype(a.dtype, np.floating) else np.float64
+        out_dtype = a.dtype if np.issubdtype(a.dtype, np.floating) else np.dtype(np.float64)
+    else:
+        out_dtype = np.dtype(dtype)
     nblk = k // W3_BLOCK_HADAMARD
     flat = a.reshape(-1, k)
-    out = np.empty(flat.shape, dtype=np.float64)
+    out = np.empty(flat.shape, dtype=out_dtype)
     for start in range(0, flat.shape[0], chunk_rows):
         stop = min(start + chunk_rows, flat.shape[0])
-        blk = flat[start:stop].astype(np.float64).reshape(-1, nblk, W3_BLOCK_HADAMARD)
-        out[start:stop] = np.einsum("ij,rnj->rni", h, blk).reshape(stop - start, k)
-    return out.reshape(a.shape).astype(dtype)
+        blk = np.asarray(flat[start:stop], dtype=np.float64).reshape(-1, nblk, W3_BLOCK_HADAMARD)
+        rot = np.einsum("ij,rnj->rni", h, blk).reshape(stop - start, k)
+        out[start:stop] = rot.astype(out_dtype)
+    return out.reshape(a.shape)
 
 
 def rotate_expert_weights_block64(w, axis=None, dtype=None, chunk_rows=256):
     """Rotate cold expert weights along the contraction (K) axis by block-diagonal H_64.
 
     w: (E, K, N) expert array or a single (K, N) expert. NumPy arrays and torch tensors are
-    accepted (torch tensors are rotated on CPU in f64 and moved back to the input device/dtype).
-    `axis` overrides the K axis (default: 0 for a 2-D array, 1 for a 3-D array). The K extent
-    must be a multiple of 64 (4608 for w_gu_cold, 2304 for w_dn_cold, 576 for a TP4 shard).
+    accepted (torch tensors are rotated one K-chunk at a time on CPU in f64 and written back
+    into a tensor of the input device/dtype). `axis` overrides the K axis (default: 0 for a
+    2-D array, 1 for a 3-D array). The K extent must be a multiple of 64 (4608 for w_gu_cold,
+    2304 for w_dn_cold, 576 for a TP4 shard).
 
-    The rotation is exact: out = block_diag(H, ..., H) applied on the K axis. One expert at a
-    time, one K-row chunk at a time; the full 384-expert tensor is never materialized in f32/f64.
+    The rotation is exact: out = block_diag(H, ..., H) applied on the K axis. One expert and
+    one K-row chunk at a time; neither input nor output is ever materialized in full f64.
     """
-    is_torch = hasattr(w, "detach")
-    if is_torch:
-        import torch
-        w_np = w.detach().to("cpu", torch.float64).numpy()
-    else:
-        w_np = np.asarray(w, dtype=np.float64)
+    step = max(W3_BLOCK_HADAMARD, ((int(chunk_rows) + W3_BLOCK_HADAMARD - 1) // W3_BLOCK_HADAMARD) * W3_BLOCK_HADAMARD)
+    h = sylvester_h64(np.float64)
 
-    squeeze = w_np.ndim == 2
-    if w_np.ndim not in (2, 3):
-        raise ValueError(f"expected (K, N) or (E, K, N), got shape {w_np.shape}")
-    ax = axis if axis is not None else (0 if w_np.ndim == 2 else 1)
-    moved = np.moveaxis(w_np, ax, -2)  # (..., K, N), K second-to-last
-    if moved.ndim == 2:
+    if hasattr(w, "detach"):
+        import torch
+        wt = w.detach()
+        squeeze = wt.ndim == 2
+        if wt.ndim not in (2, 3):
+            raise ValueError(f"expected (K, N) or (E, K, N), got shape {tuple(wt.shape)}")
+        ax = axis if axis is not None else (0 if wt.ndim == 2 else 1)
+        moved = torch.movedim(wt, ax, -2)
+        if squeeze:
+            moved = moved.unsqueeze(0)
+        e_count, k, n = moved.shape
+        if k % W3_BLOCK_HADAMARD != 0:
+            raise ValueError(f"K must be a multiple of 64, got {k}")
+        out_t = torch.empty_like(moved)
+        for e in range(e_count):
+            for s in range(0, k, step):
+                stop = min(s + step, k)
+                blk = moved[e, s:stop].to("cpu", torch.float64).numpy().reshape(-1, W3_BLOCK_HADAMARD, n)
+                rot = np.einsum("ij,bjn->bin", h, blk).reshape(stop - s, n)
+                out_t[e, s:stop] = torch.from_numpy(rot).to(device=wt.device, dtype=wt.dtype)
+        return torch.movedim(out_t[0], -2, ax) if squeeze else torch.movedim(out_t, -2, ax)
+
+    w_raw = np.asarray(w)
+    squeeze = w_raw.ndim == 2
+    if w_raw.ndim not in (2, 3):
+        raise ValueError(f"expected (K, N) or (E, K, N), got shape {w_raw.shape}")
+    ax = axis if axis is not None else (0 if w_raw.ndim == 2 else 1)
+    moved = np.moveaxis(w_raw, ax, -2)  # zero-copy view (..., K, N)
+    if squeeze:
         moved = moved[np.newaxis]
     e_count, k, n = moved.shape
     if k % W3_BLOCK_HADAMARD != 0:
         raise ValueError(f"K must be a multiple of 64, got {k}")
 
-    h = sylvester_h64(np.float64)
-    out = np.empty_like(moved)
-    for e in range(e_count):
-        we = moved[e]  # (K, N) f64
-        for s in range(0, k, chunk_rows):
-            blk = we[s:s + chunk_rows].reshape(-1, W3_BLOCK_HADAMARD, n)  # (cb, 64, N)
-            out[e, s:s + chunk_rows] = np.einsum("ij,bjn->bin", h, blk).reshape(-1, n)
-    if squeeze:
-        out = np.moveaxis(out[0], -2, ax)
-    else:
-        out = np.moveaxis(out, -2, ax)
-    if is_torch:
-        import torch
-        final = out if dtype is None else out.astype(np.dtype(dtype))
-        return torch.from_numpy(np.ascontiguousarray(final)).to(device=w.device, dtype=w.dtype)
     if dtype is not None:
-        return out.astype(dtype)
-    if np.issubdtype(w.dtype, np.floating):
-        return out.astype(w.dtype)
-    return out.astype(np.float32)
+        out_dtype = np.dtype(dtype)
+    elif np.issubdtype(w_raw.dtype, np.floating):
+        out_dtype = w_raw.dtype
+    else:
+        out_dtype = np.dtype(np.float32)
+
+    out = np.empty(moved.shape, dtype=out_dtype)
+    for e in range(e_count):
+        we = moved[e]
+        for s in range(0, k, step):
+            stop = min(s + step, k)
+            blk = np.asarray(we[s:stop], dtype=np.float64).reshape(-1, W3_BLOCK_HADAMARD, n)
+            out[e, s:stop] = np.einsum("ij,bjn->bin", h, blk).reshape(stop - s, n).astype(out_dtype)
+    return np.moveaxis(out[0], -2, ax) if squeeze else np.moveaxis(out, -2, ax)
 
 
 def rotate_imatrix_in_sum2_block64(in_sum2, hessian_blocks=None):

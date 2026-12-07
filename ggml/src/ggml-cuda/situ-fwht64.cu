@@ -11,7 +11,7 @@
 
 static __global__ __launch_bounds__(32 * SITU_FWHT64_WARPS_PER_BLOCK) void block_fwht64_f32_kernel(
         const float * __restrict__ src, float * __restrict__ dst, int64_t n_rows, int64_t row_dim,
-        int64_t blocks_per_row) {
+        int64_t src_row_stride, int64_t blocks_per_row) {
     const int lane = threadIdx.x & 31;
     const int64_t warp = (int64_t) blockIdx.x * SITU_FWHT64_WARPS_PER_BLOCK + (threadIdx.x >> 5);
     if (warp >= n_rows * blocks_per_row) {
@@ -19,10 +19,11 @@ static __global__ __launch_bounds__(32 * SITU_FWHT64_WARPS_PER_BLOCK) void block
     }
     const int64_t row = warp / blocks_per_row;
     const int64_t blk = warp % blocks_per_row;
-    const int64_t off = row * row_dim + blk * 64;
+    const int64_t src_off = row * src_row_stride + blk * 64;
+    const int64_t dst_off = row * row_dim + blk * 64;
 
-    float r0 = src[off + lane]      * 0.125f;
-    float r1 = src[off + lane + 32] * 0.125f;
+    float r0 = src[src_off + lane]      * 0.125f;
+    float r1 = src[src_off + lane + 32] * 0.125f;
 
 #pragma unroll
     for (int h = 1; h < 32; h <<= 1) {
@@ -37,8 +38,8 @@ static __global__ __launch_bounds__(32 * SITU_FWHT64_WARPS_PER_BLOCK) void block
         r1 = x - y;
     }
 
-    dst[off + lane]      = r0;
-    dst[off + lane + 32] = r1;
+    dst[dst_off + lane]      = r0;
+    dst[dst_off + lane + 32] = r1;
 }
 
 static __global__ __launch_bounds__(32 * SITU_FWHT64_WARPS_PER_BLOCK) void situ_fwht64_f32_kernel(
@@ -77,8 +78,11 @@ static __global__ __launch_bounds__(32 * SITU_FWHT64_WARPS_PER_BLOCK) void situ_
 }
 
 void ggml_cuda_op_block_fwht64_f32(const float * src, float * dst, int64_t n_rows, int64_t row_dim,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, int64_t src_row_stride) {
     GGML_ASSERT(row_dim % 64 == 0);
+    const int64_t stride         = src_row_stride > 0 ? src_row_stride : row_dim;
+    GGML_ASSERT(stride >= row_dim);
+    GGML_ASSERT(src != dst || stride == row_dim);
     const int64_t blocks_per_row = row_dim / 64;
     const int64_t total_warps    = n_rows * blocks_per_row;
     if (total_warps == 0) {
@@ -86,7 +90,7 @@ void ggml_cuda_op_block_fwht64_f32(const float * src, float * dst, int64_t n_row
     }
     const int64_t blocks = (total_warps + SITU_FWHT64_WARPS_PER_BLOCK - 1) / SITU_FWHT64_WARPS_PER_BLOCK;
     block_fwht64_f32_kernel<<<(unsigned) blocks, 32 * SITU_FWHT64_WARPS_PER_BLOCK, 0, stream>>>(
-        src, dst, n_rows, row_dim, blocks_per_row);
+        src, dst, n_rows, row_dim, stride, blocks_per_row);
 }
 
 static void situ_fwht64_launch(const float * gu_src, float * dst, int64_t n_rows, int64_t n_ff,

@@ -5377,12 +5377,14 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
     auto run_bank = [&](const ggml_tensor * gu, const ggml_tensor * dn, ggml_tensor * out_t, bool is_bonus) {
         const int64_t n_ff = gu->ne[1] / 2;
         const bool do_fwht64 = is_bonus && bonus_fwht64;
-        ggml_cuda_pool_alloc<float> buf_cur_rot(ctx.pool(), do_fwht64 ? (size_t) (n_embd*n_tokens) : 0);
+        ggml_cuda_pool_alloc<float> buf_cur_rot(ctx.pool());
         ggml_tensor cur_rot_3d = cur_3d;
         if (do_fwht64) {
             GGML_ASSERT(n_embd % 64 == 0 && n_ff % 64 == 0);
-            GGML_ASSERT(ggml_is_contiguous(&cur_3d));
-            ggml_cuda_op_block_fwht64_f32((const float *) cur_3d.data, buf_cur_rot.get(), n_tokens, n_embd, ctx.stream());
+            GGML_ASSERT(cur_3d.nb[0] == sizeof(float) && cur_3d.nb[2] % sizeof(float) == 0);
+            buf_cur_rot.alloc((size_t) (n_embd*n_tokens));
+            const int64_t src_row_stride = (int64_t) (cur_3d.nb[2] / sizeof(float));
+            ggml_cuda_op_block_fwht64_f32((const float *) cur_3d.data, buf_cur_rot.get(), n_tokens, n_embd, ctx.stream(), src_row_stride);
             cur_rot_3d = make_f32(buf_cur_rot.get(), n_embd, 1, n_tokens);
         }
         ggml_cuda_pool_alloc<float> buf_gu(ctx.pool(), (size_t) (2*n_ff*n_used*n_tokens));
@@ -13977,12 +13979,17 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                         return false;
                 }
             };
+            const bool fwht64 = (ggml_get_op_params_i32(op, 7) & GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64) != 0;
+            const ggml_tensor * cur = op->src[4];
+            const size_t cur_tok_nb = (cur != nullptr && cur->ne[1] == op->ne[1] && cur->ne[2] == 1) ? cur->nb[1] : (cur != nullptr ? cur->nb[2] : 0);
+            const bool cur_ok = cur != nullptr && cur->type == GGML_TYPE_F32 &&
+                (!fwht64 || (cur->nb[0] == sizeof(float) && cur_tok_nb % sizeof(float) == 0 &&
+                             op->ne[0] % 64 == 0 && (op->src[3] == nullptr || op->src[3]->ne[0] % 64 == 0)));
             return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
                 op->src[0] != nullptr && op->src[2] != nullptr &&
-                op->src[4] != nullptr && op->src[5] != nullptr && op->src[6] != nullptr &&
+                cur_ok && op->src[5] != nullptr && op->src[6] != nullptr &&
                 w_ok(op->src[0]) && w_ok(op->src[1]) && w_ok(op->src[2]) && w_ok(op->src[3]) &&
-                op->src[4]->type == GGML_TYPE_F32 && op->src[5]->type == GGML_TYPE_I32 &&
-                op->src[6]->type == GGML_TYPE_F32;
+                op->src[5]->type == GGML_TYPE_I32 && op->src[6]->type == GGML_TYPE_F32;
         }
         case GGML_OP_SHORT_CONV:
             return true;

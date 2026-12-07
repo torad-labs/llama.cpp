@@ -510,11 +510,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool experts = has_layer && meta_name_is_one_of(block, {"ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_gate_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps_cold.weight", "ffn_down_exps_cold.weight"});
     if (by_expert || (ud->model->split_mode() == LLAMA_SPLIT_MODE_DATA && experts)) {
         GGML_ASSERT(tensor->ne[2] >= (int64_t) ud->n_devices);
-        if (ud->model->arch == LLM_ARCH_INKLING2 && inkling2_experts) {
-            // the hot and cold banks split whole experts across the devices, so each bank must divide evenly
-            GGML_ASSERT(tensor->ne[2] % (int64_t) ud->n_devices == 0 &&
-                "hot/cold expert banks must divide evenly across the devices when splitting by expert");
-        }
         ggml_backend_meta_split_state split = {GGML_BACKEND_SPLIT_AXIS_2, {0}, {1}, 1};
         for (size_t rank = 0; rank < ud->n_devices; ++rank) {
             split.ne[rank] = tensor->ne[2]/ud->n_devices + (rank < tensor->ne[2] % ud->n_devices);

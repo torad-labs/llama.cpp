@@ -2580,7 +2580,7 @@ static const ggml_backend_meta_split_state & ggml_backend_meta_calculate_split_s
                         GGML_ASSERT(gu0 == 2*dn0 && gu1 == 2*dn1);
                     }
                 }
-                split_state = {GGML_BACKEND_SPLIT_AXIS_LOCAL, {0}, {1}, 1};
+                split_state = {mirrored ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_LOCAL, {0}, {1}, 1};
             } break;
             case GGML_OP_MUL_MAT:
             case GGML_OP_MUL_MAT_ID: {
@@ -3213,8 +3213,10 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
                 // hot/cold banks as regular meta tensors: offset the global expert ids per rank when split along the expert axis
                 const bool expert_axis = ggml_backend_meta_get_split_state(tensor->src[0], /*assume_sync =*/ true).axis == GGML_BACKEND_SPLIT_AXIS_2;
                 if (expert_axis) {
-                    ggml_set_op_params_i32(t_ij, 4, ggml_get_op_params_i32(t_ij, 4) + (int32_t) bank_base_offset);
-                    ggml_set_op_params_i32(t_ij, 2, ggml_get_op_params_i32(t_ij, 2) + (int32_t) bank_bonus_offset);
+                    const int32_t base_stride  = std::max<int32_t>(1, ggml_get_op_params_i32(t_ij, 5));
+                    const int32_t bonus_stride = std::max<int32_t>(1, ggml_get_op_params_i32(t_ij, 3));
+                    ggml_set_op_params_i32(t_ij, 4, ggml_get_op_params_i32(t_ij, 4) + (int32_t) bank_base_offset * base_stride);
+                    ggml_set_op_params_i32(t_ij, 2, ggml_get_op_params_i32(t_ij, 2) + (int32_t) bank_bonus_offset * bonus_stride);
                 }
                 bank_base_offset  += t_ij->src[0] != nullptr ? t_ij->src[0]->ne[2] : 0;
                 bank_bonus_offset += t_ij->src[1] != nullptr ? t_ij->src[1]->ne[2] : 0;
@@ -3229,7 +3231,7 @@ static void ggml_backend_meta_buffer_make_simple_tensors(
                 const int32_t pre_total  = ggml_get_op_params_i32(tensor, 2);
                 const int32_t pre_stride = ggml_get_op_params_i32(tensor, 4);
                 if (pre_stride > 1) {
-                    ggml_mul_mat_id_set_strided_expert_range(t_ij, pre_first + (int32_t) expert_offset, pre_total, pre_stride);
+                    ggml_mul_mat_id_set_strided_expert_range(t_ij, pre_first + (int32_t) expert_offset * pre_stride, pre_total, pre_stride);
                 } else {
                     ggml_mul_mat_id_set_expert_range(t_ij, pre_first + (int32_t) expert_offset, pre_total);
                 }

@@ -10850,6 +10850,7 @@ struct test_moe_expert_banks : public test_case {
     ggml_type cold_type;
     int32_t   bank_flags;
     int       route_mode; // 0 = mixed hot+cold, 1 = all-hot, 2 = all-cold
+    bool      strided_cur;
 
     const int64_t n_embd   = 256;   // whole K-quant blocks and multiple of 64
     const int64_t n_ff     = 256;
@@ -10858,11 +10859,11 @@ struct test_moe_expert_banks : public test_case {
     const int64_t n_used   = 4;
     const int64_t n_tokens = 3;
 
-    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0)
-        : hot_type(hot_type), cold_type(cold_type), bank_flags(bank_flags), route_mode(route_mode) {}
+    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0, bool strided_cur = false)
+        : hot_type(hot_type), cold_type(cold_type), bank_flags(bank_flags), route_mode(route_mode), strided_cur(strided_cur) {}
 
     std::string vars() override {
-        return VARS_TO_STR4(hot_type, cold_type, bank_flags, route_mode);
+        return VARS_TO_STR5(hot_type, cold_type, bank_flags, route_mode, strided_cur);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10908,7 +10909,14 @@ struct test_moe_expert_banks : public test_case {
         ggml_set_name(gu_bonus, "gu_bonus");
         ggml_set_name(dn_base, "dn_base");
         ggml_set_name(dn_bonus, "dn_bonus");
-        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        ggml_tensor * cur = nullptr;
+        if (strided_cur) {
+            ggml_tensor * cur_pad = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd + 16, 1, n_tokens);
+            ggml_set_name(cur_pad, "cur_pad");
+            cur = ggml_view_3d(ctx, cur_pad, n_embd, 1, n_tokens, cur_pad->nb[1], cur_pad->nb[2], 0);
+        } else {
+            cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n_tokens);
+        }
         ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
         ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
         ggml_set_name(cur, "cur");
@@ -16786,6 +16794,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 1));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 2));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0, true));
 
     // the attention output tail as one launch: fwht + siglu + the q8_1 copy, feeding an mmvq mat-vec
     test_cases.emplace_back(new test_fwht_siglu_q8(512, 1));
