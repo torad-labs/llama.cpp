@@ -2411,7 +2411,7 @@ static __global__ void mmq_tma_banks_weighted_sum_kernel(
         const float * GGML_CUDA_RESTRICT weights,
         float * GGML_CUDA_RESTRICT dst,
         const int n_embd, const int n_used, const int dst_col_stride,
-        const int weights_s1, const int weights_s2, const bool has_bonus) {
+        const int64_t weights_s1, const int64_t weights_s2, const bool has_bonus) {
     ggml_cuda_pdl_sync();
     ggml_cuda_pdl_lc();
 
@@ -2427,7 +2427,7 @@ static __global__ void mmq_tma_banks_weighted_sum_kernel(
     float ab0 = 0.0f, ab1 = 0.0f, ab2 = 0.0f, ab3 = 0.0f;
     float an0 = 0.0f, an1 = 0.0f, an2 = 0.0f, an3 = 0.0f;
     for (int s = 0; s < n_used; ++s) {
-        const float ws = w[s*weights_s1];
+        const float ws = w[int64_t(s)*weights_s1];
         float vb0 = 0.0f, vb1 = 0.0f, vb2 = 0.0f, vb3 = 0.0f;
         const int32_t bs = bmap[s];
         if (bs >= 0) {
@@ -3506,8 +3506,8 @@ static bool mmq_tma_moe_expert_banks_hot_cold(ggml_backend_cuda_context & ctx, g
             (n_tokens > 1 && (weights->nb[2] % sizeof(float)) != 0)) {
         return false;
     }
-    const int weights_s1 = n_used > 1 ? (int) (weights->nb[1] / sizeof(float)) : 1;
-    const int weights_s2 = n_tokens > 1 ? (int) (weights->nb[2] / sizeof(float)) : weights_s1 * (int) n_used;
+    const int64_t weights_s1 = n_used > 1 ? (int64_t) (weights->nb[1] / sizeof(float)) : 0;
+    const int64_t weights_s2 = n_tokens > 1 ? (int64_t) (weights->nb[2] / sizeof(float)) : 0;
     if (dst->type != GGML_TYPE_F32 || dst->ne[2] != 1 || dst->ne[3] != 1 ||
             !ggml_is_contiguous(dst) || ((uintptr_t) dst->data % 16) != 0 || (n_embd & 3) != 0) {
         return false;
@@ -4352,7 +4352,7 @@ bool ggml_cuda_mmq_tma_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_te
             (const int32_t *) base_slot_map, (const int32_t *) bonus_slot_map,
             (const float *) weights->data, (float *) dst->data,
             (int) n_embd, (int) n_used, (int) (dst->nb[1]/sizeof(float)),
-            (int) (weights->nb[1]/sizeof(float)), (int) (weights->nb[2]/sizeof(float)), has_bonus);
+            (int64_t) (weights->nb[1]/sizeof(float)), (int64_t) (weights->nb[2]/sizeof(float)), has_bonus);
     }
 
     return true;
