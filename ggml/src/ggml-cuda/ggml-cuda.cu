@@ -5351,7 +5351,13 @@ static void ggml_cuda_op_moe_expert_banks(ggml_backend_cuda_context & ctx, ggml_
     const int64_t n_used    = ids->ne[0];
 
     ggml_tensor cur_3d = *cur;
-    if (cur->ne[1] == n_tokens && cur->ne[2] == 1) {
+    if (n_tokens == 1) {
+        cur_3d.ne[1] = 1;
+        cur_3d.ne[2] = 1;
+        cur_3d.nb[1] = (size_t) n_embd * sizeof(float);
+        cur_3d.nb[2] = cur_3d.nb[1];
+        cur_3d.nb[3] = cur_3d.nb[2];
+    } else if (cur->ne[1] == n_tokens && cur->ne[2] == 1) {
         cur_3d.ne[1] = 1;
         cur_3d.ne[2] = n_tokens;
         cur_3d.nb[2] = cur->nb[1];
