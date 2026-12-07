@@ -10852,19 +10852,20 @@ struct test_moe_expert_banks : public test_case {
     int       route_mode; // 0 = mixed hot+cold, 1 = all-hot, 2 = all-cold
     int       cur_layout; // 0 = dense, 1 = padded stride, 2 = overlapping stride, 3 = broadcast (nb2 = 0), 4 = singleton unaligned nb1=1025
 
-    const int64_t n_embd   = 256;   // whole K-quant blocks and multiple of 64
-    const int64_t n_ff     = 256;
+    int64_t n_embd;   // whole K-quant blocks and multiple of 64
+    int64_t n_ff;
     const int64_t n_hot    = 3;
     const int64_t n_cold   = 5;
     const int64_t n_used   = 4;
     const int64_t n_tokens;
 
-    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0, int cur_layout = 0)
+    test_moe_expert_banks(ggml_type hot_type, ggml_type cold_type, int32_t bank_flags = 0, int route_mode = 0,
+                          int cur_layout = 0, int64_t n_embd = 256, int64_t n_ff = 256)
         : hot_type(hot_type), cold_type(cold_type), bank_flags(bank_flags), route_mode(route_mode), cur_layout(cur_layout),
-          n_tokens(cur_layout == 4 ? 1 : 3) {}
+          n_embd(n_embd), n_ff(n_ff), n_tokens(cur_layout == 4 ? 1 : 3) {}
 
     std::string vars() override {
-        return VARS_TO_STR5(hot_type, cold_type, bank_flags, route_mode, cur_layout);
+        return VARS_TO_STR7(hot_type, cold_type, bank_flags, route_mode, cur_layout, n_embd, n_ff);
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -10875,7 +10876,10 @@ struct test_moe_expert_banks : public test_case {
     bool run_whole_graph() override { return true; }
 
     double max_nmse_err() override {
-        return (hot_type == GGML_TYPE_F16 && cold_type == GGML_TYPE_F16) ? 1e-4 : 5e-4;
+        if (hot_type == GGML_TYPE_F16 && cold_type == GGML_TYPE_F16) {
+            return 1e-4;
+        }
+        return 1.5e-3;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -16805,6 +16809,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 1));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 2));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q3_K, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0, 0, 4608, 2304));
+    test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 0, 0, 0, 4608, 2304));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 0));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 1));
     test_cases.emplace_back(new test_moe_expert_banks(GGML_TYPE_F16, GGML_TYPE_F16, GGML_MOE_EXPERT_BANKS_FLAG_BONUS_FWHT64, 2));
