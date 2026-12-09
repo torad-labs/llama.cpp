@@ -45,6 +45,9 @@ DEFAULT_CHARS_PER_TOKEN = 2.45  # Inkling 2 tokenizer on Python source (long_ctx
 LEDGER_STAGES = ("stage.ckpt_create", "stage.ckpt_restore")
 MODE_TIERS = {"fleet": "200k,240k", "tier": "200k,240k"}
 MODE_CLUSTER = {"fleet": 3, "tier": 1}
+MIN_REAL_TIER_TOKENS = 200 * 1024
+MIN_REAL_MAX_TOKENS = 512
+MIN_REAL_TURNS = 2
 
 SYSTEM_PROMPT = """You are an autonomous software engineering agent working inside a developer's repository through tools.
 You plan, read code, edit files, run builds and tests, and report results. You work until the task is done or you
@@ -970,19 +973,27 @@ def parse_args(argv=None):
     ap.add_argument("--chars-per-token", type=float, help="Skip calibration on /tokenize and use this ratio")
     ap.add_argument("--out", help="Write the JSON report here")
     ap.add_argument("--dry-run", action="store_true", help="Print the plan and exit without contacting the server")
+    ap.add_argument("--allow-short-for-unit-test", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     args.levels = [int(x) for x in args.levels.split(",") if x.strip()]
     if not args.levels or min(args.levels) < 1:
         ap.error("--levels must list positive integers")
     args.tiers = args.tiers or MODE_TIERS[args.mode]
     try:
-        parse_sizes(args.tiers)
+        tier_sizes = parse_sizes(args.tiers)
         args.tool_tokens = parse_range(args.tool_tokens, "--tool-tokens")
         args.think_s = parse_range(args.think_s, "--think-s")
     except ValueError as exc:
         ap.error(str(exc))
     if args.turns < 1 or args.max_tokens < 1 or args.min_gen_tokens < 0:
         ap.error("--turns and --max-tokens must be positive, --min-gen-tokens nonnegative")
+    if not args.allow_short_for_unit_test:
+        if min(tier_sizes) < MIN_REAL_TIER_TOKENS:
+            ap.error(f"short-context benchmarks are disallowed: every --tiers value must be >= {MIN_REAL_TIER_TOKENS} (200k)")
+        if args.max_tokens < MIN_REAL_MAX_TOKENS:
+            ap.error(f"short decode benchmarks are disallowed: --max-tokens must be >= {MIN_REAL_MAX_TOKENS}")
+        if args.turns < MIN_REAL_TURNS:
+            ap.error(f"single-turn benchmarks are disallowed: --turns must be >= {MIN_REAL_TURNS}")
     if args.cluster_size is None:
         args.cluster_size = MODE_CLUSTER[args.mode]
     args.run_id = args.run_id or uuid.uuid4().hex[:8]

@@ -49,6 +49,14 @@ paths generic so every model and backend fits; this fork does not owe that.
   window per batch on that box, then stop the box, and every seat iterates against its recorded numbers from
   the 5090s. Profile once per window; do not re-profile piecemeal.
 - Never touch or stop the other RTX PRO 6000 box: it serves GLM and Marcos works through it.
+- When a rented 4x RTX PRO 6000 box packs a new ~256 GiB GGUF, keep the box stopped (`rig vast keep`) or save/upload the pack before destroying it so we never pay twice to re-pack the same weights.
+
+## Benchmarking Inkling 2 (Marcos, 2026-12-09)
+
+NEVER run short-prompt or 128/256-token decode bursts to benchmark Inkling 2 serving, and never write ad-hoc short decode scripts. Short bursts hide 200k+ attention cost, prefix-cache hits, multi-turn 1k-4k tool-output prefill, checkpoint creates/restores, and real staggered fleet concurrency, so their tok/s numbers are useless for production serving.
+
+- Always benchmark a live Inkling 2 server with `scripts/inkling2/agentic_bench.py` (real Claude Code sessions: coding system prompt, 25 tool schemas, 200k/240k repo snapshots, 6 turns with 1,000-4,000 token tool outputs, 512-768 generated tokens, staggered fleet at `c=1,8,23`).
+- `agentic_bench.py` enforces `>= 200k` context tiers, `>= 512` max tokens, and `>= 2` turns by default. Never treat `qualify.py balanced` (128 tok), `search.py` short bursts, or `cc_turns_bench.py` 256-token presets as serving throughput numbers.
 
 ## Host-side tensor memory
 

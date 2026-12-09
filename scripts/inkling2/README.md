@@ -1,5 +1,20 @@
 # Qualifying Inkling on four RTX PRO 6000 Blackwell GPUs
 
+## Benchmark (Claude Code / agentic workload)
+
+Never benchmark Inkling 2 serving with short-prompt 128/256-token decode bursts or ad-hoc decode scripts. Always measure live serving throughput, TTFT, KV cache hits, checkpoint overhead, and tool/code sanity with `scripts/inkling2/agentic_bench.py` (200k/240k repository snapshots, 25 developer tool schemas, 6 turns injecting 1k-4k tool outputs, 512-768 generated tokens, staggered fleet concurrency):
+
+```sh
+python3 scripts/inkling2/agentic_bench.py \
+    --url http://127.0.0.1:8103 \
+    --mode fleet \
+    --levels 1,8,23 \
+    --tiers 200k,240k \
+    --out /results/agentic-fleet.json
+```
+
+`qualify.py` (`balanced`: 128 tok), `search.py` short bursts, and `cc_turns_bench.py` 256-token presets are legacy qualification/knob tools, not serving benchmarks.
+
 ## Serve the qualified configuration
 
 For the original abliterated release `e4853745`, place the Q3_K_M GGUF, `mmproj-F16.gguf`, and the tuned DSpark draft (`Inkling-2-Small-abliterated-e4853745-Q3_K_M-DSpark-BF16-tuned.gguf`) together in the pack directory (pass `--no-draft` to run undrafted). The `tensor-4` profile defaults to a 3,014,656-token shared `f8_e4m3` + F16 hot-ring (`--kv-mixed`) global pool, `q8_0` sliding-window KV, 23 slots, and 256 GiB of host session cache.

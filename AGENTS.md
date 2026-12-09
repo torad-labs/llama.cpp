@@ -243,3 +243,7 @@ Only these models are allowed on kernel work (building, debugging, or reviewing)
 - Muse: Muse Wonder Full 1.0
 
 NO OTHER MODEL IS EVER ALLOWED TO WORK ON KERNELS (never any Claude model including Opus 5.5, never Fable 5.2, never Grok 4.7). See [CLAUDE.md](CLAUDE.md) for canonical model IDs.
+
+## Benchmarking Inkling 2 (Marcos, 2026-12-09)
+
+NEVER run short-prompt or 128/256-token decode bursts to benchmark Inkling 2 serving, and never write ad-hoc short decode scripts. Always benchmark live Inkling 2 servers with `scripts/inkling2/agentic_bench.py` (`>= 200k` context tiers, multi-turn 1k-4k tool outputs, 512-768 generated tokens, staggered fleet). See [CLAUDE.md](CLAUDE.md).
