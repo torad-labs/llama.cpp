@@ -4327,6 +4327,7 @@ static void ggml_cuda_l2_issue_join(ggml_backend_cuda_context & ctx) {
     }
     ctx.l2_issue_open    = false;
     ctx.l2_issue_counter = false;
+    ctx.l2_issue_stop.reset_snaps();
 }
 
 // Plan of early routed-expert L2 tensor prefetches (inkling-optimize-l2-warm): once a layer's router ids complete,
@@ -4455,6 +4456,9 @@ static bool ggml_cuda_l2_expert_warm_fork(ggml_backend_cuda_context & ctx,
     }
     if (args.stop != nullptr) {
         unsigned int * snap = ctx.l2_issue_stop.next_snap();
+        if (snap == nullptr) {
+            return false;
+        }
         ggml_cuda_l2_stop_snapshot(args.stop, snap, ctx.stream());
         args.stop_snap = snap;
     }

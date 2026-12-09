@@ -2200,12 +2200,14 @@ struct ggml_cuda_l2_issue_stop {
     }
 
     unsigned int * next_snap() {
-        if (ptr == nullptr) {
+        if (ptr == nullptr || snap_next >= max_snaps) {
             return nullptr;
         }
-        const size_t slot = snap_next % max_snaps;
-        ++snap_next;
-        return ptr + 1 + slot;
+        return ptr + 1 + snap_next++;
+    }
+
+    void reset_snaps() {
+        snap_next = 0;
     }
 
     void release() {
