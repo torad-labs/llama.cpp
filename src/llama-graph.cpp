@@ -4348,6 +4348,33 @@ ggml_tensor * llm_graph_context::build_attn(
     return cur;
 }
 
+// add back the per-(query-head, channel) V bias that cpy_v() subtracted from the cached V.
+// v is a latent view of K for MLA-style paths (v_mla != nullptr), where V-centering is never
+// loaded, so the guard is belt and braces. call before build_attn_scale_kv_output() and before
+// any v_rot un-rotation: the bias lives in rotated, unscaled cache units, which is exactly the
+// units attention output is in right out of build_attn_mha().
+static ggml_tensor * apply_v_mean_center_addback(ggml_context * ctx, ggml_tensor * cur,
+                                                 const llama_kv_cache_context * mctx, ggml_tensor * v_mla,
+                                                 bool v_from_cache, int il) {
+    // only when the V this attention read came from the (centered) cache; in training the
+    // uncached v_cur goes straight into attention and must not get the add-back
+    if (mctx == nullptr || v_mla != nullptr || !v_from_cache) {
+        return cur;
+    }
+    const llama_kv_cache * kv = mctx->get_kv();
+    if (kv == nullptr) {
+        return cur;
+    }
+    ggml_tensor * b = kv->get_v_bias_addback(il);
+    if (b == nullptr) {
+        return cur;
+    }
+    if (b->type != cur->type) {
+        b = ggml_cast(ctx, b, cur->type);
+    }
+    return ggml_add(ctx, cur, b);
+}
+
 static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
@@ -4473,6 +4500,7 @@ ggml_tensor * llm_graph_context::build_attn(
             // exactly the K tensor that cpy_k() writes into the cache, after any RoPE/rotation
             // the architecture applies upstream
             cb(k_cur, "k_cache_in", il);
+            cb(v_cur, "v_cache_in", il);
 
             ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
             ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
@@ -4486,6 +4514,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il);
+    cur = apply_v_mean_center_addback(ctx0, cur, mctx_cur, v_mla, !cparams.training, il);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     cb(cur, "kqv_out", il);
 
@@ -4839,6 +4868,7 @@ static ggml_tensor * build_attn_iswa_impl(
     }
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_b, kq_mask, kv_rows, sinks, v_mla, 0, kq_scale, il, true, nullptr, rel_use);
+    cur = apply_v_mean_center_addback(ctx0, cur, mctx_cur, v_mla, !use_kv_cur, il);
     cur = build_attn_scale_kv_output(ctx0, mctx_cur, cur, il);
     gctx.cb(cur, "kqv_out", il);
 
