@@ -4394,11 +4394,14 @@ static ggml_cuda_l2_expert_warm_plan ggml_cuda_l2_expert_warm_plan_of(
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_MOE_EXPERT_BANKS && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
                 node->src[0] != nullptr && node->src[5] != nullptr) {
-            const ggml_tensor * w   = node->src[0];
-            const ggml_tensor * ids = node->src[5];
-            if (ids->type == GGML_TYPE_I32 && ids->ne[1] >= 1 && ids->ne[1] <= MMVQ_MMID_CEILING && w->ne[2] >= 2 &&
+            const ggml_tensor * w           = node->src[0];
+            const ggml_tensor * ids         = node->src[5];
+            const int32_t       base_first  = ggml_get_op_params_i32(node, 4);
+            const int32_t       base_stride = std::max<int32_t>(1, ggml_get_op_params_i32(node, 5));
+            if (base_first >= 0 && base_stride == 1 &&
+                    ids->type == GGML_TYPE_I32 && ids->ne[1] >= 1 && ids->ne[1] <= MMVQ_MMID_CEILING && w->ne[2] >= 2 &&
                     seen_mm_ids.insert(ids).second) {
-                plan.entries.push_back({ producer_of(ids), i, w, ids, 0, (int32_t) w->ne[2], true });
+                plan.entries.push_back({ producer_of(ids), i, w, ids, base_first, (int32_t) w->ne[2], true });
             }
             continue;
         }
@@ -4408,7 +4411,10 @@ static ggml_cuda_l2_expert_warm_plan ggml_cuda_l2_expert_warm_plan_of(
         }
         const ggml_tensor * w   = node->src[0];
         const ggml_tensor * ids = node->src[2];
-        if (ids->type != GGML_TYPE_I32 || ids->ne[1] < 1 || ids->ne[1] > MMVQ_MMID_CEILING || w->ne[2] < 2) {
+        const int32_t first  = ggml_get_op_params_i32(node, 2) > 0 ? ggml_get_op_params_i32(node, 1) : 0;
+        const int32_t stride = ggml_mul_mat_id_expert_stride(node);
+        if (first < 0 || stride != 1 ||
+                ids->type != GGML_TYPE_I32 || ids->ne[1] < 1 || ids->ne[1] > MMVQ_MMID_CEILING || w->ne[2] < 2) {
             continue;
         }
         if (!seen_mm_ids.insert(ids).second) {
@@ -4422,7 +4428,6 @@ static ggml_cuda_l2_expert_warm_plan ggml_cuda_l2_expert_warm_plan_of(
             cgraph->nodes[i + 1]->op == GGML_OP_VIEW && cgraph->nodes[i + 1]->view_src == node &&
             cgraph->nodes[i + 2]->op == GGML_OP_VIEW && cgraph->nodes[i + 2]->view_src == node &&
             cgraph->nodes[i + 3]->op == GGML_OP_GLU  && ggml_get_glu_op(cgraph->nodes[i + 3]) == GGML_GLU_OP_SITU;
-        const int32_t first = ggml_get_op_params_i32(node, 2) > 0 ? ggml_get_op_params_i32(node, 1) : 0;
         const int32_t count = (int32_t) w->ne[2];
         plan.entries.push_back({ trigger, i, w, ids, first, count, paired_halves });
     }
