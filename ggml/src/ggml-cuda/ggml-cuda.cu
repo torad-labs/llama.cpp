@@ -12163,6 +12163,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaGraphDestroy(previous_graph));
         }
         // Launch graph
+        ggml_cuda_l2_issue_join(*cuda_ctx); // order replay snapshot writes after any uncaptured side-stream readers
         GGML_ASSERT(graph->exec_state == ggml_cuda_graph_exec_state::Ready ||
                     graph->exec_state == ggml_cuda_graph_exec_state::Executing);
         if (graph->exec_state == ggml_cuda_graph_exec_state::Ready) {
@@ -12647,6 +12648,7 @@ static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec
     if (oe->state == ggml_cuda_graph_exec_state::Ready) {
         oe->transition(ggml_cuda_graph_exec_state::Executing);
     }
+    ggml_cuda_l2_issue_join(*cuda_ctx); // order replay snapshot writes after any uncaptured side-stream readers
     if (ggml_ledger_on() && !ggml_cuda_count_inflight() && !ggml_cuda_time_launch()) {
         // a whole step of this device in one launch: counted, and on a timed decode its span on the device
         ggml_cuda_ledger_device & led = ggml_cuda_ledger(cuda_ctx->device);
