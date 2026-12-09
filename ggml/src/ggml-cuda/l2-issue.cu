@@ -67,6 +67,23 @@ static __global__ void l2_issue_paced(const ggml_cuda_l2_ranges r, const float n
 #endif
 }
 
+static __global__ void l2_issue_stop_snapshot_kernel(const unsigned int * stop, unsigned int * snap) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    const unsigned int v = l2_issue_stop_read(stop);
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" :: "l"(snap), "r"(v) : "memory");
+#else
+    *snap = *stop;
+#endif
+}
+
+void ggml_cuda_l2_stop_snapshot(const unsigned int * stop, unsigned int * snap, cudaStream_t stream) {
+    if (stop == nullptr || snap == nullptr) {
+        return;
+    }
+    l2_issue_stop_snapshot_kernel<<<1, 1, 0, stream>>>(stop, snap);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_l2_issue(const ggml_cuda_l2_ranges & r, const double rate_gbs, const int nsm, const unsigned int * stop,
                         cudaStream_t stream) {
     if (r.total <= 0 || rate_gbs <= 0.0) {
@@ -98,27 +115,42 @@ static __device__ __forceinline__ void l2_warm_tma_prefetch(const CUtensorMap * 
 static __global__ __launch_bounds__(WARP_SIZE, 1)
 void l2_warm_experts_tma_kernel(
         const __grid_constant__ CUtensorMap map,
-        const int32_t * ids, const int nentries, const int n_used, const int ids_stride,
+        const int32_t * ids, const int nentries, const int n_used, const int64_t ids_stride,
         const int32_t first, const int32_t count,
         const int n_row_tiles, const int64_t expert_chunks, const int64_t half_chunks,
         const int box_rows, const int tile_bytes, const bool paired_halves,
         const int consumer_max_grid, const int max_tiles_cap, const int max_waves,
-        const float ns_per_byte, const unsigned int * stop) {
+        const float ns_per_byte, const unsigned int * stop, const unsigned int * stop_snap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     __shared__ uint32_t mask[L2_WARM_MASK_WORDS];
     __shared__ uint16_t experts[L2_WARM_MAX_EXPERTS];
 
     const int lane = threadIdx.x;
+    unsigned int start = 0u;
+    if (stop != nullptr) {
+        int stopped = 0;
+        if (lane == 0) {
+            start = stop_snap != nullptr ? l2_issue_stop_read(stop_snap) : l2_issue_stop_read(stop);
+            if (stop_snap != nullptr && l2_issue_stop_read(stop) != start) {
+                stopped = 1;
+            }
+        }
+        if (__shfl_sync(0xFFFFFFFFu, stopped, 0) != 0) {
+            return;
+        }
+    }
     if (lane < L2_WARM_MASK_WORDS) {
         mask[lane] = 0;
     }
     __syncwarp();
 
     for (int i = lane; i < nentries; i += WARP_SIZE) {
-        const int32_t e  = __ldcg(&ids[(i / n_used) * ids_stride + (i % n_used)]);
-        const int32_t le = e - first;
-        if (le >= 0 && le < count) {
-            atomicOr(&mask[le >> 5], 1u << (le & 31));
+        const int32_t e = __ldcg(&ids[(int64_t) (i / n_used) * ids_stride + (i % n_used)]);
+        if (e >= first) {
+            const int32_t le = e - first;
+            if (le < count) {
+                atomicOr(&mask[le >> 5], 1u << (le & 31));
+            }
         }
     }
     __syncwarp();
@@ -155,11 +187,9 @@ void l2_warm_experts_tma_kernel(
     }
     const int64_t step_b  = paired_halves ? (int64_t) tile_bytes * 2 : (int64_t) tile_bytes;
 
-    const uint64_t     t0    = l2_issue_now();
-    const unsigned int start = stop != nullptr ? l2_issue_stop_read(stop) : 0u;
-    unsigned int       seen  = start;
+    const uint64_t t0 = l2_issue_now();
 
-    for (int idx = (int) blockIdx.x, n = 0; idx < limit; idx += (int) gridDim.x, ++n) {
+    for (int idx = (int) blockIdx.x; idx < limit; idx += (int) gridDim.x) {
         const int wave = idx / cgrid;
         const int cta  = idx % cgrid;
         const int t_b  = (int) (((int64_t) total_tiles * cta) / cgrid);
@@ -170,12 +200,14 @@ void l2_warm_experts_tma_kernel(
         }
         const uint64_t due = (uint64_t) ((float) ((int64_t) idx * step_b) * ns_per_byte);
         while (l2_issue_now() - t0 < due) {
-        }
-        if (stop != nullptr && (n % L2_ISSUE_STOP_EVERY) == 0) {
-            if (seen != start) {
+            if (stop != nullptr && l2_issue_stop_read(stop) != start) {
                 return;
             }
-            seen = l2_issue_stop_read(stop);
+            __nanosleep(64);
+        }
+        // check stop before every tile; each TMA tile is ~63-81 KiB so lagging behind stop wastes DRAM
+        if (stop != nullptr && l2_issue_stop_read(stop) != start) {
+            return;
         }
         const int u  = t / n_row_tiles;
         const int rt = t % n_row_tiles;
@@ -189,7 +221,7 @@ void l2_warm_experts_tma_kernel(
 #else
     GGML_UNUSED_VARS(map, ids, nentries, n_used, ids_stride, first, count, n_row_tiles,
         expert_chunks, half_chunks, box_rows, tile_bytes, paired_halves,
-        consumer_max_grid, max_tiles_cap, max_waves, ns_per_byte, stop);
+        consumer_max_grid, max_tiles_cap, max_waves, ns_per_byte, stop, stop_snap);
 #endif
 }
 
@@ -304,11 +336,14 @@ bool ggml_cuda_l2_warm_experts_supported(const ggml_cuda_l2_expert_warm_args & a
         return false;
     }
     if (args.ids->type != GGML_TYPE_I32 || args.ids->nb[0] != sizeof(int32_t) ||
-            args.ids->ne[0] < 1 || args.ids->ne[1] < 1 || args.ids->ne[1] > 32) {
+            args.ids->ne[0] < 1 || args.ids->ne[0] > L2_WARM_MAX_EXPERTS ||
+            args.ids->ne[1] < 1 || args.ids->ne[1] > 32 ||
+            args.ids->ne[2] != 1 || args.ids->ne[3] != 1 ||
+            (args.ids->ne[1] > 1 && (args.ids->nb[1] % sizeof(int32_t)) != 0)) {
         return false;
     }
     const int32_t count = args.count > 0 ? args.count : (int32_t) args.weight->ne[2];
-    if (count < 2 || count > L2_WARM_MAX_EXPERTS || count != (int32_t) args.weight->ne[2]) {
+    if (args.first < 0 || count < 2 || count > L2_WARM_MAX_EXPERTS || count != (int32_t) args.weight->ne[2]) {
         return false;
     }
     l2_warm_tma_geom g;
@@ -336,7 +371,7 @@ bool ggml_cuda_l2_warm_experts(const ggml_cuda_l2_expert_warm_args & args, cudaS
     const int     n_used        = (int) args.ids->ne[0];
     const int     n_tokens      = (int) args.ids->ne[1];
     const int     nentries      = n_used * n_tokens;
-    const int     ids_stride    = (int) (args.ids->nb[1] / sizeof(int32_t));
+    const int64_t ids_stride    = n_tokens > 1 ? (int64_t) (args.ids->nb[1] / sizeof(int32_t)) : 0;
     const int     env_ctas      = (int) ggml_env_int("GGML_CUDA_L2_WARM_CTAS");
     const int     env_k_blocks  = (int) ggml_env_int("GGML_CUDA_L2_WARM_K_BLOCKS");
     const int64_t ctas_target   = env_ctas > 0 ? (int64_t) env_ctas : (int64_t) std::ceil(args.rate_gbs / 40.0);
@@ -345,7 +380,7 @@ bool ggml_cuda_l2_warm_experts(const ggml_cuda_l2_expert_warm_args & args, cudaS
     l2_warm_experts_tma_kernel<<<std::max(nb, 1), WARP_SIZE, 0, stream>>>(
         *map, (const int32_t *) args.ids->data, nentries, n_used, ids_stride, args.first, count,
         g.n_row_tiles, g.expert_chunks, g.half_chunks, g.box_rows, g.tile_bytes, args.paired_halves,
-        dev.nsm, max_tiles_cap, env_k_blocks, (float) (1.0 / args.rate_gbs), args.stop);
+        dev.nsm, max_tiles_cap, env_k_blocks, (float) (1.0 / args.rate_gbs), args.stop, args.stop_snap);
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

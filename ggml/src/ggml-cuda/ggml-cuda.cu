@@ -4327,6 +4327,7 @@ static void ggml_cuda_l2_issue_join(ggml_backend_cuda_context & ctx) {
     }
     ctx.l2_issue_open    = false;
     ctx.l2_issue_counter = false;
+    ctx.l2_issue_stop.reset_snaps();
 }
 
 // Plan of early routed-expert L2 tensor prefetches (inkling-optimize-l2-warm): once a layer's router ids complete,
@@ -4394,11 +4395,14 @@ static ggml_cuda_l2_expert_warm_plan ggml_cuda_l2_expert_warm_plan_of(
         const ggml_tensor * node = cgraph->nodes[i];
         if (node->op == GGML_OP_MOE_EXPERT_BANKS && (node->flags & GGML_TENSOR_FLAG_COMPUTE) &&
                 node->src[0] != nullptr && node->src[5] != nullptr) {
-            const ggml_tensor * w   = node->src[0];
-            const ggml_tensor * ids = node->src[5];
-            if (ids->type == GGML_TYPE_I32 && ids->ne[1] >= 1 && ids->ne[1] <= MMVQ_MMID_CEILING && w->ne[2] >= 2 &&
+            const ggml_tensor * w           = node->src[0];
+            const ggml_tensor * ids         = node->src[5];
+            const int32_t       base_first  = ggml_get_op_params_i32(node, 4);
+            const int32_t       base_stride = std::max<int32_t>(1, ggml_get_op_params_i32(node, 5));
+            if (base_first >= 0 && base_stride == 1 &&
+                    ids->type == GGML_TYPE_I32 && ids->ne[1] >= 1 && ids->ne[1] <= MMVQ_MMID_CEILING && w->ne[2] >= 2 &&
                     seen_mm_ids.insert(ids).second) {
-                plan.entries.push_back({ producer_of(ids), i, w, ids, 0, (int32_t) w->ne[2], true });
+                plan.entries.push_back({ producer_of(ids), i, w, ids, base_first, (int32_t) w->ne[2], true });
             }
             continue;
         }
@@ -4408,7 +4412,10 @@ static ggml_cuda_l2_expert_warm_plan ggml_cuda_l2_expert_warm_plan_of(
         }
         const ggml_tensor * w   = node->src[0];
         const ggml_tensor * ids = node->src[2];
-        if (ids->type != GGML_TYPE_I32 || ids->ne[1] < 1 || ids->ne[1] > MMVQ_MMID_CEILING || w->ne[2] < 2) {
+        const int32_t first  = ggml_get_op_params_i32(node, 2) > 0 ? ggml_get_op_params_i32(node, 1) : 0;
+        const int32_t stride = ggml_mul_mat_id_expert_stride(node);
+        if (first < 0 || stride != 1 ||
+                ids->type != GGML_TYPE_I32 || ids->ne[1] < 1 || ids->ne[1] > MMVQ_MMID_CEILING || w->ne[2] < 2) {
             continue;
         }
         if (!seen_mm_ids.insert(ids).second) {
@@ -4422,7 +4429,6 @@ static ggml_cuda_l2_expert_warm_plan ggml_cuda_l2_expert_warm_plan_of(
             cgraph->nodes[i + 1]->op == GGML_OP_VIEW && cgraph->nodes[i + 1]->view_src == node &&
             cgraph->nodes[i + 2]->op == GGML_OP_VIEW && cgraph->nodes[i + 2]->view_src == node &&
             cgraph->nodes[i + 3]->op == GGML_OP_GLU  && ggml_get_glu_op(cgraph->nodes[i + 3]) == GGML_GLU_OP_SITU;
-        const int32_t first = ggml_get_op_params_i32(node, 2) > 0 ? ggml_get_op_params_i32(node, 1) : 0;
         const int32_t count = (int32_t) w->ne[2];
         plan.entries.push_back({ trigger, i, w, ids, first, count, paired_halves });
     }
@@ -4447,6 +4453,14 @@ static bool ggml_cuda_l2_expert_warm_fork(ggml_backend_cuda_context & ctx,
     args.stop          = stop_legacy ? nullptr : ctx.l2_issue_stop.ptr;
     if (!ggml_cuda_l2_warm_experts_supported(args)) {
         return false;
+    }
+    if (args.stop != nullptr) {
+        unsigned int * snap = ctx.l2_issue_stop.next_snap();
+        if (snap == nullptr) {
+            return false;
+        }
+        ggml_cuda_l2_stop_snapshot(args.stop, snap, ctx.stream());
+        args.stop_snap = snap;
     }
     cudaStream_t side = nullptr;
     ggml_cuda_l2_side_fork(ctx, capturing, side);
@@ -12149,6 +12163,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaGraphDestroy(previous_graph));
         }
         // Launch graph
+        ggml_cuda_l2_issue_join(*cuda_ctx); // order replay snapshot writes after any uncaptured side-stream readers
         GGML_ASSERT(graph->exec_state == ggml_cuda_graph_exec_state::Ready ||
                     graph->exec_state == ggml_cuda_graph_exec_state::Executing);
         if (graph->exec_state == ggml_cuda_graph_exec_state::Ready) {
@@ -12633,6 +12648,7 @@ static void ggml_backend_cuda_capture_launch(ggml_backend_t backend, void * exec
     if (oe->state == ggml_cuda_graph_exec_state::Ready) {
         oe->transition(ggml_cuda_graph_exec_state::Executing);
     }
+    ggml_cuda_l2_issue_join(*cuda_ctx); // order replay snapshot writes after any uncaptured side-stream readers
     if (ggml_ledger_on() && !ggml_cuda_count_inflight() && !ggml_cuda_time_launch()) {
         // a whole step of this device in one launch: counted, and on a timed decode its span on the device
         ggml_cuda_ledger_device & led = ggml_cuda_ledger(cuda_ctx->device);
