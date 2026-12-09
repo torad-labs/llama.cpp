@@ -1419,4 +1419,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(
+        "cc_turns_bench.py short 256-token CLI runs are retired; use scripts/inkling2/agentic_bench.py "
+        "(--tiers 200k,240k, multi-turn 1k-4k tool outputs, 512-768 generated tokens)."
+    )

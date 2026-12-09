@@ -125,7 +125,7 @@ SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0}
 
 
 def bench_args(url, **kw):
-    argv = ["--url", url, "--think-s", "0", "--stagger-s", "0"]
+    argv = ["--url", url, "--think-s", "0", "--stagger-s", "0", "--allow-short-for-unit-test"]
     for k, v in kw.items():
         argv += [f"--{k.replace('_', '-')}", str(v)]
     return ab.parse_args(argv)
@@ -214,6 +214,11 @@ class TestWorkload(unittest.TestCase):
         for (_, agents), size in zip(points, [200, 240]):
             self.assertEqual({a["ctx_tokens"] for a in agents}, {size * 1024})
             self.assertEqual(len({a["repo_id"] for a in agents}), 8)
+
+    def test_rejects_short_toy_benchmarks_by_default(self):
+        for bad in (["--tiers", "4k"], ["--tiers", "64k,200k"], ["--max-tokens", "256"], ["--turns", "1"]):
+            with self.assertRaises(SystemExit, msg=str(bad)):
+                ab.parse_args(bad)
 
     def test_code_blocks(self):
         self.assertEqual(ab.count_code_blocks("a\n```py\nx\n```\n```\ny\n```"), (2, False))
@@ -366,7 +371,7 @@ class TestRun(unittest.TestCase):
             out = os.path.join(d, "r.json")
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 rc = ab.main(["--url", srv.url, "--levels", "1", "--tiers", "2k", "--turns", "2", "--think-s", "0",
-                              "--out", out])
+                              "--allow-short-for-unit-test", "--out", out])
             self.assertEqual(rc, 0)
             with open(out) as f:
                 report = json.load(f)
