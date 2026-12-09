@@ -2186,19 +2186,33 @@ struct ggml_cuda_mmq_route_log {
 // from that launch for bytes a later kernel reads. Only its changes mean anything. Made before a graph evaluation, never
 // inside a capture, like ggml_cuda_pq2_tile_counters.
 struct ggml_cuda_l2_issue_stop {
-    unsigned int * ptr = nullptr;
+    static constexpr size_t max_snaps = 512;
+
+    unsigned int * ptr       = nullptr;
+    size_t         snap_next = 0;
 
     void ensure() {
         if (ptr == nullptr) {
-            CUDA_CHECK(cudaMalloc(&ptr, sizeof(unsigned int)));
-            CUDA_CHECK(cudaMemset(ptr, 0, sizeof(unsigned int)));
+            CUDA_CHECK(cudaMalloc(&ptr, (1 + max_snaps) * sizeof(unsigned int)));
+            CUDA_CHECK(cudaMemset(ptr, 0, (1 + max_snaps) * sizeof(unsigned int)));
+            snap_next = 0;
         }
+    }
+
+    unsigned int * next_snap() {
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        const size_t slot = snap_next % max_snaps;
+        ++snap_next;
+        return ptr + 1 + slot;
     }
 
     void release() {
         if (ptr != nullptr) {
             CUDA_CHECK(cudaFree(ptr));
-            ptr = nullptr;
+            ptr       = nullptr;
+            snap_next = 0;
         }
     }
 };

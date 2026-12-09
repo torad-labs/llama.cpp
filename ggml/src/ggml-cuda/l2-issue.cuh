@@ -69,7 +69,11 @@ struct ggml_cuda_l2_expert_warm_args {
     double               dose_mib      = 24.0;
     double               rate_gbs      = 0.0;
     const unsigned int * stop          = nullptr;
+    const unsigned int * stop_snap     = nullptr;
 };
+
+// Snapshots *stop into *snap on stream before forking a side-stream warm launch.
+void ggml_cuda_l2_stop_snapshot(const unsigned int * stop, unsigned int * snap, cudaStream_t stream);
 
 // Returns true if the tensor-prefetch warm kernel supports this device, weight layout, and ids shape.
 bool ggml_cuda_l2_warm_experts_supported(const ggml_cuda_l2_expert_warm_args & args);

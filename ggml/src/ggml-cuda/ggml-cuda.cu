@@ -4453,6 +4453,11 @@ static bool ggml_cuda_l2_expert_warm_fork(ggml_backend_cuda_context & ctx,
     if (!ggml_cuda_l2_warm_experts_supported(args)) {
         return false;
     }
+    if (args.stop != nullptr) {
+        unsigned int * snap = ctx.l2_issue_stop.next_snap();
+        ggml_cuda_l2_stop_snapshot(args.stop, snap, ctx.stream());
+        args.stop_snap = snap;
+    }
     cudaStream_t side = nullptr;
     ggml_cuda_l2_side_fork(ctx, capturing, side);
     return ggml_cuda_l2_warm_experts(args, side);
