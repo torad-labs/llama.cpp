@@ -18,6 +18,9 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-context.cpp
     server-context.h
+    server-step-plan.h
+    server-route-model.h
+    server-routes.cpp
     server-realtime.cpp
     server-realtime.h
     server-stream.cpp

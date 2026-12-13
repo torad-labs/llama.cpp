@@ -8,6 +8,7 @@
 // 148 ms round waiting for that lock (four RTX PRO 6000 cards).
 
 #include "server-queue.h"
+#include "server-step-plan.h"
 
 #include <algorithm>
 #include <chrono>
@@ -220,6 +221,65 @@ bool test_prompt_admission_fairness() {
     return true;
 }
 
+// A short reader consumes its tail; a long reader gets the rest of the mixed-step allowance.
+bool test_mixed_step_limits() {
+    for (int generated : {0, 1, 3, 29, 32}) {
+        for (int allowance : {0, 4, 17, INT32_MAX}) {
+            const server_prompt_plan plan(32, generated, allowance, 0);
+            const auto round = plan.round(generated, {1, 100});
+            int used = generated;
+            used += std::min(1, round.fill_limit(used, 1, true, 2) - used);
+            used = round.fill_limit(used, 100, true, 1);
+            const int capacity = 32 - generated;
+            const int expected = generated && allowance ? std::min(capacity, allowance) : capacity;
+            if (used - generated != expected) {
+                return fail("mixed step lost prompt rows or consumed decode capacity");
+            }
+        }
+    }
+    const server_prompt_plan plan(32, 4, 11, 8);
+    const auto round = plan.round(4, {100, 100});
+    if (round.fill_limit(4, 100, true, 2) != 12 || round.fill_limit(12, 100, true, 1) != 12 ||
+        round.fill_limit(12, 3, true, 1) != 15 || round.fill_limit(12, 19, false, 1) != 32) {
+        return fail("chunk plan split a long read into a thin tail, or limited an indivisible request");
+    }
+    return true;
+}
+
+bool test_verification_retry_plan() {
+    // A prompt chunk can share a target submission with an equal-width chunk,
+    // not with generator rows or a shorter prompt tail.
+    std::vector<server_batch_row> rows;
+    for (auto id : {0, 1, 1, 2, 2, 2, 2, 3}) {
+        rows.push_back({id, 0, {}, false, id != 0});
+    }
+    const auto mixed = server_decode_plan::from_rows(rows, 0, 8, false, 0, 0);
+    const auto decode = server_decode_plan::from_rows(rows, 0, 8, true, 0, 0);
+    const auto chunk = server_decode_plan::from_rows(rows, 1, 7, true, 2, 8);
+    if (mixed.size() != 8 || decode.size() != 1 || chunk.size() != 2) {
+        return fail("target step mixed incompatible prompt chunks or split an ordinary mixed batch");
+    }
+
+    // Two decode rows precede a four-row verification. Issue the two rows first.
+    server_decode_plan before{5, 9};
+    before.fit_draft(1, 7, 10, false);
+    if (before.end != 7 || before.trim_slot != -1) {
+        return fail("a physical step split verification behind another generator");
+    }
+    // A smaller retry at the start may discard draft rows, but never replay input.
+    server_decode_plan retry{7, 9};
+    retry.fit_draft(1, 7, 10, false);
+    if (retry.end != 9 || retry.trim_slot != 1) {
+        return fail("retry did not select the draft to shorten");
+    }
+    try {
+        server_decode_plan replay{7, 9};
+        replay.fit_draft(1, 7, 10, true);
+        return fail("retry discarded input needed for exact replay");
+    } catch (const std::runtime_error &) {}
+    return true;
+}
+
 // --prompt-step-ms, driven the way the server drives it: a read beside one reply. A step of the reply alone takes 10 ms,
 // and a step's prompt tokens fixed_us and per_token_us(step) a token more; every spike-th step waits 500 ms more.
 struct budget_run {
@@ -422,6 +482,8 @@ bool test_deferred_queue_wakeup() {
 int main() {
     bool ok = true;
     ok = test_prompt_admission_fairness() && ok;
+    ok = test_mixed_step_limits() && ok;
+    ok = test_verification_retry_plan() && ok;
     ok = test_prompt_budget() && ok;
     ok = test_deferred_queue_wakeup() && ok;
     ok = test_reader_of_several_tasks() && ok;

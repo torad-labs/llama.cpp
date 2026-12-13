@@ -177,9 +177,11 @@ def test_prompt_step_ms_reads_whole_batches_alone():
     assert steps[0] == N_BATCH, f"alone, the read's first step took {steps[0]} tokens, not a whole batch of {N_BATCH}: {steps}"
 
 
-def test_a_prompt_step_above_the_batch_reads_whole_batches_beside_a_reply():
+def test_a_prompt_step_above_the_batch_reads_whole_batches_beside_a_reply(monkeypatch):
     """any step the parser accepts, the largest int included, bounds a read by the batch and never stops it"""
     global server
+    # Measure the prompt-step limit, not rounding to the default 128-token chunk.
+    monkeypatch.setenv("LLAMA_ARG_PROMPT_CHUNK", "0")
     server.prompt_step = 2147483647
     server.start()
     steps, n_read, still_generating = read_beside_a_reply()
@@ -188,8 +190,9 @@ def test_a_prompt_step_above_the_batch_reads_whole_batches_beside_a_reply():
     assert max(steps) >= N_BATCH - 2, f"with a step above the batch, a step beside a reply read only {max(steps)}: {steps}"
 
 
-def test_without_prompt_step_a_read_beside_a_reply_fills_its_batches():
+def test_without_prompt_step_a_read_beside_a_reply_fills_its_batches(monkeypatch):
     global server
+    monkeypatch.setenv("LLAMA_ARG_PROMPT_CHUNK", "0")
     server.start()
     steps, n_read, still_generating = read_beside_a_reply()
     assert still_generating, "the reply in slot 1 ended during the read, so the read was not beside a reply"

@@ -100,6 +100,7 @@ struct server_context {
 
 // forward declarations
 struct server_res_generator;
+struct server_route_model;
 
 struct server_routes {
     server_routes(const common_params & params, server_context & ctx_server);
@@ -172,7 +173,7 @@ private:
     std::unique_ptr<const server_context_meta> meta;
 
     const common_params & params;
-    server_context_impl & ctx_server;
+    const server_route_model & ctx_server;
 
     server_queue & queue_tasks;
     server_response & queue_results;
@@ -186,5 +187,5 @@ private:
     // set when a scrape during sleep already reported the throughput buckets
     bool           should_reset_buckets = false;
     // call right before sleep to update the cached responses
-    void update_cached_responses(bool is_sleeping);
+    void update_cached_responses(bool is_sleeping, server_metrics & metrics);
 };
