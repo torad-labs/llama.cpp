@@ -367,6 +367,15 @@ static void test_live_replay_stop_and_reuse(const char * model) {
     GGML_ASSERT(next && next->id == next_id && next->tokens == other_grammar && next->n_decoded == 2);
     GGML_ASSERT(next->n_tokens_cached == int(other_prompt.size()) + 1);
     GGML_ASSERT(!cancelled.queue_results.recv_with_timeout({cancelled_id}, 0));
+
+    // Reuse the cancelled slot again, this time with the original prompt. Neither the
+    // aborted verification nor the intervening request may leak into the cached suffix.
+    auto again = live.context.get_response_reader();
+    again.post_task(make_completion(again, 0, prompt, grammar, stop, 8));
+    const auto completed_again = completed(again);
+    const auto * restored = dynamic_cast<const server_task_result_cmpl_final *>(completed_again.get());
+    GGML_ASSERT(restored && restored->tokens == direct->tokens && restored->content.text == direct->content.text);
+    GGML_ASSERT(restored->stop == direct->stop && restored->n_tokens_cached == direct->n_tokens_cached);
 }
 
 #ifndef _WIN32
