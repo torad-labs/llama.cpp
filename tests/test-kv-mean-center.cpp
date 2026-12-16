@@ -212,6 +212,62 @@ static void test_regression_safety() {
     LOG_INF("%s: OK\n", __func__);
 }
 
+// (b2) V-centering roundtrip: subtracting a per-(kv-head, channel) bias from the V cache and
+// adding it back to the attention output must leave the logits unchanged up to fp32 rounding.
+// tested on an unquantized F32 V cache so the comparison is not confounded by quantization.
+// the bias file carries only V tensors, which also exercises the K-only / V-only loading paths.
+static void test_v_addback_roundtrip() {
+    gguf_context_ptr gguf_ctx = build_llama_gguf_ctx();
+    llama_model_ptr  model    = build_model(gguf_ctx.get(), /*seed=*/ 9101);
+
+    const std::vector<llama_token> tokens = make_tokens(16, k_n_vocab, /*seed=*/ 11);
+
+    // baseline: F32 caches, no bias file
+    llama_context_ptr ctx_base = build_context(model.get(), GGML_TYPE_F32);
+    TEST_ASSERT(ctx_base != nullptr);
+    const std::vector<float> logits_base = decode_and_get_logits(ctx_base.get(), tokens);
+
+    // synthesize a V-only bias file
+    const uint32_t n_embd_head = k_n_embd / k_n_head;
+
+    std::mt19937 gen(77);
+    std::uniform_real_distribution<float> dis(-0.5f, 0.5f);
+
+    std::vector<common_kv_mean_center_layer> layers;
+    for (uint32_t il = 0; il < k_n_layer; il++) {
+        common_kv_mean_center_layer layer;
+        layer.il = (int32_t) il;
+        layer.v_bias.resize(n_embd_head * k_n_head);
+        for (float & v : layer.v_bias) {
+            v = dis(gen);
+        }
+        layers.push_back(std::move(layer));
+    }
+
+    const std::string tmp_path = "test-kv-mean-center-v-bias.gguf";
+    TEST_ASSERT(common_kv_mean_center_write(tmp_path, layers));
+
+    llama_context_ptr ctx_centered = build_context(model.get(), GGML_TYPE_F32);
+    TEST_ASSERT(ctx_centered != nullptr);
+
+    auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(ctx_centered.get()));
+    TEST_ASSERT(kv != nullptr);
+    TEST_ASSERT(kv->load_kv_mean_center(tmp_path.c_str(), /*require_q4_0=*/false));
+
+    const std::vector<float> logits_centered = decode_and_get_logits(ctx_centered.get(), tokens);
+
+    remove(tmp_path.c_str());
+
+    const double err = nmse(logits_base, logits_centered);
+    LOG_INF("%s: nmse(baseline, v-centered) = %g\n", __func__, err);
+
+    // fp32-rounding check, like test_softmax_invariance; a missing or misplaced add-back shows
+    // up orders of magnitude above this bound
+    TEST_ASSERT(err < 1e-8);
+
+    LOG_INF("%s: OK\n", __func__);
+}
+
 // (a2) the public, CLI-facing entry point (llama_context_params::path_kv_mean_center, as set by
 // --kv-mean-center) must hard-reject any K cache type other than GGML_TYPE_Q4_0, and must
 // succeed end-to-end (including a real decode) when the type matches.
@@ -333,6 +389,7 @@ int main() {
     test_regression_safety();
     test_q4_0_gate();
     test_softmax_invariance();
+    test_v_addback_roundtrip();
 
     return 0;
 }

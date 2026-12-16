@@ -1,8 +1,8 @@
-# K-cache mean-centering
+# KV-cache mean-centering
 
 `--kv-mean-center` is an optional, opt-in feature that subtracts a fixed, precomputed
-per-(kv-head, channel) bias from the K vector at the moment it is written into the KV cache,
-in order to improve quantization fidelity for `GGML_TYPE_Q4_0` K caches.
+per-(kv-head, channel) bias from the K and V vectors at the moment they are written into the KV
+cache, in order to improve quantization fidelity for `GGML_TYPE_Q4_0` caches.
 
 This is currently scoped to `GGML_TYPE_Q4_0` only.
 
@@ -44,6 +44,38 @@ consistent activation bias. Quantifying that improvement on a production-scale m
 logit-KLD comparison against an uncentered `Q4_0` baseline) is a natural follow-up; this repo does
 not ship a measured number for a specific trained model.
 
+## The V side: subtract at write, add back after attention
+
+V cannot lean on softmax-invariance (the attention weights do not shift when V changes), so the
+V bias is handled in two steps:
+
+1. `cpy_v()` subtracts `v_bar` from every V vector right before it is written into the cache
+   (same point where the K bias is subtracted).
+2. The attention output is bias-free by construction (`P * (V - v_bar) = P*V - v_bar`, because
+   each row of P sums to 1), so the per-query-head bias `v_bar` is added back right after
+   `build_attn_mha()` — before the V-scale multiply (`build_attn_scale_kv_output`) and before the
+   Hadamard V-rotation un-rotation, both of which leave the bias in the same units it was
+   measured in. The add-back is a broadcast add of a `[n_embd_head_v * n_head, 1]` tensor,
+   expanded from the kv-head bias with the usual GQA mapping (query head `h` reads kv head
+   `h / (n_head / n_head_kv)`).
+
+In exact arithmetic the two steps cancel exactly, so V-centering costs one extra broadcast add per
+layer and zero fidelity. In practice the only residual is the change in quantization error of the
+stored V, which is the point. Like the K side, this is orthogonal to the optional Hadamard V
+rotation: the subtraction happens after the rotation (the rotation is applied to `v_cur` before
+`cpy_v()`), so the bias is measured in the rotated basis and recorded as such
+(`kv_mean_center.v_rot`).
+
+Caveats:
+
+- MLA architectures (V is a latent view of K, `n_embd_head_v_mla_impl != 0`) are not supported and
+  the V part of the bias file is silently skipped — the K part still loads.
+- Attention sinks (a learned sink logit that is not part of any V vector) break the row-sum-to-1
+  argument: with probability `p_sink` on the sink, the realized output is off by `p_sink * v_bar`.
+  This is the same class of approximation the K side makes under sinks, and is ignored for the
+  same reason (it is small, and no in-repo model uses sinks yet). If a sinks model shows up,
+  measure before relying on V-centering.
+
 ## Usage
 
 1. Generate a bias file with `tools/kv-mean-center` (see its
@@ -59,25 +91,34 @@ not ship a measured number for a specific trained model.
    ./llama-cli -m model.gguf -ctk q4_0 --kv-mean-center kv-mean-center.gguf -p "..."
    ```
 
-`--kv-mean-center` requires `--cache-type-k q4_0`. If the K cache type is anything else, context
-creation fails with a clear error rather than silently doing nothing, matching this codebase's
-existing convention for other cache-type-gated options (e.g. quantized V cache requiring flash
-attention).
+`--kv-mean-center` requires `--cache-type-k q4_0` (and, when the bias file carries V tensors,
+`--cache-type-v q4_0` as well). If a cache type is anything else, context creation fails with a
+clear error rather than silently doing nothing, matching this codebase's existing convention for
+other cache-type-gated options (e.g. quantized V cache requiring flash attention). A K-only bias
+file on a non-Q4_0 V cache loads fine: the V type is checked only when the file actually carries
+V tensors.
 
 ## Bias file format
 
-The bias file is a small GGUF file with one F32 1-D tensor per layer that has a bias, named
-`kv_bar.blk.<il>.k`, holding `n_embd_head_k(il) * n_head_kv(il)` values laid out as
-`[n_embd_head_k, n_head_kv]` (channel-fastest). This matches the in-memory layout of the K tensor
-at the point it is written into the cache, so the file can be loaded directly as a small
-broadcastable bias tensor per layer.
+The bias file is a small GGUF file with one F32 1-D tensor per layer and cache kind that has a
+bias, named `kv_bar.blk.<il>.k` / `kv_bar.blk.<il>.v`, each holding
+`n_embd_head_{k,v}(il) * n_head_kv(il)` values laid out as `[n_embd_head, n_head_kv]`
+(channel-fastest). This matches the in-memory layout of the cache tensor at the point it is
+written into the cache, so the file can be loaded directly as a small broadcastable bias tensor
+per layer. A layer may carry one, both or neither; a file with no V tensors loads as K-only.
+For the V add-back, the loader additionally builds a `[n_embd_head_v * n_head, 1]` per layer by
+repeating each kv-head bias across its query heads.
+
+The file records the calibration basis for each kind separately: `kv_mean_center.k_rot` and
+`kv_mean_center.v_rot` (both booleans). A V bias measured with a different rotation state than the
+serving configuration is rejected at load time, exactly like the K bias.
 
 ## Calibration
 
-`tools/kv-mean-center` computes the bias by running a plain text calibration corpus through the
-model and averaging the K tensor right before it would be written into the cache (via the
-`k_cache_in` tag added to `llm_graph_context::build_attn()`, read through the same backend
-scheduler eval-callback mechanism `llama-imatrix` uses to capture activations). See
+`tools/kv-mean-center` computes the biases by running a plain text calibration corpus through the
+model and averaging the K and V tensors right before they would be written into the cache (via the
+`k_cache_in` / `v_cache_in` tags added to `llm_graph_context::build_attn()`, read through the same
+backend scheduler eval-callback mechanism `llama-imatrix` uses to capture activations). See
 [tools/kv-mean-center/README.md](../tools/kv-mean-center/README.md) for usage.
 
 ## Scope and limitations
@@ -87,10 +128,9 @@ scheduler eval-callback mechanism `llama-imatrix` uses to capture activations). 
 - Every standard-attention KV cache layout is supported: the plain cache, the base/SWA pair of
   sliding-window models, and the attention sub-cache of hybrid (recurrent + attention) models,
   with or without SWA. Recurrent-only and MLA/DSA memory types are not.
-- The calibration hook (`k_cache_in`) is currently only wired into the standard
-  dense/GQA attention path (`llm_graph_context::build_attn(llm_graph_input_attn_kv *, ...)`),
-  which covers the large majority of architectures. MLA and other specialized attention variants
-  are not covered yet.
+- The calibration hook (`k_cache_in` / `v_cache_in`) is currently wired into the standard
+  dense/GQA attention path and the iSWA (sliding-window + full) path. MLA and other specialized
+  attention variants are not covered yet; V tensors for those models are ignored at load time.
 - The bias lives in the basis the calibration run's K cache used. With this fork's optional
   Hadamard K rotation (automatic for quantized K caches whose head dimension is a multiple of 64,
   unless `LLAMA_ATTN_ROT_DISABLE=1`), that means: calibrate with the same `--cache-type-k` and

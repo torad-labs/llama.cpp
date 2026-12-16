@@ -809,21 +809,15 @@ static __global__ void mul_mat_q_few_group(const mmq_few_group group, const int4
 // took 4.7 us for 0.5 MB once its input was ready (RTX 5080). The cluster grows until its warps take a stage each, while
 // all its blocks are resident at once (2 an SM at the kernels' 200-255 registers). Hopper and newer: cluster launches.
 static int mmq_few_cluster_size(const int nstages_row, const int64_t ntiles) {
-    static const bool legacy = ggml_env_switch("GGML_CUDA_MMQ_FEW_CLUSTER_LEGACY");
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
-    if (legacy || !GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_HOPPER ||
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_HOPPER ||
             cc == GGML_CUDA_CC_GB10) {
-        return 1;
-    }
-    const int env_max     = (int) ggml_env_int("GGML_CUDA_MMQ_FEW_CLUSTER_MAX");
-    const int max_cluster = env_max > 0 ? std::min(env_max, MMQ_FEW_MAX_CLUSTER) : MMQ_FEW_MAX_CLUSTER;
-    if (max_cluster <= 1) {
         return 1;
     }
     const int64_t slots = 2*int64_t(ggml_cuda_info().devices[device].nsm);
     int csize = 1;
-    while (csize < max_cluster && MMQ_FEW_NWARPS*csize < nstages_row && ntiles*(csize + 1) <= slots) {
+    while (csize < MMQ_FEW_MAX_CLUSTER && MMQ_FEW_NWARPS*csize < nstages_row && ntiles*(csize + 1) <= slots) {
         ++csize;
     }
     return csize;
@@ -1250,19 +1244,10 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
 }
 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const int cc) {
-    // GGML_CUDA_MMQ_FEW_LEGACY=1: these matmuls stay on MMVQ and MMQ, and keep the fusions that go with those, as
-    // before upstream v1.0.0 (the fork's switch: upstream has none)
-    static const bool legacy = ggml_env_switch("GGML_CUDA_MMQ_FEW_LEGACY");
-    if (legacy) {
-        return false;
-    }
     const int64_t ncols     = ids ? ids->ne[1] : src1->ne[1];
     const int     min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr);
     // GGML_CUDA_MMQ_FEW_MAX_COLS: most columns a MUL_MAT takes, past them MMQ; MUL_MAT_ID takes 24 tokens.
-    // GGML_CUDA_MMQ_FEW_CLUSTER_LEGACY=1: upstream's 24 columns and rows of 8 units or more, and no clusters
-    static const bool legacy_cluster = ggml_env_switch("GGML_CUDA_MMQ_FEW_CLUSTER_LEGACY");
-    static const int  max_ncols      = legacy_cluster ? std::min<int>(ggml_env_int("GGML_CUDA_MMQ_FEW_MAX_COLS"), 3*MMQ_FEW_NCOLS) :
-                                                        (int) ggml_env_int("GGML_CUDA_MMQ_FEW_MAX_COLS");
+    static const int max_ncols = (int) ggml_env_int("GGML_CUDA_MMQ_FEW_MAX_COLS");
     if (min_ncols == 0 || ncols < min_ncols || ncols > (ids ? 3*MMQ_FEW_NCOLS : max_ncols)) {
         return false;
     }
@@ -1278,7 +1263,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         // Rows of 6-7 units leave a warp of 4 idle. Q4_K rows of 1536 on the RTX 5080: at 8-24 columns 256-4608 rows take
         // 1.9-7.5 us against MMQ's 5.0-9.0; 8960 rows 6.8-9.3 against 8.9-10.5 at 8-16 columns but 13.3 against 11.9 at 24
         // (past 4 tiles an SM); at 4 columns MMVQ is faster under 1536 rows.
-        if (src0->ne[0] < 8*QK_K && (legacy_cluster || ncols < 8 || (ncols > 2*MMQ_FEW_NCOLS && ntiles > 4*int64_t(nsm)))) {
+        if (src0->ne[0] < 8*QK_K && (ncols < 8 || (ncols > 2*MMQ_FEW_NCOLS && ntiles > 4*int64_t(nsm)))) {
             return false;
         }
     }

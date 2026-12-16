@@ -1,11 +1,14 @@
-// Computes a per-(kv-head, channel) mean-centering bias for the K cache, by running a plain
-// text calibration corpus through the model and averaging the K tensor that is about to be
-// written into the cache (see the "k_cache_in" tag added in llm_graph_context::build_attn(),
-// src/llama-graph.cpp). The result is written as a GGUF file consumable by
-// llama_kv_cache::load_kv_mean_center() via the --kv-mean-center CLI flag.
+// Computes per-(kv-head, channel) mean-centering biases for the K and V caches, by running a
+// plain text calibration corpus through the model and averaging the K/V tensors that are about
+// to be written into the cache (see the "k_cache_in" / "v_cache_in" tags added in
+// llm_graph_context::build_attn(), src/llama-graph.cpp). The result is written as a GGUF file
+// consumable by llama_kv_cache::load_kv_mean_center() via the --kv-mean-center CLI flag.
 //
-// See docs/kv-mean-center.md for the full picture (what the bias is used for, why it is
-// exactly safe to apply, and the current GGML_TYPE_Q4_0-only scope).
+// The V bias is optional at load time: a file with only K tensors loads as K-only, and MLA
+// architectures ignore the V part (their V is a latent view of K, not a per-head cache).
+//
+// See docs/kv-mean-center.md for the full picture (what the biases are used for and why they
+// are exactly safe to apply).
 
 #include "arg.h"
 #include "common.h"
@@ -21,8 +24,10 @@
 #include <unordered_map>
 #include <vector>
 
-// Accumulates sum(K) and a token count per model layer, from every tensor named
-// "k_cache_in-<il>" seen during graph evaluation. The mean (sum / count) is the bias we write out.
+// Accumulates sum(K) and sum(V) and a token count per model layer, from every tensor named
+// "k_cache_in-<il>" / "v_cache_in-<il>" seen during graph evaluation. The mean (sum / count) is
+// the bias written out. K and V are tracked independently; a model path that never tags
+// v_cache_in (e.g. MLA) simply produces a K-only file.
 class kv_mean_collector {
 public:
     bool collect(struct ggml_tensor * t, bool ask);
@@ -30,62 +35,73 @@ public:
     std::vector<common_kv_mean_center_layer> finalize() const;
 
     bool saw_k_rot() const { return m_saw_k_rot; }
+    bool saw_v_rot() const { return m_saw_v_rot; }
 
 private:
     std::mutex m_mutex;
     std::vector<uint8_t> m_host_buf;
     std::vector<float>   m_f32_buf; // scratch space for F16/BF16 -> F32 conversion
 
-    std::unordered_map<int32_t, std::vector<double>> m_sum;   // il -> [n_embd_head * n_head]
-    std::unordered_map<int32_t, int64_t>              m_count; // il -> total tokens seen
+    std::unordered_map<int32_t, std::vector<double>> m_sum_k, m_sum_v;  // il -> [n_embd_head * n_head_kv]
+    std::unordered_map<int32_t, int64_t>              m_count_k, m_count_v;
 
-    // whether the captured K tensors were produced with the Hadamard K-cache rotation
-    // active, detected from the graph itself: the rotation is a mul_mat against the
-    // "attn_inp_k_rot" input, so it shows up in the ancestry of "k_cache_in-<il>".
+    // whether the captured tensors were produced with the Hadamard cache rotation active,
+    // detected from the graph itself: the rotation is a mul_mat against the rotation tensor,
+    // which shows up in the ancestry of the tagged tensor. the rotation matrices are named
+    // "cache_<tag>k_rot_l<il>" / "cache_<tag>v_rot_l<il>" (see llama_kv_cache::init_rotation).
     // recorded in the output file so the loader can reject a basis mismatch.
     bool m_saw_k_rot = false;
+    bool m_saw_v_rot = false;
 };
 
-// look for the "attn_inp_k_rot" input within a few links of the captured tensor. matched as a
-// substring: views append a suffix ("attn_inp_k_rot (reshaped)") and the backend scheduler
-// decorates split inputs with a backend prefix and split index ("MTL0#attn_inp_k_rot#0")
-static bool tensor_has_k_rot_ancestor(const struct ggml_tensor * t, int depth = 8) {
+// look for a rotation matrix ("k_rot_l" / "v_rot_l") within a few links of the captured tensor.
+// matched as a substring: views append a suffix and the backend scheduler decorates split inputs
+// with a backend prefix and split index
+static bool tensor_has_rot_ancestor(const struct ggml_tensor * t, const char * needle, int depth = 8) {
     if (t == nullptr || depth < 0) {
         return false;
     }
-    if (strstr(t->name, "attn_inp_k_rot") != nullptr) {
+    if (strstr(t->name, needle) != nullptr) {
         return true;
     }
     for (int i = 0; i < GGML_MAX_SRC; ++i) {
-        if (t->src[i] && tensor_has_k_rot_ancestor(t->src[i], depth - 1)) {
+        if (t->src[i] && tensor_has_rot_ancestor(t->src[i], needle, depth - 1)) {
             return true;
         }
     }
     return false;
 }
 
-// "k_cache_in-<il>" -> il, as formatted by llm_graph_context::cb() (ggml_format_name("%s-%d", ...))
-static bool parse_k_cache_in_layer(const char * name, int32_t & il) {
-    static const char prefix[] = "k_cache_in-";
-    const size_t n = sizeof(prefix) - 1;
+// "k_cache_in-<il>" / "v_cache_in-<il>" -> (is_v, il), as formatted by llm_graph_context::cb()
+// (ggml_format_name("%s-%d", ...))
+static bool parse_cache_in_layer(const char * name, bool & is_v, int32_t & il) {
+    const struct { const char * prefix; bool is_v; } prefixes[] = {
+        { "k_cache_in-", false },
+        { "v_cache_in-", true  },
+    };
 
-    if (strncmp(name, prefix, n) != 0) {
-        return false;
+    for (const auto & p : prefixes) {
+        const size_t n = strlen(p.prefix);
+        if (strncmp(name, p.prefix, n) != 0) {
+            continue;
+        }
+        char * end = nullptr;
+        const long v = strtol(name + n, &end, 10);
+        if (end == name + n || *end != '\0') {
+            continue;
+        }
+        is_v = p.is_v;
+        il = (int32_t) v;
+        return true;
     }
 
-    char * end = nullptr;
-    const long v = strtol(name + n, &end, 10);
-    if (end == name + n || *end != '\0') {
-        return false;
-    }
-
-    il = (int32_t) v;
-    return true;
+    return false;
 }
 
 bool kv_mean_collector::collect(struct ggml_tensor * t, bool ask) {
+    bool is_v = false;
     int32_t il = -1;
-    if (!parse_k_cache_in_layer(t->name, il)) {
+    if (!parse_cache_in_layer(t->name, is_v, il)) {
         return false;
     }
 
@@ -96,11 +112,17 @@ bool kv_mean_collector::collect(struct ggml_tensor * t, bool ask) {
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    if (!m_saw_k_rot && tensor_has_k_rot_ancestor(t)) {
-        m_saw_k_rot = true;
+    if (is_v) {
+        if (!m_saw_v_rot && tensor_has_rot_ancestor(t, "v_rot_l")) {
+            m_saw_v_rot = true;
+        }
+    } else {
+        if (!m_saw_k_rot && tensor_has_rot_ancestor(t, "k_rot_l")) {
+            m_saw_k_rot = true;
+        }
     }
 
-    // cpy_k() can be fed an F32, F16, or BF16 Kcur depending on backend/compute settings.
+    // cpy_k()/cpy_v() can be fed an F32, F16, or BF16 tensor depending on backend/compute settings.
     GGML_ASSERT(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
     GGML_ASSERT(ggml_is_contiguous(t));
 
@@ -115,14 +137,15 @@ bool kv_mean_collector::collect(struct ggml_tensor * t, bool ask) {
         data = m_host_buf.data();
     }
 
-    // k_cache_in is tagged right before cpy_k(), so it still has the pre-merge shape:
-    // [n_embd_head, n_head, n_tokens]
+    // k_cache_in / v_cache_in are tagged right before cpy_k()/cpy_v(), so they still have the
+    // pre-merge shape: [n_embd_head, n_head, n_tokens]
     const int64_t n_embd_head = t->ne[0];
     const int64_t n_head      = t->ne[1];
     const int64_t n_tokens    = t->ne[2];
     const int64_t n_elem      = n_embd_head*n_head*n_tokens;
 
-    auto & sum = m_sum[il];
+    auto & sum   = is_v ? m_sum_v[il]   : m_sum_k[il];
+    auto & count = is_v ? m_count_v[il] : m_count_k[il];
     if (sum.empty()) {
         sum.assign(n_embd_head*n_head, 0.0);
     }
@@ -151,7 +174,7 @@ bool kv_mean_collector::collect(struct ggml_tensor * t, bool ask) {
         }
     }
 
-    m_count[il] += n_tokens;
+    count += n_tokens;
 
     return true;
 }
@@ -159,28 +182,40 @@ bool kv_mean_collector::collect(struct ggml_tensor * t, bool ask) {
 std::vector<common_kv_mean_center_layer> kv_mean_collector::finalize() const {
     std::vector<common_kv_mean_center_layer> out;
 
-    for (const auto & kv : m_sum) {
-        const int32_t il    = kv.first;
-        const auto &  sum   = kv.second;
-        const int64_t count = m_count.at(il);
-
-        if (count == 0) {
-            continue;
+    auto fill = [](common_kv_mean_center_layer & layer, const std::unordered_map<int32_t, std::vector<double>> & sum_map,
+                   const std::unordered_map<int32_t, int64_t> & count_map, bool v) {
+        const auto kv = sum_map.find(layer.il);
+        if (kv == sum_map.end()) {
+            return;
         }
+        const int64_t count = count_map.at(layer.il);
+        if (count == 0) {
+            return;
+        }
+        std::vector<float> & dst = v ? layer.v_bias : layer.bias;
+        dst.resize(kv->second.size());
+        for (size_t i = 0; i < kv->second.size(); ++i) {
+            dst[i] = (float) (kv->second[i] / (double) count);
+        }
+    };
 
+    std::vector<int32_t> ils;
+    ils.reserve(m_sum_k.size() + m_sum_v.size());
+    for (const auto & kv : m_sum_k) { ils.push_back(kv.first); }
+    for (const auto & kv : m_sum_v) { ils.push_back(kv.first); }
+    std::sort(ils.begin(), ils.end());
+    ils.erase(std::unique(ils.begin(), ils.end()), ils.end());
+
+    for (const int32_t il : ils) {
         common_kv_mean_center_layer layer;
         layer.il = il;
-        layer.bias.resize(sum.size());
-        for (size_t i = 0; i < sum.size(); ++i) {
-            layer.bias[i] = (float) (sum[i] / (double) count);
+        fill(layer, m_sum_k, m_count_k, /*v=*/ false);
+        fill(layer, m_sum_v, m_count_v, /*v=*/ true);
+        if (layer.bias.empty() && layer.v_bias.empty()) {
+            continue;
         }
-
         out.push_back(std::move(layer));
     }
-
-    std::sort(out.begin(), out.end(), [](const common_kv_mean_center_layer & a, const common_kv_mean_center_layer & b) {
-        return a.il < b.il;
-    });
 
     return out;
 }
@@ -196,7 +231,7 @@ static void print_usage(int, char ** argv) {
     LOG("\nexample usage:\n");
     LOG("\n    %s -m model.gguf -f calibration-data.txt -o kv-mean-center.gguf [-c 512] [--chunks N]\n", argv[0]);
     LOG("\n");
-    LOG("Computes a per-layer K-cache mean-centering bias file for use with --kv-mean-center\n");
+    LOG("Computes per-layer K- and V-cache mean-centering bias files for use with --kv-mean-center\n");
     LOG("(which requires --cache-type-k q4_0). See docs/kv-mean-center.md.\n\n");
 }
 
@@ -222,7 +257,7 @@ int main(int argc, char ** argv) {
     llama_numa_init(params.numa);
 
     // pass the callback to the backend scheduler; it fires for every node during graph
-    // computation, and we pick out the ones tagged "k_cache_in-<il>"
+    // computation, and we pick out the ones tagged "k_cache_in-<il>" / "v_cache_in-<il>"
     params.cb_eval           = kv_mean_center_cb_eval;
     params.cb_eval_user_data = nullptr;
     params.warmup            = false;
@@ -255,7 +290,7 @@ int main(int argc, char ** argv) {
     const int n_chunk_max = (int) tokens.size() / n_ctx;
     const int n_chunk = params.n_chunks < 0 ? n_chunk_max : std::min(params.n_chunks, n_chunk_max);
 
-    LOG_INF("%s: collecting K-cache statistics over %d chunk(s) of %d tokens\n", __func__, n_chunk, n_ctx);
+    LOG_INF("%s: collecting KV-cache statistics over %d chunk(s) of %d tokens\n", __func__, n_chunk, n_ctx);
 
     llama_batch batch = llama_batch_init(n_batch, 0, 1);
 
@@ -287,17 +322,26 @@ int main(int argc, char ** argv) {
 
     auto layers = g_collector.finalize();
     if (layers.empty()) {
-        LOG_ERR("%s: no K-cache activity was captured; this model may not use the standard "
-                "attention KV-cache path that k_cache_in is tagged on\n", __func__);
+        LOG_ERR("%s: no KV-cache activity was captured; this model may not use the standard "
+                "attention KV-cache path that k_cache_in/v_cache_in are tagged on\n", __func__);
         return 1;
     }
 
-    if (!common_kv_mean_center_write(params.out_file, layers, g_collector.saw_k_rot())) {
+    size_t n_v = 0;
+    for (const auto & layer : layers) {
+        if (!layer.v_bias.empty()) {
+            n_v++;
+        }
+    }
+
+    if (!common_kv_mean_center_write(params.out_file, layers, g_collector.saw_k_rot(), g_collector.saw_v_rot())) {
         return 1;
     }
 
-    LOG_INF("%s: wrote K-cache mean-centering bias for %zu layer(s) to %s (measured with K rotation %s)\n",
-            __func__, layers.size(), params.out_file.c_str(), g_collector.saw_k_rot() ? "active" : "inactive");
+    LOG_INF("%s: wrote KV-cache mean-centering bias for %zu layer(s) (%zu with V) to %s (measured with K rotation %s, V rotation %s)\n",
+            __func__, layers.size(), n_v, params.out_file.c_str(),
+            g_collector.saw_k_rot() ? "active" : "inactive",
+            g_collector.saw_v_rot() ? "active" : "inactive");
 
     llama_backend_free();
 

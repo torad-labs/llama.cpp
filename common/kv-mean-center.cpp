@@ -10,10 +10,11 @@
 bool common_kv_mean_center_write(
         const std::string & fname,
         const std::vector<common_kv_mean_center_layer> & layers,
-        bool k_rot) {
+        bool k_rot,
+        bool v_rot) {
     size_t n_with_bias = 0;
     for (const auto & layer : layers) {
-        if (!layer.bias.empty()) {
+        if (!layer.bias.empty() || !layer.v_bias.empty()) {
             n_with_bias++;
         }
     }
@@ -25,8 +26,10 @@ bool common_kv_mean_center_write(
 
     size_t data_size = 0;
     for (const auto & layer : layers) {
-        if (!layer.bias.empty()) {
-            data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float)*layer.bias.size(), GGML_MEM_ALIGN);
+        for (const auto & b : { layer.bias, layer.v_bias }) {
+            if (!b.empty()) {
+                data_size += GGML_PAD(ggml_tensor_overhead() + sizeof(float)*b.size(), GGML_MEM_ALIGN);
+            }
         }
     }
 
@@ -48,20 +51,27 @@ bool common_kv_mean_center_write(
 
     gguf_set_val_str(ctx_gguf, "general.type", "kv-mean-center");
     gguf_set_val_bool(ctx_gguf, "kv_mean_center.k_rot", k_rot);
+    gguf_set_val_bool(ctx_gguf, "kv_mean_center.v_rot", v_rot);
 
     for (const auto & layer : layers) {
-        if (layer.bias.empty()) {
-            continue;
+        for (const std::pair<const char *, const std::vector<float> *> kv : {
+                std::make_pair("k", &layer.bias),
+                std::make_pair("v", &layer.v_bias),
+            }) {
+            const std::vector<float> & bias = *kv.second;
+            if (bias.empty()) {
+                continue;
+            }
+
+            const std::string name = std::string("kv_bar.blk.") + std::to_string(layer.il) + "." + kv.first;
+
+            ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) bias.size());
+            ggml_set_name(t, name.c_str());
+
+            memcpy(t->data, bias.data(), bias.size()*sizeof(float));
+
+            gguf_add_tensor(ctx_gguf, t);
         }
-
-        const std::string name = "kv_bar.blk." + std::to_string(layer.il) + ".k";
-
-        ggml_tensor * t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) layer.bias.size());
-        ggml_set_name(t, name.c_str());
-
-        memcpy(t->data, layer.bias.data(), layer.bias.size()*sizeof(float));
-
-        gguf_add_tensor(ctx_gguf, t);
     }
 
     const bool ok = gguf_write_to_file(ctx_gguf, fname.c_str(), false);

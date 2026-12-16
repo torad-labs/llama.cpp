@@ -2452,6 +2452,15 @@ ggml_tensor * llama_kv_cache::cpy_v_hot(ggml_context * ctx, ggml_tensor * v_cur,
     ggml_tensor * hot = layers[ikv].hot_kv;
     GGML_ASSERT(hot != nullptr);
 
+    // same centering as cpy_v(): the hot rows must stay interchangeable with normal cache rows
+    if (!v_bar.empty() && v_bar[ikv] != nullptr) {
+        ggml_tensor * bias = v_bar[ikv];
+        if (bias->type != v_cur->type) {
+            bias = ggml_cast(ctx, bias, v_cur->type);
+        }
+        v_cur = ggml_sub(ctx, v_cur, bias);
+    }
+
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
     const int64_t n_tokens    = v_cur->ne[2];
@@ -2585,6 +2594,18 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
+
+    // optional per-(head,channel) mean-centering: subtract a fixed bias from the V vector
+    // before it is written into the cache. unlike K-centering this is not softmax-invariant,
+    // so the same bias is added back to the attention output in build_attn (see
+    // get_v_bias_addback() and docs/kv-mean-center.md); together the two are exact.
+    if (!v_bar.empty() && v_bar[ikv] != nullptr) {
+        ggml_tensor * bias = v_bar[ikv];
+        if (bias->type != v_cur->type) {
+            bias = ggml_cast(ctx, bias, v_cur->type);
+        }
+        v_cur = ggml_sub(ctx, v_cur, bias);
+    }
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -2800,20 +2821,206 @@ bool llama_kv_cache::load_kv_mean_center(const char * path, bool require_q4_0) {
         }
     }
 
+    // ---- V side (optional): the same file may carry "kv_bar.blk.<il>.v" tensors ----
+    // V-centering subtracts the per-(kv-head, channel) mean in cpy_v() and adds it back to the
+    // attention output afterwards (get_v_bias_addback()); the two are exact in exact arithmetic.
+    // skipped entirely for MLA architectures, where V is a latent view of K, not a per-head cache.
+    size_t n_v_centered = 0;
+    if (ok) {
+        bool any_v = false;
+        for (const auto & layer : layers) {
+            const std::string name = "kv_bar.blk." + std::to_string(layer.il) + ".v";
+            if (ggml_get_tensor(ctx_data, name.c_str()) != nullptr) {
+                any_v = true;
+                break;
+            }
+        }
+
+        if (any_v && hparams.n_embd_head_v_mla_impl != 0) {
+            LLAMA_LOG_WARN("%s: bias file %s carries V-centering tensors, but this model's V is an MLA latent "
+                    "(n_embd_head_v_mla_impl=%u) - ignoring the V biases\n",
+                    __func__, path, hparams.n_embd_head_v_mla_impl);
+        } else if (any_v) {
+            // basis check, mirroring the K one: the bias is only valid in the basis it was measured in
+            {
+                const int64_t idx_v_rot = gguf_find_key(ctx_gguf, "kv_mean_center.v_rot");
+                if (idx_v_rot >= 0) {
+                    if (gguf_get_kv_type(ctx_gguf, idx_v_rot) != GGUF_TYPE_BOOL) {
+                        LLAMA_LOG_ERROR("%s: bias file %s has a non-boolean kv_mean_center.v_rot key - malformed file\n",
+                                __func__, path);
+                        ok = false;
+                    } else {
+                        const bool bias_v_rot = gguf_get_val_bool(ctx_gguf, idx_v_rot);
+                        if (bias_v_rot != (n_rot_v != 0)) {
+                            LLAMA_LOG_ERROR("%s: bias file %s was calibrated with the V-cache rotation %s, but it is %s "
+                                    "for this context - recalibrate with matching cache settings "
+                                    "(or set LLAMA_ATTN_ROT_DISABLE=1 consistently in both)\n",
+                                    __func__, path,
+                                    bias_v_rot  ? "active" : "inactive",
+                                    n_rot_v != 0 ? "active" : "inactive");
+                            ok = false;
+                        }
+                    }
+                } else {
+                    LLAMA_LOG_WARN("%s: bias file %s does not record its calibration basis (kv_mean_center.v_rot); "
+                            "V-cache rotation is %s for this context - a basis mismatch degrades quality\n",
+                            __func__, path, n_rot_v != 0 ? "active" : "inactive");
+                }
+            }
+
+            if (ok && require_q4_0) {
+                for (const auto & layer : layers) {
+                    if (layer.v->type != GGML_TYPE_Q4_0) {
+                        LLAMA_LOG_ERROR("%s: V-cache mean-centering requires V cache type %s, but layer %d has type %s\n",
+                                __func__, ggml_type_name(GGML_TYPE_Q4_0), layer.il, ggml_type_name(layer.v->type));
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+
+            if (ok) {
+                v_bar.resize(layers.size(), nullptr);
+                v_bar_out.resize(layers.size(), nullptr);
+
+                std::map<ggml_backend_buffer_type_t, ggml_context *> v_ctx_map;
+                auto v_ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+                    auto it = v_ctx_map.find(buft);
+                    if (it != v_ctx_map.end()) {
+                        return it->second;
+                    }
+
+                    ggml_init_params params = {
+                        /*.mem_size   =*/ layers.size()*2*ggml_tensor_overhead(),
+                        /*.mem_buffer =*/ NULL,
+                        /*.no_alloc   =*/ true,
+                    };
+
+                    ggml_context * res = ggml_init(params);
+                    if (res) {
+                        v_ctx_map.emplace(buft, res);
+                        v_bar_ctxs.emplace_back(res);
+                    }
+
+                    return res;
+                };
+
+                for (size_t ikv = 0; ikv < layers.size() && ok; ++ikv) {
+                    const int32_t il = layers[ikv].il;
+                    const std::string name = "kv_bar.blk." + std::to_string(il) + ".v";
+
+                    ggml_tensor * src = ggml_get_tensor(ctx_data, name.c_str());
+                    if (!src) {
+                        continue; // no V bias for this layer
+                    }
+
+                    if (src->type != GGML_TYPE_F32) {
+                        LLAMA_LOG_ERROR("%s: bias tensor %s must be F32 (got %s)\n",
+                                __func__, name.c_str(), ggml_type_name(src->type));
+                        ok = false;
+                        break;
+                    }
+
+                    const int64_t n_embd_head = hparams.n_embd_head_v(il);
+                    const int64_t n_head_kv   = hparams.n_head_kv(il);
+                    const int64_t n_head_q    = hparams.n_head(il);
+
+                    if ((int64_t) ggml_nelements(src) != n_embd_head*n_head_kv) {
+                        LLAMA_LOG_ERROR("%s: bias tensor %s has %" PRId64 " elements, expected %" PRId64 " (n_embd_head_v * n_head_kv)\n",
+                                __func__, name.c_str(), ggml_nelements(src), n_embd_head*n_head_kv);
+                        ok = false;
+                        break;
+                    }
+
+                    if (n_head_q % n_head_kv != 0) {
+                        LLAMA_LOG_ERROR("%s: layer %d: query heads (%" PRId64 ") not a multiple of kv heads (%" PRId64 ") - cannot expand the V add-back bias\n",
+                                __func__, il, n_head_q, n_head_kv);
+                        ok = false;
+                        break;
+                    }
+
+                    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(model.dev_layer(il));
+
+                    ggml_context * ctx = v_ctx_for_buft(buft);
+                    if (!ctx) {
+                        LLAMA_LOG_ERROR("%s: failed to allocate context for V-cache mean-centering bias (layer %d)\n", __func__, il);
+                        ok = false;
+                        break;
+                    }
+
+                    ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_head, n_head_kv);
+                    ggml_format_name(bias, "kv_vbar_l%d", il);
+                    v_bar[ikv] = bias;
+
+                    // per-query-head expansion of the kv-head bias, for the add-back after attention:
+                    // [E_v * n_head_q, 1] broadcasts over the token dim of the [E_v*n_head_q, n_tokens] output
+                    ggml_tensor * addback = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd_head*n_head_q, 1);
+                    ggml_format_name(addback, "kv_vbar_out_l%d", il);
+                    v_bar_out[ikv] = addback;
+
+                    n_v_centered++;
+                }
+
+                if (ok) {
+                    for (auto & [buft, ctx] : v_ctx_map) {
+                        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+                        if (!buf) {
+                            LLAMA_LOG_ERROR("%s: failed to allocate buffer for V-cache mean-centering bias\n", __func__);
+                            ok = false;
+                            break;
+                        }
+                        v_bar_bufs.emplace_back(buf);
+                    }
+                }
+
+                if (ok) {
+                    for (size_t ikv = 0; ikv < layers.size(); ++ikv) {
+                        if (!v_bar[ikv]) {
+                            continue;
+                        }
+
+                        const int32_t il = layers[ikv].il;
+                        const std::string name = "kv_bar.blk." + std::to_string(il) + ".v";
+
+                        ggml_tensor * src = ggml_get_tensor(ctx_data, name.c_str());
+                        ggml_backend_tensor_set(v_bar[ikv], src->data, 0, ggml_nbytes(v_bar[ikv]));
+
+                        const int64_t n_embd_head = hparams.n_embd_head_v(il);
+                        const int64_t n_head_kv   = hparams.n_head_kv(il);
+                        const int64_t n_head_q    = hparams.n_head(il);
+                        const int64_t g           = n_head_q / n_head_kv;
+
+                        // expand kv-head bias to query heads (q head h reads kv head h/g)
+                        std::vector<float> expanded(size_t(n_embd_head*n_head_q));
+                        const float * srcf = (const float *) src->data;
+                        for (int64_t h = 0; h < n_head_q; ++h) {
+                            memcpy(expanded.data() + h*n_embd_head, srcf + (h/g)*n_embd_head, n_embd_head*sizeof(float));
+                        }
+                        ggml_backend_tensor_set(v_bar_out[ikv], expanded.data(), 0, expanded.size()*sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+
     gguf_free(ctx_gguf);
     ggml_free(ctx_data);
 
     if (!ok) {
-        // roll back so cpy_k() never observes a half-initialized k_bar
+        // roll back so cpy_k()/cpy_v() never observe a half-initialized centering state
         k_bar.clear();
         k_bar_bufs.clear();
         k_bar_ctxs.clear();
+        v_bar.clear();
+        v_bar_out.clear();
+        v_bar_bufs.clear();
+        v_bar_ctxs.clear();
 
         return false;
     }
 
-    LLAMA_LOG_INFO("%s: loaded K-cache mean-centering bias for %zu / %zu layer(s) from %s\n",
-            __func__, n_centered, layers.size(), path);
+    LLAMA_LOG_INFO("%s: loaded KV-cache mean-centering bias for %zu / %zu layer(s) (K: %zu, V: %zu) from %s\n",
+            __func__, layers.size(), layers.size(), n_centered, n_v_centered, path);
 
     return true;
 }
@@ -2871,6 +3078,17 @@ std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
         res[il] = layers[idx].v_rot;
     }
     return res;
+}
+
+ggml_tensor * llama_kv_cache::get_v_bias_addback(int32_t il) const {
+    if (v_bar_out.empty()) {
+        return nullptr;
+    }
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return nullptr;
+    }
+    return v_bar_out[it->second];
 }
 
 void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch, const slot_info & sinfo) const {
