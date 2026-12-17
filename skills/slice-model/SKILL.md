@@ -1,6 +1,6 @@
 ---
 name: slice-model
-description: Build a small test "slice" of a HF model (fewer layers/experts) by downloading only the needed tensors via HTTP range requests. Use when the user needs a small version of a big model to test conversion or inference.
+description: "Create a small Hugging Face model slice for conversion or inference tests."
 ---
 
 # Slice a HF model for testing

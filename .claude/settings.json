@@ -1,0 +1,6 @@
+{
+  "enabledPlugins": {
+    "desktop-commander@claude-plugins-official": true,
+    "deepeval@claude-plugins-official": true
+  }
+}

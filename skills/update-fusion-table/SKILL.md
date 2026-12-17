@@ -1,6 +1,6 @@
 ---
 name: update-fusion-table
-description: Regenerate a per-device test-fusion baseline (tests/fusion/MTL.csv, ...) after fusion patterns or the dummy-model set change. Use when test-fusion --check fails.
+description: "Refresh a per-device llama.cpp test-fusion baseline."
 ---
 
 # Update a fusion baseline
