@@ -1,6 +1,6 @@
 ---
 name: code-review
-description: Review llama.cpp changes against project conventions and common reviewer pitfalls before a PR. Use when the user wants to review a diff, branch, or PR.
+description: "Review a llama.cpp diff or PR against repository conventions."
 ---
 
 # Review llama.cpp changes
