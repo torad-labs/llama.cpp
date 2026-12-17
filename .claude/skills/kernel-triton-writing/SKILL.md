@@ -1,13 +1,7 @@
 ---
 name: kernel-triton-writing
 tags: [triton]
-description: >
-  ONLY for OpenAI Triton (@triton.jit) kernel development. NEVER use for
-  CUDA C++ kernels, CuTe DSL kernels, TileIR, or profiling tools (ncu, nsys).
-  The user's request must involve Triton explicitly. Covers Triton-specific
-  patterns: fused elementwise, reductions (softmax, LayerNorm, RMSNorm),
-  tiled GEMM with triton.autotune, and flash attention. Workflow:
-  design, write, verify (with fast-path for explicit requests).
+description: "Write or debug explicitly requested Triton kernels, not other kernel languages."
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation

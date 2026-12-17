@@ -1,6 +1,6 @@
 ---
 name: add-new-model
-description: Guided workflow for adding a new model architecture to llama.cpp. Use when the user wants to add/port a new model architecture.
+description: "Port a new model architecture to llama.cpp."
 ---
 
 # Add a new model architecture to llama.cpp

@@ -1,12 +1,7 @@
 ---
 name: perf-nsight-compute-analysis
 tags: [profiling]
-description: >
-  Analyze ncu (NVIDIA Nsight Compute) profiling output: SOL% bottleneck
-  classification, roofline analysis, occupancy diagnosis, memory hierarchy
-  analysis, warp stall analysis, metric interpretation, and programmatic
-  .ncu-rep report analysis. NOT for kernel writing or code generation,
-  Nsight Systems (nsys), host-side profiling, or system-level profiling.
+description: "Diagnose GPU kernel bottlenecks from Nsight Compute reports."
 compatibility: Requires NVIDIA GPU with ncu (Nsight Compute) installed
 license: Apache-2.0
 metadata:

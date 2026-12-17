@@ -1,12 +1,6 @@
 ---
 name: perf-optimization
-description: >
-  Performance optimization coordination playbook. Contains specialist
-  routing table, TileIR two-step pipeline, kernel generation specialist
-  selection, prioritization criteria, and safe modification workflow.
-  Use when the user asks to apply optimizations, write kernels,
-  or improve performance. Covers both user-specified optimization
-  and autopilot-driven iterative optimization.
+description: "Choose and coordinate performance changes after profiling."
 tags:
   - optimization
   - specialist-routing

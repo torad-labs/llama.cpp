@@ -1,14 +1,6 @@
 ---
 name: perf-nsight-systems
-description: >-
-  Nsight Systems (nsys) CLI for system-level timeline profiling.
-  Use when the user wants to run nsys profile, analyze .nsys-rep
-  reports, use nsys stats/analyze/recipe commands, diagnose GPU idle
-  time from timeline traces, or profile distributed training with
-  NCCL overlap analysis. NOT for kernel-level metrics like SOL%,
-  occupancy, or roofline (use perf-nsight-compute-analysis for ncu).
-  NOT for writing or generating kernels. NOT for applying
-  optimizations like CUDA Graphs.
+description: "Capture and interpret Nsight Systems timelines, overlap and communication."
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation

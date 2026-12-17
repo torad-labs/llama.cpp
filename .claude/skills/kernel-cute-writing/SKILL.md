@@ -1,14 +1,6 @@
 ---
 name: kernel-cute-writing
-description: >
-  Write and implement GPU kernels using NVIDIA CuTe DSL (CUTLASS 4.x Python
-  API) — NOT for Triton, CUDA C++, or conceptual explanations.
-  Trigger only when the user wants to write or implement a kernel, not when
-  asking questions about CuTe DSL concepts or layouts.
-  CuTe DSL uses cute.jit/cute.kernel decorators and cutlass.cute imports.
-  Covers element-wise kernels, GEMM patterns, reductions, memory hierarchy
-  (global/shared/register/TMA), MMA tensor core operations, software
-  pipelining, and framework integration.
+description: "Write or optimize CuTe DSL kernels; not CUDA C++, Triton or TileLang."
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation

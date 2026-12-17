@@ -1,10 +1,6 @@
 ---
 name: perf-analysis
-description: >
-  Performance analysis coordination workflow. Guides profiling delegation,
-  bottleneck classification (compute/memory/launch/communication/sync),
-  and structured report generation. Use when the user asks to analyze
-  performance, profile a workload, check MFU/SOL, or diagnose bottlenecks.
+description: "Analyze performance bottlenecks, hardware utilization and profiling strategy."
 tags:
   - analysis
   - profiling

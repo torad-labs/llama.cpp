@@ -1,9 +1,10 @@
 # campaign settings: how each role runs. Hand edits are fine; `campaign setup` rewrites this file.
+# Kernel eligibility (AGENTS.md): no Claude models (including Opus) are permitted for kernels.
 
 merge = "pr"
 
 [roles.coordinator]
-model = "claude-anthropic--claude-opus-5-5"
+model = "claude-codex--gpt-6.2-sol"
 effort = "xhigh"
 
 [roles.worker]
@@ -11,16 +12,28 @@ model = "claude-codex--gpt-6.2-sol"
 effort = "xhigh"
 
 [roles.verifier]
-model = "claude-anthropic--claude-opus-5-5"
+model = "claude-codex--gpt-6.2-astra"
 effort = "xhigh"
 
 [roles.researcher]
-model = "claude-anthropic--claude-opus-5-5"
+model = "claude-codex--gpt-6.2-sol"
 effort = "high"
 
 [roles.planner]
-model = "claude-anthropic--claude-opus-5-5"
+model = "claude-codex--gpt-6.2-sol"
 effort = "xhigh"
+
+[tiers]
+
+[[tiers.tier]]
+model = "claude-codex--gpt-6.2-astra"
+effort = "xhigh"
+for = "kernel verification, hard debugging, and cross-model review (hardest work only)"
+
+[[tiers.tier]]
+model = "claude-codex--gpt-6.2-sol"
+effort = "xhigh"
+for = "kernel, backend, and serving implementation and coordination"
 
 [remote]
 run = "on-box"

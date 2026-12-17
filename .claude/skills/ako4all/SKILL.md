@@ -1,6 +1,6 @@
 ---
 name: ako4all
-description: Drive an agentic loop that iteratively optimizes a GPU kernel for maximum speedup. Use this skill whenever the user wants to optimize / speed up / benchmark a GPU kernel (CUDA, Triton, TileLang, C++, Python), mentions AKO / AKO4ALL / AKO4X / agentic kernel optimization, asks to "make this kernel faster", or has a kernel they want measured against a PyTorch reference. The skill handles setup, profiling (ncu), correctness checking, iteration logging, and git commits. Bootstraps a workspace in any directory the user points at.
+description: "Run an iterative GPU kernel optimization and benchmarking loop with AKO."
 ---
 
 # AKO4ALL — Agentic Kernel Optimization
