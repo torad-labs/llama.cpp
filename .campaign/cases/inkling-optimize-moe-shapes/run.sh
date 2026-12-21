@@ -22,30 +22,15 @@ require_merged() {
     git merge-base --is-ancestor "$U" HEAD || fail "upstream $U is not merged into HEAD"
 }
 
-# gated <log> <command...>: runs a configure or build, and while hostshield's build gate turns it away for a busy
-# machine ("the batch service refused") waits a minute and asks again, for up to an hour: a busy gate is not
-# a result
-gated() {
-    glog=$1; shift
-    tries=0
-    while :; do
-        "$@" > "$glog" 2>&1 && return 0
-        grep -q -E 'not admitted by the shared queue|could not obtain shared batch admission|batch service refused' "$glog" || return 1
-        tries=$((tries + 1))
-        [ "$tries" -lt 60 ] || return 1
-        sleep 60
-    done
-}
-
 # The configure and the build are tried once per run: a case after one that failed fails with the same reason
 # rather than waiting for the build again
 configure() {
     require_merged
     [ ! -f "$T/configure.failed" ] || fail "$(cat "$T/configure.failed")"
     if [ ! -f "$T/configured" ]; then
-        if ! gated "$T/configure.log" cmake -S . -B "$B" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
+        if ! cmake-S . -B "$B" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_EXAMPLES=OFF \
-            -DGGML_CCACHE=OFF; then
+            -DGGML_CCACHE=OFF > "$T/configure.log" 2>&1; then
             echo "cmake configure with GGML_CUDA=ON failed: $(grep -m1 -E 'CMake Error|refused|could not' "$T/configure.log" || tail -n 1 "$T/configure.log")" > "$T/configure.failed"
             fail "$(cat "$T/configure.failed")"
         fi
@@ -58,7 +43,7 @@ build_all() {
     configure
     [ ! -f "$T/build.failed" ] || fail "$(cat "$T/build.failed")"
     if [ ! -f "$T/built" ]; then
-        if ! gated "$T/build.log" cmake --build "$B" -j "$(nproc)"; then
+        if ! cmake --build "$B" -j "$(nproc)" > "$T/build.log" 2>&1; then
             echo "building the tree failed: $(grep -m1 -E ' error|Error [0-9]|refused|could not|missing required' "$T/build.log" || tail -n 1 "$T/build.log")" > "$T/build.failed"
             fail "$(cat "$T/build.failed")"
         fi
