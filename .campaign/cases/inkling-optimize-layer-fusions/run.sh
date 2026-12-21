@@ -30,7 +30,7 @@ configure() {
     require_merged
     [ ! -f "$T/configure.failed" ] || fail "$(cat "$T/configure.failed")"
     if [ ! -f "$T/configured" ]; then
-        if ! cmake-S . -B "$B" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
+        if ! cmake -S . -B "$B" -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a \
             -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_EXAMPLES=OFF \
             -DGGML_CCACHE=OFF > "$T/configure.log" 2>&1; then
             echo "cmake configure with GGML_CUDA=ON failed: $(grep -m1 -E 'CMake Error|refused|could not' "$T/configure.log" || tail -n 1 "$T/configure.log")" > "$T/configure.failed"
